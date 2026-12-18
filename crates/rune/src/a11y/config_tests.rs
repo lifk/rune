@@ -1,5 +1,7 @@
 //! Unit tests for `RUNE_DISABLE_A11Y` parsing and direct headless accessibility preservation.
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use std::sync::Arc;
 
 use super::config::parse_disable_a11y_env;
@@ -70,7 +72,7 @@ fn parse_disable_a11y_env_rejects_falsy_empty_and_unknown_values() {
 fn windowless_adapter_returns_none_when_env_disabled() {
     let wake: crate::Waker = Arc::new(|| {});
     assert!(
-        super::Adapter::windowless_gated(wake, true).is_none(),
+        crate::a11y_host::Adapter::windowless_gated(wake, true).is_none(),
         "windowless OS adapter must not be created when RUNE_DISABLE_A11Y is set",
     );
 }
@@ -130,7 +132,7 @@ fn env_a11y_disabled_child() {
     if expected {
         let wake: crate::Waker = Arc::new(|| {});
         assert!(
-            super::Adapter::windowless(wake).is_none(),
+            crate::a11y_host::Adapter::windowless(wake).is_none(),
             "Adapter::windowless must return None when RUNE_DISABLE_A11Y=1",
         );
         let mut rt = Runtime::new(

@@ -47,13 +47,14 @@ impl DiffState {
         &self.files
     }
 
-    /// Replaces the diff files and resets collapse, fold, cursor, and selection state.
+    /// Replaces the diff files and resets collapse, fold, cursor, selection, and highlight state.
     pub fn set_files(&mut self, files: Vec<FileDiff>) {
         self.files = files;
         self.collapsed_files.clear();
         self.expanded_gaps.clear();
         self.cursor = None;
         self.selection = None;
+        self.highlights.clear();
         self.rebuild_rows();
     }
 
@@ -87,10 +88,18 @@ impl DiffState {
         } else {
             self.collapsed_files.remove(&file)
         };
-        if changed {
-            if collapsed && self.cursor.is_some_and(|c| c.file == file) {
+        if collapsed {
+            if self.cursor.is_some_and(|c| c.file == file) {
                 self.cursor = None;
             }
+            if self
+                .selection
+                .is_some_and(|s| s.anchor.file == file || s.focus.file == file)
+            {
+                self.selection = None;
+            }
+        }
+        if changed {
             self.rebuild_rows();
         }
     }
@@ -106,6 +115,7 @@ impl DiffState {
     pub fn collapse_all(&mut self) {
         self.collapsed_files = (0..self.files.len()).collect();
         self.cursor = None;
+        self.selection = None;
         self.rebuild_rows();
     }
 
@@ -180,7 +190,7 @@ impl DiffState {
             return None;
         }
         let cap = |n: u64| n.min(u64::from(u32::MAX)) as u32;
-        let (old_start, new_start, old_end, new_end) = if gap_index == 0 {
+        let (old_start, new_start, mut old_end, mut new_end) = if gap_index == 0 {
             let first = &f.hunks[0];
             (1u32, 1u32, first.first(Side::Old), first.first(Side::New))
         } else if gap_index < f.hunks.len() {
@@ -205,6 +215,12 @@ impl DiffState {
         } else {
             return None;
         };
+        if let Some(ol) = f.old_len() {
+            old_end = old_end.min(ol.saturating_add(1));
+        }
+        if let Some(nl) = f.new_len() {
+            new_end = new_end.min(nl.saturating_add(1));
+        }
         if old_end <= old_start && new_end <= new_start {
             return None;
         }
@@ -325,18 +341,19 @@ impl DiffState {
         self.cursor
     }
 
+    fn line_ref_in_bounds(&self, r: DiffLineRef) -> bool {
+        self.files
+            .get(r.file)
+            .and_then(|f| f.hunks.get(r.hunk))
+            .and_then(|h| h.lines.get(r.line))
+            .is_some()
+    }
+
     /// Sets or clears the active line cursor (clears if target does not exist or its file is
     /// collapsed).
     pub fn set_cursor(&mut self, cursor: Option<DiffLineRef>) {
-        self.cursor = cursor.filter(|c| {
-            !self.is_file_collapsed(c.file)
-                && self
-                    .files
-                    .get(c.file)
-                    .and_then(|f| f.hunks.get(c.hunk))
-                    .and_then(|h| h.lines.get(c.line))
-                    .is_some()
-        });
+        self.cursor =
+            cursor.filter(|c| !self.is_file_collapsed(c.file) && self.line_ref_in_bounds(*c));
         if let Some(c) = self.cursor {
             self.preferred_side = c.side;
         }
@@ -364,9 +381,10 @@ impl DiffState {
         self.selection
     }
 
-    /// Sets or clears the active line selection.
+    /// Sets or clears the active line selection (clears if either endpoint is out of bounds).
     pub fn set_selection(&mut self, range: Option<DiffLineRange>) {
-        self.selection = range;
+        self.selection =
+            range.filter(|r| self.line_ref_in_bounds(r.anchor) && self.line_ref_in_bounds(r.focus));
     }
 
     /// Clears the active line selection.
@@ -418,6 +436,7 @@ impl DiffState {
             return false;
         };
         let prev = self.cursor;
+        let had_selection = self.selection.is_some();
         self.cursor = Some(next);
         if extend {
             let anchor = self.selection.map(|s| s.anchor).or(prev).unwrap_or(next);
@@ -425,8 +444,10 @@ impl DiffState {
                 anchor,
                 focus: next,
             });
+        } else {
+            self.selection = None;
         }
-        prev != Some(next) || extend
+        prev != Some(next) || extend || had_selection
     }
 
     fn move_cursor_to_nav_pos(&mut self, nav_pos: usize, extend: bool) -> bool {
@@ -465,9 +486,11 @@ impl DiffState {
         if count == 0 {
             return false;
         }
+        let last = count - 1;
         let next_pos = match cur_pos {
-            Some(p) => (p as isize + delta).clamp(0, (count - 1) as isize) as usize,
-            None if delta < 0 => count - 1,
+            Some(p) if delta >= 0 => p.saturating_add(delta.unsigned_abs()).min(last),
+            Some(p) => p.saturating_sub(delta.unsigned_abs()),
+            None if delta < 0 => last,
             None => 0,
         };
         self.move_cursor_to_nav_pos(next_pos, extend_selection)
@@ -534,12 +557,18 @@ impl DiffState {
             .selection
             .or_else(|| self.cursor.map(DiffLineRange::single))?;
         let (start, end) = range.ordered();
+        if self.files.is_empty() || start.file >= self.files.len() {
+            return None;
+        }
         let side_filter =
             (self.mode == DiffMode::Split && start.side == end.side).then_some(start.side);
 
         let mut out = String::new();
         let mut any = false;
-        for fi in start.file..=end.file.min(self.files.len().saturating_sub(1)) {
+        for fi in start.file..=end.file.min(self.files.len() - 1) {
+            if self.is_file_collapsed(fi) {
+                continue;
+            }
             let file = &self.files[fi];
             let h_lo = if fi == start.file { start.hunk } else { 0 };
             let h_hi = if fi == end.file {
@@ -623,8 +652,20 @@ impl DiffState {
     /// - `Escape` (clears active selection)
     /// - `Cmd/Ctrl+C` (emits [`DiffKeyAction::CopyText`] for active selection or cursor line)
     pub fn handle_key(&mut self, ev: &KeyEvent, page_step: usize) -> DiffKeyAction {
-        let page = page_step.max(1) as isize;
-        let extend = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
+        self.handle_key_with_rtl(ev, page_step, false)
+    }
+
+    /// Like [`Self::handle_key`], reversing `Left` / `Right` split-side switching when `rtl` is
+    /// `true`.
+    pub fn handle_key_with_rtl(
+        &mut self,
+        ev: &KeyEvent,
+        page_step: usize,
+        rtl: bool,
+    ) -> DiffKeyAction {
+        let page = page_step.clamp(1, isize::MAX as usize) as isize;
+        let extend =
+            ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
         let plain =
             !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
 
@@ -639,6 +680,7 @@ impl DiffState {
             Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End
                 if plain || extend =>
             {
+                let had_selection = self.selection.is_some();
                 match ev.key {
                     Key::Up => self.step_line(-1, extend),
                     Key::Down => self.step_line(1, extend),
@@ -647,18 +689,19 @@ impl DiffState {
                     Key::Home => self.move_cursor_to_nav_pos(0, extend),
                     _ => self.move_cursor_to_nav_pos(usize::MAX, extend),
                 };
-                if extend {
+                let cleared_selection = !extend && had_selection && self.selection.is_none();
+                if extend || cleared_selection {
                     DiffKeyAction::SelectionChanged(self.selection)
                 } else {
                     DiffKeyAction::Handled
                 }
             }
             Key::Left if plain && self.mode == DiffMode::Split => {
-                self.switch_split_side(Side::Old);
+                self.switch_split_side(if rtl { Side::New } else { Side::Old });
                 DiffKeyAction::Handled
             }
             Key::Right if plain && self.mode == DiffMode::Split => {
-                self.switch_split_side(Side::New);
+                self.switch_split_side(if rtl { Side::Old } else { Side::New });
                 DiffKeyAction::Handled
             }
             Key::Text(s) if plain && s == "]" => match self.next_hunk() {

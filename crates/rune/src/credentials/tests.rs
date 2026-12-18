@@ -61,7 +61,7 @@ fn windows_and_an_apps_own_runtimes_keep_the_system_store() {
     // A thread of its own: the flag is per thread in tests, and other tests make headless runs.
     let noted = std::thread::spawn(|| {
         let spec = AppSpec::new("credentials", (20.0, 20.0), || (), view);
-        let _window = crate::tooling::runtime_for(&spec, (), spec.size, Env::new(true, 1.0), std::sync::Arc::new(|| {}));
+        let _window = crate::app::runtime_for(&spec, (), spec.size, Env::new(true, 1.0), std::sync::Arc::new(|| {}));
         let _offscreen = Runtime::new((), view, (20.0, 20.0), Env::new(true, 1.0));
         super::headless_runtime_noted()
     });
@@ -82,8 +82,8 @@ fn an_apps_headless_runtime_keeps_the_system_store_in_memory() {
 mod windows_unit_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
-    use windows_sys::Win32::Security::Credentials::{
+    use rune_win32::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+    use rune_win32::Win32::Security::Credentials::{
         CRED_MAX_GENERIC_TARGET_NAME_LENGTH, CRED_MAX_USERNAME_LENGTH, CREDENTIALW,
     };
 

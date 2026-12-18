@@ -2,29 +2,26 @@
 
 use super::*;
 use crate::platform::macos::test_pasteboard::{self, Board};
-use objc2_foundation::NSData;
+use rune_objc::foundation::NSData;
 
 /// A private pasteboard holding `items`, or None without a pasteboard.
 fn board(items: &[&[(&str, &[u8])]]) -> Option<Board> {
     let pb = test_pasteboard::unique()?;
-    pb.clearContents();
+    pb.clear_contents();
     let items: Vec<Retained<NSPasteboardItem>> = items.iter().map(|types| {
         let item = NSPasteboardItem::new();
-        for (t, data) in *types { item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(t)); }
+        for (t, data) in *types { item.set_data_for_type(&NSData::with_bytes(data), &NSString::from_str(t)); }
         item
     }).collect();
-    let objects: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
-        items.into_iter().map(objc2::runtime::ProtocolObject::from_retained).collect();
-    assert!(pb.writeObjects(&NSArray::from_retained_slice(&objects)));
+    let ptrs: Vec<*const AnyObject> = items.iter().map(|i| i.as_objc_ptr().cast_const()).collect();
+    // SAFETY: Every pointer in `ptrs` is a live `NSPasteboardItem` implementing `NSPasteboardWriting`.
+    let wrote = unsafe { pb.write_objects(&NSArray::from_ptrs(&ptrs)) };
+    assert!(wrote);
     Some(pb)
 }
 
 fn png() -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut e = png::Encoder::new(&mut out, 2, 1);
-    e.set_color(png::ColorType::Rgba);
-    e.write_header().unwrap().write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
-    out
+    rune_codecs::png::encode_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap()
 }
 
 fn found(pb: &NSPasteboard) -> Vec<Item> {
@@ -136,17 +133,16 @@ fn images_are_written_named_for_their_url() {
 
 #[test]
 fn staged_image_drop_offloads_dir_transcode_and_write_off_calling_thread() {
-    use objc2_app_kit::NSBitmapImageRep;
+    use rune_objc::app_kit::NSBitmapImageRep;
     use std::sync::mpsc;
 
     // Encode a valid 2x1 TIFF to verify off-thread TIFF -> PNG transcoding as well as raw PNG.
     let png_bytes = png();
-    let tiff_bytes = autoreleasepool(|_| {
-        let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png_bytes))
+    let tiff_bytes = autoreleasepool(|| {
+        let rep = NSBitmapImageRep::with_data(&NSData::with_bytes(&png_bytes))
             .expect("NSBitmapImageRep from test PNG");
-        let tiff = rep.TIFFRepresentation().expect("TIFFRepresentation");
-        // SAFETY: `tiff` is retained for this closure and not mutated while borrowed.
-        unsafe { tiff.as_bytes_unchecked() }.to_vec()
+        let tiff = rep.tiff_representation().expect("TIFFRepresentation");
+        tiff.to_vec()
     });
     let Some(pb) = board(&[
         &[(FILE_URL, b"file:///tmp/first.txt")],
@@ -385,14 +381,14 @@ fn drag_destination_is_native_on_rune_view_without_isa_subclassing() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let view = std::fs::read_to_string(manifest.join("../rune-window/src/macos/view.rs"))
         .expect("read rune-window macOS view.rs");
-    let drop_rs = std::fs::read_to_string(manifest.join("src/platform/macos/drop.rs"))
+    let drop_rs = std::fs::read_to_string(manifest.join("../rune-host/src/platform/macos/drop.rs"))
         .expect("read platform/macos/drop.rs");
     for sel in [
-        "#[unsafe(method(draggingEntered:))]",
-        "#[unsafe(method(draggingUpdated:))]",
-        "#[unsafe(method(draggingExited:))]",
-        "#[unsafe(method(prepareForDragOperation:))]",
-        "#[unsafe(method(performDragOperation:))]",
+        "sel!(draggingEntered:)",
+        "sel!(draggingUpdated:)",
+        "sel!(draggingExited:)",
+        "sel!(prepareForDragOperation:)",
+        "sel!(performDragOperation:)",
     ] {
         assert!(view.contains(sel), "RuneView must implement {sel} natively");
     }
@@ -502,10 +498,10 @@ fn ephemeral_file_snapshot_survives_immediate_source_deletion_and_strips_leading
     std::fs::write(&ephemeral, &png_bytes).unwrap();
     assert!(is_ephemeral_drop_path(&ephemeral));
 
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&ephemeral.to_string_lossy()))
-        .absoluteString()
+    let url = NSURL::file_url_with_path(&NSString::from_str(&ephemeral.to_string_lossy()))
+        .absolute_string()
         .expect("file URL string")
-        .to_string();
+        .to_string_utf8();
     let Some(pb) = board(&[&[(FILE_URL, url.as_bytes())]]) else {
         std::fs::remove_dir_all(&scratch).ok();
         return;

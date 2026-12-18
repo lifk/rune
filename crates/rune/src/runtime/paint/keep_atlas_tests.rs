@@ -1,6 +1,8 @@
 //! Regression tests for mid-frame glyph atlas eviction invalidation across `PaintKeep`
 //! (`keep_copy` and `shift::copy_shifted`), `El::cache`, and `cpu_boot` pixel output.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::render::cpu_boot;
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, text};
@@ -153,14 +155,14 @@ fn mid_frame_atlas_eviction_invalidates_paint_keep_and_matches_fresh() {
         fill_atlas_to_steady_pages(&mut rt.core_mut().text);
         rt.frame(dt);
     }
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     // Warm PaintKeep with page 0 full and page 1 nearly full (still 0 resets).
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
-    assert!(copy.core().paint.keep.last_kept >= 4, "bubble & composer must be kept before eviction");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 4, "bubble & composer must be kept before eviction");
     assert_eq!(copy.core().text.atlas.resets(), 0);
     assert_copy_and_fresh_match(&copy, &fresh, "pre-eviction");
 
@@ -184,7 +186,7 @@ fn mid_frame_atlas_eviction_invalidates_paint_keep_and_matches_fresh() {
     let gens_before = copy.core().text.atlas.page_gens();
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
 
     let gens_after = copy.core().text.atlas.page_gens();
@@ -203,7 +205,7 @@ fn mid_frame_atlas_eviction_invalidates_paint_keep_and_matches_fresh() {
     for step in 0..2 {
         strict.frame(dt);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
         assert_copy_and_fresh_match(&copy, &fresh, &format!("post-eviction frame {step}"));
     }
@@ -273,11 +275,11 @@ fn mid_frame_atlas_eviction_invalidates_scroll_shifted_paint_keep() {
         fill_atlas_to_steady_pages(&mut rt.core_mut().text);
         rt.frame(dt);
     }
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     assert_eq!(copy.core().text.atlas.resets(), 0);
 
@@ -300,7 +302,7 @@ fn mid_frame_atlas_eviction_invalidates_scroll_shifted_paint_keep() {
     let gens_before = copy.core().text.atlas.page_gens();
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
 
     let gens_after = copy.core().text.atlas.page_gens();
@@ -404,13 +406,13 @@ fn mid_frame_atlas_eviction_keeps_copied_prefix_valid_and_repaints_evicted_suffi
         assert_eq!(rt.core().text.atlas.resets(), 0);
         rt.frame(dt);
     }
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
-    assert!(copy.core().paint.keep.last_kept >= 4, "prefix and suffix must be kept before eviction");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 4, "prefix and suffix must be kept before eviction");
 
     let burst = vec![
         "ABCDEFGHIJKL".to_string(),
@@ -429,7 +431,7 @@ fn mid_frame_atlas_eviction_keeps_copied_prefix_valid_and_repaints_evicted_suffi
     let gens_before = copy.core().text.atlas.page_gens();
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
 
     let gens_after = copy.core().text.atlas.page_gens();
@@ -542,7 +544,7 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
         Some(std::time::Duration::ZERO),
         "transient atlas miss must schedule an immediate recovery repaint",
     );
-    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 
     // Frame 2 (no user input or state change): `begin_frame(0)` reclaims the low-live overflow
     // pages, recovers all 4 dropped target glyphs, clears the latch, and returns to idle.
@@ -555,7 +557,7 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
         "recovery frame must draw all page anchors plus all 4 recovered target glyphs",
     );
     assert_eq!(rt.next_wake(), None, "recovered runtime must go cleanly idle");
-    assert!(!rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(!rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 }
 
 #[test]
@@ -596,7 +598,7 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert_eq!(rt.core().text.atlas.missed(), 1);
     assert_eq!(glyph_instance_count(&rt), crate::text::MAX_OVERFLOW_PAGES);
     assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
-    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 
     // Frame 2: the recovery frame still genuinely exceeds `MAX_OVERFLOW_PAGES`; it must NOT
     // schedule another wake (zero infinite idle spin).
@@ -610,7 +612,7 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
         None,
         "consecutive overflowing frames must stop re-waking to avoid an infinite idle spin",
     );
-    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 
     // Frame 3: once a clean frame succeeds, `prev_frame_missed_glyphs` resets to `false`.
     rt.update(|s, tx| {
@@ -622,7 +624,7 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert!(!rt.core().text.atlas.missed_this_frame());
     assert_eq!(glyph_instance_count(&rt), 2);
     assert_eq!(rt.next_wake(), None);
-    assert!(!rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(!rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 
     // Frame 4: a later overflow after a clean frame is re-armed for one-shot recovery.
     rt.update(|s, tx| {
@@ -633,7 +635,7 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert!(!animating);
     assert!(rt.core().text.atlas.missed_this_frame());
     assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
-    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 }
 
 #[test]
@@ -718,12 +720,12 @@ fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame()
         assert_eq!(rt.core().text.atlas.resets(), 0);
         rt.frame(dt);
     }
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     // Warm PaintKeep cleanly before eviction.
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     assert_copy_and_fresh_match(&copy, &fresh, "scoped pre-eviction");
 
@@ -748,7 +750,7 @@ fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame()
     }
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     let gens_after_mid = copy.core().text.atlas.page_gens();
     assert_ne!(
@@ -760,11 +762,11 @@ fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame()
         "surviving_p1 on page 1 must stay intact across mid-frame eviction",
     );
     assert!(copy.core().text.atlas.resets() > resets_before_mid, "stream burst must trigger mid-frame eviction");
-    assert!(copy.core().paint.keep.on, "mid-frame single-page eviction must keep PaintKeep enabled");
+    assert!(copy.core().paint.keep.or_init().on, "mid-frame single-page eviction must keep PaintKeep enabled");
     assert!(
-        copy.core().paint.keep.last_kept >= 2,
+        copy.core().paint.keep.or_init().last_kept >= 2,
         "unaffected subtrees after mid-frame eviction must stay kept (kept={})",
-        copy.core().paint.keep.last_kept,
+        copy.core().paint.keep.or_init().last_kept,
     );
     assert_eq!(strict.paint_keep_mismatches(), 0);
     assert_copy_and_fresh_match(&copy, &fresh, "scoped mid-frame eviction");
@@ -805,7 +807,7 @@ fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame()
     let gens_before_fb = copy.core().text.atlas.page_gens();
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     let gens_after_fb = copy.core().text.atlas.page_gens();
     assert_ne!(
@@ -820,11 +822,11 @@ fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame()
         copy.core().text.atlas.resets() > resets_before_fb,
         "quiet frame with all steady pages full must trigger frame-boundary eviction",
     );
-    assert!(copy.core().paint.keep.on, "frame-boundary single-page eviction must keep PaintKeep enabled");
+    assert!(copy.core().paint.keep.or_init().on, "frame-boundary single-page eviction must keep PaintKeep enabled");
     assert!(
-        copy.core().paint.keep.last_kept >= 3,
+        copy.core().paint.keep.or_init().last_kept >= 3,
         "unaffected page-1 text and non-text chrome must be kept across frame-boundary eviction (kept={})",
-        copy.core().paint.keep.last_kept,
+        copy.core().paint.keep.or_init().last_kept,
     );
     assert_eq!(strict.paint_keep_mismatches(), 0);
     assert_copy_and_fresh_match(&copy, &fresh, "scoped frame-boundary eviction");

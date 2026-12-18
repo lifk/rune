@@ -23,11 +23,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 
 use super::OverlayHost;
 use crate::overlay::OverlaySpec;
@@ -136,16 +136,16 @@ impl Drop for WireShutdownGuard {
 
 struct MockCompositor {
     host: Connection,
-    host_queue: wayland_client::EventQueue<HostState>,
-    host_globals: Option<wayland_client::globals::GlobalList>,
+    host_queue: rune_wayland::EventQueue<HostState>,
+    host_globals: Option<rune_wayland::globals::GlobalList>,
     compositor: Option<WlCompositor>,
     surface: Option<WlSurface>,
     surface_id: u32,
     display_ptr: usize,
     display: RawDisplayHandle,
     server_tx: Option<UnixStream>,
-    pointer_id: Arc<AtomicU32>,
-    keyboard_id: Arc<AtomicU32>,
+    _pointer_id: Arc<AtomicU32>,
+    _keyboard_id: Arc<AtomicU32>,
     device_id: Arc<AtomicU32>,
     reqs: Arc<Mutex<Vec<WireReq>>>,
     req_rx: mpsc::Receiver<WireReq>,
@@ -321,8 +321,8 @@ impl MockCompositor {
             display_ptr,
             display,
             server_tx: Some(server_tx),
-            pointer_id,
-            keyboard_id,
+            _pointer_id: pointer_id,
+            _keyboard_id: keyboard_id,
             device_id,
             reqs,
             req_rx,

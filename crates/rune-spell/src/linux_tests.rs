@@ -279,6 +279,7 @@ fn linux_platform_dispatches_off_thread() {
 #[cfg(all(target_os = "linux", not(feature = "hunspell")))]
 #[test]
 fn linux_no_default_features_falls_back_to_noop() {
+    let _lock = super::GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert!(!super::platform::OFF_THREAD);
     assert!(super::available_languages().is_empty());
     assert!(super::languages().is_empty());
@@ -315,7 +316,7 @@ fn discover_in_follows_symlinks_like_distro_hunspell_dirs() {
 }
 
 #[test]
-fn manifest_gates_spellbook_behind_hunspell_feature() {
+fn manifest_gates_rune_hunspell_behind_hunspell_feature() {
     let spell_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-spell/Cargo.toml");
     assert!(
@@ -323,30 +324,89 @@ fn manifest_gates_spellbook_behind_hunspell_feature() {
         "rune-spell must enable hunspell by default"
     );
     assert!(
-        spell_manifest.contains("\"dep:spellbook\"") && spell_manifest.contains("\"dep:unicode-segmentation\""),
-        "rune-spell hunspell feature must gate optional spellbook and unicode-segmentation"
+        spell_manifest.contains("\"dep:rune-hunspell\"") && spell_manifest.contains("\"dep:rune-unicode\""),
+        "rune-spell hunspell feature must gate optional rune-hunspell and rune-unicode"
     );
     assert!(
-        spell_manifest.contains("spellbook = { version = \"0.4\", optional = true }"),
-        "rune-spell spellbook target dependency must be optional"
+        !spell_manifest.contains("spellbook"),
+        "rune-spell must not depend on spellbook"
+    );
+    assert!(
+        !spell_manifest.contains("icu_properties"),
+        "rune-spell must not depend on icu_properties"
+    );
+    assert!(
+        !spell_manifest.contains("unicode-segmentation"),
+        "rune-spell must not depend on unicode-segmentation"
+    );
+    assert!(
+        spell_manifest.contains("rune-hunspell = { workspace = true, optional = true }"),
+        "rune-spell rune-hunspell target dependency must be optional"
     );
     assert!(
         spell_manifest.contains(r#"[target.'cfg(target_os = "linux")'.dependencies]"#),
-        "rune-spell must scope spellbook exclusively to Linux so browser wasm32 offloads it to lazy spell.wasm"
+        "rune-spell must scope rune-hunspell exclusively to Linux so browser wasm32 offloads it to lazy spell.wasm"
     );
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     assert!(
-        rune_manifest.contains("hunspell = [\"rune-spell/hunspell\"]"),
-        "rune must forward hunspell feature to rune-spell/hunspell"
+        rune_manifest
+            .lines()
+            .any(|line| line.starts_with("spellcheck = [") && line.contains("\"dep:rune-spell\"")),
+        "rune must define spellcheck feature enabling dep:rune-spell"
     );
     assert!(
-        rune_manifest.contains("rune-spell = { workspace = true, default-features = false }"),
-        "rune must disable rune-spell default features so --no-default-features omits spellbook on Linux and wasm32"
+        rune_manifest.lines().any(|line| {
+            line.starts_with("hunspell = [")
+                && line.contains("\"spellcheck\"")
+                && line.contains("\"rune-spell?/hunspell\"")
+        }),
+        "rune must forward hunspell feature to spellcheck and weak rune-spell?/hunspell"
+    );
+    assert!(
+        rune_manifest.contains("rune-spell = { workspace = true, default-features = false, optional = true }"),
+        "rune must keep rune-spell optional with default-features = false so --no-default-features omits rune-spell and rune-hunspell"
     );
     assert!(
         !rune_manifest.contains("rune-spell = { workspace = true, features = [\"hunspell\"] }"),
         "rune must not force rune-spell/hunspell unconditionally on wasm32 when default-features = false"
     );
+}
+
+#[test]
+fn hunspell_compoundrule_ordinals_and_everyday_typo_suggestions() {
+    let ord_aff = b"SET UTF-8\nCOMPOUNDMIN 1\nONLYINCOMPOUND c\nCOMPOUNDRULE 2\nCOMPOUNDRULE n*1t\nCOMPOUNDRULE n*mp\n";
+    let ord_dic = b"7\n0/nm\n0th/pt\n1/n1\n1st/p\n1th/tc\n2/nm\n2nd/p\n";
+    let ord = hunspell::parse(ord_aff, ord_dic).expect("parse ordinal dict");
+    for valid in ["1st", "2nd", "11th", "21st", "22nd", "100th"] {
+        assert!(ord.check(valid), "expected valid ordinal: {valid}");
+    }
+    for invalid in ["1th", "11st", "21th"] {
+        assert!(!ord.check(invalid), "expected invalid ordinal: {invalid}");
+    }
+
+    let sug_aff = b"SET UTF-8\nTRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'\n";
+    let sug_dic = b"6\ntomorrow\ndisappoint\nrestaurant\nrhythm\nbridge\nWednesday\n";
+    let sug = hunspell::parse(sug_aff, sug_dic).expect("parse suggestion dict");
+    for (typo, expected) in [
+        ("tommorow", "tomorrow"),
+        ("dissapoint", "disappoint"),
+        ("restaraunt", "restaurant"),
+        ("rythym", "rhythm"),
+        ("brigde", "bridge"),
+        ("wednsday", "Wednesday"),
+    ] {
+        let got = hunspell::suggest(&[&sug], typo);
+        assert!(got.iter().any(|s| s == expected), "expected {expected:?} for {typo:?}, got {got:?}");
+    }
+    assert!(hunspell::suggest(&[&sug], "zzzzzz").is_empty());
+
+    let dir = TempDir::new("ngram-8885");
+    dir.write("en_US.aff", sug_aff);
+    dir.write("en_US.dic", sug_dic);
+    let backend = LinuxBackend::with_dirs(vec![dir.path().to_path_buf()], vec!["en-US".into()]);
+    let active = vec!["en-US".to_owned()];
+    assert!(backend.suggest(1, &active, "tommorow", || 1).iter().any(|s| s == "tomorrow"));
+    assert!(backend.suggest(1, &active, "rythym", || 1).iter().any(|s| s == "rhythm"));
 }

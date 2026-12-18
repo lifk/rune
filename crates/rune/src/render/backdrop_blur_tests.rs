@@ -654,12 +654,12 @@ fn gpu_batched_disjoint_blurs_match_isolated_pixels_without_edge_bleed() {
         let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
         let target = Offscreen::new(device, size.0, size.1);
         renderer.prepare(device, queue, &mut text.atlas, insts, size);
-        let bb = renderer.backdrop_blur.as_ref().unwrap();
+        let bb = renderer.backdrop_blur_fx().unwrap();
         let stats = (bb.batch_count(), bb.planned_pyramid_passes());
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
         target.copy(&mut encoder);
-        queue.submit([encoder.finish()]);
+        renderer.submit(queue, encoder);
         (target.read(device), stats.0, stats.1)
     };
 
@@ -729,11 +729,11 @@ fn gpu_overlapping_and_intervening_draws_and_clipped_leader_preserve_correctness
         blur_inst([180.0, 80.0, 60.0, 60.0], 6.0),
     ];
     renderer.prepare(device, queue, &mut text.atlas, &ordered, size);
-    assert_eq!(renderer.backdrop_blur.as_ref().unwrap().batch_count(), 2);
+    assert_eq!(renderer.backdrop_blur_fx().unwrap().batch_count(), 2);
     let mut encoder = device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
     target.copy(&mut encoder);
-    queue.submit([encoder.finish()]);
+    renderer.submit(queue, encoder);
     let px = target.read(device);
     let mid = ((110 * size.0 + 210) * 4) as usize;
     assert!(px[mid + 1] > 200, "second blur sees intervening green rect: {:?}", &px[mid..mid + 4]);
@@ -748,11 +748,11 @@ fn gpu_overlapping_and_intervening_draws_and_clipped_leader_preserve_correctness
         blur_inst([180.0, 80.0, 40.0, 40.0], 6.0),
     ];
     renderer.prepare(device, queue, &mut text.atlas, &fallback, size);
-    assert_eq!(renderer.backdrop_blur.as_ref().unwrap().batch_count(), 1);
+    assert_eq!(renderer.backdrop_blur_fx().unwrap().batch_count(), 1);
     let mut encoder = device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
     target.copy(&mut encoder);
-    queue.submit([encoder.finish()]);
+    renderer.submit(queue, encoder);
     let px = target.read(device);
     let seam = ((100 * size.0 + 200) * 4) as usize;
     assert!(px[seam] > 20 && px[seam + 2] > 20, "sibling blurs across seam even when leader is clipped: {:?}", &px[seam..seam + 4]);
@@ -765,12 +765,12 @@ fn gpu_overlapping_and_intervening_draws_and_clipped_leader_preserve_correctness
         blur_inst([180.0, 80.0, 40.0, 40.0], 6.0),
     ];
     renderer.prepare(device, queue, &mut text.atlas, &split_ranges, size);
-    assert_eq!(renderer.backdrop_blur.as_ref().unwrap().batch_count(), 1);
+    assert_eq!(renderer.backdrop_blur_fx().unwrap().batch_count(), 1);
     let mut encoder = device.create_command_encoder(&Default::default());
     renderer.draw_target_range_with(&mut encoder, &target.view, OFFSCREEN_FORMAT, rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), 0..3, &mut |_, _| {});
     renderer.draw_target_range_with(&mut encoder, &target.view, OFFSCREEN_FORMAT, rune_gpu::LoadOp::Load, 3..4, &mut |_, _| {});
     target.copy(&mut encoder);
-    queue.submit([encoder.finish()]);
+    renderer.submit(queue, encoder);
     let px = target.read(device);
     assert!(px[seam] > 20 && px[seam + 2] > 20, "mid-batch range draw still encodes sibling: {:?}", &px[seam..seam + 4]);
 }

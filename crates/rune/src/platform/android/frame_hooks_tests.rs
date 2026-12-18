@@ -15,10 +15,12 @@ use crate::frame::stage::{
 use crate::platform::android::page::{PageEntry, StackEnv};
 use crate::platform::android::stack::PageStack;
 use crate::platform::android::surface::telemetry::{
-    AndroidGpuTelemetry, backend_str, compute_report_started, present_mode_str,
-    should_arm_gpu_timing,
+    AndroidGpuTelemetry, backend_str, can_record_android_presented, can_time_android_gpu,
+    compositor_blocks_unchanged_skip, compute_report_started, present_mode_str,
+    should_arm_gpu_timing, use_encoder_gpu_timer,
 };
-use crate::runtime::{SharedState, SharedWindowDefaults, Waker};
+use crate::app::shared_runtime::SharedWindowDefaults;
+use crate::runtime::{SharedState, Waker};
 use crate::window::WindowHandle;
 use crate::{
     App, AppSpec, CompletedGpuTime, FrameGate, FrameObservation, FrameOutcome, FrameStage,
@@ -180,7 +182,7 @@ fn page_from_shared_spec_retains_and_delivers_all_frame_hooks() {
 
     let shared_state = SharedState::new(77u32);
     let primary_app = App::new(AppSpec::new("Primary", (360.0, 800.0), || 0u32, |_, _| el()));
-    shared_state.set_defaults(SharedWindowDefaults::from_app(&primary_app));
+    shared_state.set_defaults_any(Box::new(SharedWindowDefaults::from_app(&primary_app)));
 
     let spec = SharedWindowSpec::new("inspector", "Inspector", (360.0, 800.0), |_: &u32, _| el())
         .on_frame_encoded(move |f| {
@@ -449,4 +451,72 @@ fn embed_damage_report_preserves_partial_scroll_blit_and_whole_reasons() {
         resolve_embed_damage_report(false, 100, Some("scroll blit"), Ok(KeptDraw::Whole)),
         EmbedDamageReport { damage_pct: 100, whole_why: Some("scroll blit") }
     );
+}
+
+#[test]
+fn android_compositor_quiet_skip_and_gpu_timing_gating() {
+    use crate::compose::{Compositor, Frame};
+    use crate::{Env, Runtime};
+    use rune_gpu::Features;
+
+    struct StubCompositor {
+        draws_own: bool,
+        animating: bool,
+    }
+    impl Compositor<bool> for StubCompositor {
+        fn render(&mut self, _f: &mut Frame<'_, bool>) {}
+        fn draws_own(&self) -> bool { self.draws_own }
+        fn animating(&self) -> bool { self.animating }
+    }
+
+    let mut rt = Runtime::new(
+        false,
+        |with_effect: &bool, _| {
+            if *with_effect { el().size(40.0, 40.0).effect(1) } else { el().size(40.0, 40.0) }
+        },
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let idle: Box<dyn Compositor<bool>> = Box::new(StubCompositor { draws_own: false, animating: false });
+    let active_own: Box<dyn Compositor<bool>> = Box::new(StubCompositor { draws_own: true, animating: false });
+    let active_anim: Box<dyn Compositor<bool>> = Box::new(StubCompositor { draws_own: false, animating: true });
+
+    assert!(!compositor_blocks_unchanged_skip::<bool>(None, rt.core()));
+    assert!(!compositor_blocks_unchanged_skip(Some(idle.as_ref()), rt.core()));
+    assert!(compositor_blocks_unchanged_skip(Some(active_own.as_ref()), rt.core()));
+    assert!(compositor_blocks_unchanged_skip(Some(active_anim.as_ref()), rt.core()));
+
+    rt.core_mut().frame.request_compositor_redraw();
+    assert!(compositor_blocks_unchanged_skip(Some(idle.as_ref()), rt.core()));
+    assert!(rt.core_mut().frame.take_compositor_redraw());
+    assert!(!compositor_blocks_unchanged_skip(Some(idle.as_ref()), rt.core()));
+
+    rt.update(|with_effect, _| *with_effect = true);
+    rt.frame(0.0);
+    assert!(rt.core().paint.has_compositor_markers());
+    assert!(compositor_blocks_unchanged_skip(Some(idle.as_ref()), rt.core()));
+    assert!(!compositor_blocks_unchanged_skip::<bool>(None, rt.core()));
+
+    assert!(can_record_android_presented(true, false, false, false));
+    assert!(!can_record_android_presented(false, false, false, false));
+    assert!(!can_record_android_presented(true, true, false, false));
+    assert!(!can_record_android_presented(true, false, true, false));
+    assert!(!can_record_android_presented(true, false, false, true));
+
+    let none = Features::empty();
+    let ts = Features::TIMESTAMP_QUERY;
+    let ts_enc = Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    assert!(!can_time_android_gpu(false, false, ts_enc));
+    assert!(!can_time_android_gpu(true, true, ts_enc));
+    assert!(!can_time_android_gpu(true, false, none));
+    assert!(can_time_android_gpu(true, false, ts));
+    assert!(can_time_android_gpu(true, false, ts_enc));
+
+    assert!(!use_encoder_gpu_timer(false, ts_enc));
+    assert!(!use_encoder_gpu_timer(true, none));
+    assert!(!use_encoder_gpu_timer(true, ts));
+    assert!(!use_encoder_gpu_timer(true, Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
+    assert!(use_encoder_gpu_timer(true, ts_enc));
 }

@@ -24,7 +24,7 @@ impl CodeLayoutSnapshot {
         let starts = resolve_line_starts(source, opts.line_starts);
         let line_count = starts.len().max(1);
         let fold_map = FoldMap::new(line_count, folds);
-        Self::build_with_folds_inner(source, starts, fold_map, None, opts, true)
+        Self::build_with_folds_inner(source, starts, fold_map, None, opts, true, false)
     }
 
     pub(in crate::code_editor) fn build_with_folds_inner(
@@ -34,6 +34,7 @@ impl CodeLayoutSnapshot {
         byte_map: Option<FoldByteMap>,
         opts: CodeLayoutOptions<'_>,
         measure_rows: bool,
+        secure: bool,
     ) -> Self {
         let first_line = opts.first_line.max(1);
         let pad_y = if opts.pad_y.is_finite() { opts.pad_y.max(0.0) } else { 0.0 };
@@ -55,18 +56,12 @@ impl CodeLayoutSnapshot {
 
         let display = byte_map.display_text(source);
         let measurer = SnapshotMeasurer(rune::text::active_measurer());
-        let measured = if !measure_rows || display.is_empty() {
-            Vec::new()
-        } else {
+        let mut per_line_rows: Vec<Vec<MeasuredRow>> = Vec::new();
+        if measure_rows && !display.is_empty() && vis_count > 0 {
             let mut layout_opts = RichLayoutOptions::new().direction(Direction::Ltr);
             if wrap_width.is_some() && opts.wrap_anywhere {
                 layout_opts = layout_opts.wrap_anywhere();
             }
-            rune::text::measure_line_metrics_with(&display, opts.style, wrap_width, layout_opts)
-        };
-
-        let mut per_line_rows: Vec<Vec<MeasuredRow>> = Vec::new();
-        if !measured.is_empty() && vis_count > 0 {
             let disp_bytes = display.as_bytes();
             let disp_starts: Vec<usize> = vis_sources
                 .iter()
@@ -76,29 +71,37 @@ impl CodeLayoutSnapshot {
             let trailing_nl = disp_bytes.last() == Some(&b'\n');
             let last_disp = disp_starts[disp_starts.len() - 1];
             let mut vis_idx = 0usize;
-            for line in measured {
-                let start = line.range.start.min(disp_bytes.len());
-                let end = line.range.end.min(disp_bytes.len()).max(start);
-                if line.range.is_empty()
-                    && start == disp_bytes.len()
-                    && trailing_nl
-                    && last_disp < disp_bytes.len()
-                {
-                    continue;
-                }
-                while vis_idx + 1 < disp_starts.len() && disp_starts[vis_idx + 1] <= start {
-                    vis_idx += 1;
-                }
-                let src_start = source.floor_char_boundary(byte_map.display_to_source_byte(start));
-                let src_end = source
-                    .floor_char_boundary(byte_map.display_to_source_byte(end))
-                    .max(src_start);
-                per_line_rows[vis_idx].push(MeasuredRow {
-                    range: src_start..src_end,
-                    block_min: line.block_min,
-                    block_max: line.block_max,
-                });
-            }
+            rune::text::stream_line_metrics_with(
+                &display,
+                opts.style,
+                wrap_width,
+                layout_opts,
+                secure,
+                |line| {
+                    let start = line.range.start.min(disp_bytes.len());
+                    let end = line.range.end.min(disp_bytes.len()).max(start);
+                    if line.range.is_empty()
+                        && start == disp_bytes.len()
+                        && trailing_nl
+                        && last_disp < disp_bytes.len()
+                    {
+                        return;
+                    }
+                    while vis_idx + 1 < disp_starts.len() && disp_starts[vis_idx + 1] <= start {
+                        vis_idx += 1;
+                    }
+                    let src_start =
+                        source.floor_char_boundary(byte_map.display_to_source_byte(start));
+                    let src_end = source
+                        .floor_char_boundary(byte_map.display_to_source_byte(end))
+                        .max(src_start);
+                    per_line_rows[vis_idx].push(MeasuredRow {
+                        range: src_start..src_end,
+                        block_min: line.block_min,
+                        block_max: line.block_max,
+                    });
+                },
+            );
         }
 
         let mut prev_row_y = 0.0f32;
@@ -161,6 +164,7 @@ impl CodeLayoutSnapshot {
             style: opts.style,
             measurer,
             display: display.into_owned().into_boxed_str(),
+            folded_source: (folds.has_collapsed() || !byte_map.is_empty()).then(|| Box::from(source)),
             line_starts: starts.into_boxed_slice(),
             line_ends,
             visible_lines: visible_lines.into_boxed_slice(),
@@ -264,25 +268,34 @@ impl CodeLayoutSnapshot {
         self.rows.visible_lines.get(vis_idx).copied()
     }
 
-    /// Maps an authored UTF-8 `byte` offset (clamped to `source_len`) to 0-based `(line, col)`.
+    fn floor_source_char_boundary(&self, byte: usize) -> usize {
+        let clamped = byte.min(self.source_len());
+        let source: &str = self.rows.folded_source.as_deref().unwrap_or(&self.rows.display);
+        source.floor_char_boundary(clamped)
+    }
+
+    /// Maps an authored UTF-8 `byte` offset (clamped to `source_len` and floored to a valid char
+    /// boundary) to 0-based `(line, col)`.
     pub fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
         if self.rows.line_starts.is_empty() {
             return (0, 0);
         }
-        let clamped = byte.min(self.source_len());
+        let clamped = self.floor_source_char_boundary(byte);
         let next = self.rows.line_starts.partition_point(|&s| s <= clamped);
         let line = next.saturating_sub(1);
         (line, clamped.saturating_sub(self.rows.line_starts[line]))
     }
 
     /// Maps a 0-based `(line, col)` pair to an authored UTF-8 byte offset, clamping `line` to the
-    /// last line and `col` to that line's content end (so out-of-range columns stay on `line`).
+    /// last line and `col` to that line's content end (floored to a valid char boundary so
+    /// out-of-range columns stay on `line`).
     pub fn line_col_to_byte(&self, line: usize, col: usize) -> usize {
         if self.rows.line_starts.is_empty() {
             return 0;
         }
         let idx = line.min(self.rows.line_starts.len() - 1);
-        self.rows.line_starts[idx].saturating_add(col).min(self.rows.line_ends[idx])
+        let raw = self.rows.line_starts[idx].saturating_add(col).min(self.rows.line_ends[idx]);
+        self.floor_source_char_boundary(raw)
     }
 
     /// Maps an authored byte offset to a displayed byte offset across collapsed folds in
@@ -311,13 +324,14 @@ impl CodeLayoutSnapshot {
         Some(rows[next.saturating_sub(1).min(rows.len() - 1)])
     }
 
-    /// Returns the rendered [`VisualRow`] holding authored UTF-8 `byte` (clamped to `source_len`;
+    /// Returns the rendered [`VisualRow`] holding authored UTF-8 `byte` (clamped to `source_len`
+    /// and floored to a valid char boundary;
     /// bytes inside a collapsed fold body snap to the first visual row of the enclosing header).
     pub fn visual_row_for_byte(&self, byte: usize) -> Option<VisualRow> {
         if self.rows.visual_rows.is_empty() {
             return None;
         }
-        let clamped = byte.min(self.source_len());
+        let clamped = self.floor_source_char_boundary(byte);
         let (src_line, _) = self.byte_to_line_col(clamped);
         let metrics = self.visible_line_for_source(src_line)?;
         if self.folds.is_line_hidden(src_line) {
@@ -342,13 +356,14 @@ impl CodeLayoutSnapshot {
     }
 
     /// Text-local `[x, y]` coordinates in points for authored UTF-8 `byte` (clamped to
-    /// `source_len`; bytes inside a collapsed fold body snap to the start of the enclosing fold
+    /// `source_len` and floored to a valid char boundary; bytes inside a collapsed fold body snap
+    /// to the start of the enclosing fold
     /// header's first visual row).
     pub fn position_for_byte(&self, byte: usize) -> [f32; 2] {
         if self.rows.visual_rows.is_empty() {
             return [0.0, 0.0];
         }
-        let clamped = byte.min(self.source_len());
+        let clamped = self.floor_source_char_boundary(byte);
         let Some(row) = self.visual_row_for_byte(clamped) else {
             return [0.0, 0.0];
         };
@@ -413,9 +428,10 @@ impl CodeLayoutSnapshot {
         self.visual_row_for_line_col(line, col).map_or(0.0, |r| r.y)
     }
 
-    /// Builds a [`SourceAnchor`] for authored UTF-8 `byte` with `pixel_offset`.
+    /// Builds a [`SourceAnchor`] for authored UTF-8 `byte` (clamped to `source_len` and floored
+    /// to a valid char boundary) with `pixel_offset`.
     pub fn anchor_for_byte(&self, byte: usize, pixel_offset: f32) -> SourceAnchor {
-        let clamped = byte.min(self.source_len());
+        let clamped = self.floor_source_char_boundary(byte);
         let (line, col) = self.byte_to_line_col(clamped);
         let offset = if pixel_offset.is_finite() { pixel_offset } else { 0.0 };
         SourceAnchor { line, col, byte: clamped, pixel_offset: offset }

@@ -137,33 +137,36 @@ fn a_frame_that_draws_the_same_pixels_is_the_same() {
     assert!(!rt.text.atlas.take_fills().is_empty());
     assert!(p.same(&rt, &config), "draining the queued fills restores match");
 
-    // An atlas page eviction advances `resets` and clears `dirty`, without advancing `rasterized`.
-    const ICON: crate::text::Icon = crate::text::Icon {
-        name: "box",
-        view: 16.0,
-        body: r#"<rect x="1" y="1" width="14" height="14" fill="currentColor"/>"#,
-    };
-    for px in [1500, 1501, 1502] {
-        assert!(rt.text.icon_quad(&ICON, px, [0.0, 0.0]).is_some());
+    #[cfg(feature = "icons")]
+    {
+        // An atlas page eviction advances `resets` and clears `dirty`, without advancing `rasterized`.
+        const ICON: crate::text::Icon = crate::text::Icon {
+            name: "box",
+            view: 16.0,
+            body: r#"<rect x="1" y="1" width="14" height="14" fill="currentColor"/>"#,
+        };
+        for px in [1500, 1501, 1502] {
+            assert!(rt.text.icon_quad(&ICON, px, [0.0, 0.0]).is_some());
+        }
+        // End the burst frame (zeroing `live_texels` while keeping the overflow page), then record.
+        rt.text.begin_frame();
+        rt.text.atlas.dirty = None;
+        for page in &mut rt.text.atlas.pages { page.dirty = None; }
+        let _ = rt.text.atlas.take_fills();
+        Presented::record(&mut presented, &rt, &config, false);
+        let p = presented.as_ref().unwrap();
+        let (rasterized_before, resets_before) = (rt.text.atlas.rasterized(), rt.text.atlas.resets());
+        rt.text.begin_frame();
+        assert!(rt.text.atlas.resets() > resets_before, "expected atlas page eviction");
+        assert_eq!(rt.text.atlas.rasterized(), rasterized_before);
+        assert!(rt.text.atlas.dirty.is_none() && rt.text.atlas.pages.iter().all(|pg| pg.dirty.is_none()));
+        assert!(!p.same(&rt, &config), "an atlas reset draws again even with dirty cleared");
     }
-    // End the burst frame (zeroing `live_texels` while keeping the overflow page), then record.
-    rt.text.begin_frame();
-    rt.text.atlas.dirty = None;
-    for page in &mut rt.text.atlas.pages { page.dirty = None; }
-    let _ = rt.text.atlas.take_fills();
-    Presented::record(&mut presented, &rt, &config, false);
-    let p = presented.as_ref().unwrap();
-    let (rasterized_before, resets_before) = (rt.text.atlas.rasterized(), rt.text.atlas.resets());
-    rt.text.begin_frame();
-    assert!(rt.text.atlas.resets() > resets_before, "expected atlas page eviction");
-    assert_eq!(rt.text.atlas.rasterized(), rasterized_before);
-    assert!(rt.text.atlas.dirty.is_none() && rt.text.atlas.pages.iter().all(|pg| pg.dirty.is_none()));
-    assert!(!p.same(&rt, &config), "an atlas reset draws again even with dirty cleared");
 
     rt.update(|n, _| *n = 8);
     rt.settle_all();
     rt.frame(0.0);
-    assert!(!p.same(&rt, &config), "a change on screen draws again");
+    assert!(!presented.as_ref().unwrap().same(&rt, &config), "a change on screen draws again");
 }
 
 /// A timer frame that draws the same pixels still takes its drawable while a poll steps on the
@@ -661,7 +664,7 @@ fn a_window_s_first_updates_can_register_on_a_later_window() {
 /// the startup batch runs the press first, on this host's state.
 #[test]
 fn a_shortcut_pressed_before_launch_runs_before_the_updates_queued_after_it() {
-    use crate::{App, AppSpec, el};
+    use crate::{App, AppSpec, el, shortcuts::ShortcutsHubExt as _};
     type S = Vec<String>;
     const CHORD: &str = "ctrl+alt+shift+f19";
     let app: App<S> = App::new(AppSpec::new("startup", (10.0, 10.0), Vec::new, |_, _| el()))
@@ -669,7 +672,7 @@ fn a_shortcut_pressed_before_launch_runs_before_the_updates_queued_after_it() {
     // As Host::new: the guard attaches and registers the App's shortcuts.
     let shortcuts = crate::shortcuts::Guard::attach(&app.shared, Arc::new(|| {}), true, false);
     // The press, queued as the backend's sink queues it, on the thread that owns the engine.
-    app.shared.shortcuts.fire(&CHORD.parse().unwrap()).unwrap();
+    app.shared.shortcuts.hub().fire(&CHORD.parse().unwrap()).unwrap();
     let handle = app.handle();
     std::thread::spawn(move || handle.update(|s: &mut S, _| { let seen = s.len(); s.push(format!("saw {seen}")); })).join().unwrap();
     // As Host::resume.

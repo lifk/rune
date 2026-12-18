@@ -12,12 +12,12 @@ node-graph = []
 serde = ["dep:serde"]
 
 [dependencies]
-rune = { workspace = true }
+rune = { workspace = true, features = ["text-edit", "text-full", "virtual-list"] }
 serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true, features = ["split"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 
 [lints]
 workspace = true

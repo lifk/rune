@@ -43,6 +43,20 @@ pub(crate) const GESTURE_PHASE_CHANGED: f64 = 1.0;
 /// Safari `GestureEvent` phase code for `gestureend` / cancel (`GesturePhase::Ended`).
 pub(crate) const GESTURE_PHASE_ENDED: f64 = 2.0;
 
+/// Normalizes a signed 32-bit DOM `PointerEvent.pointerId` into an unsigned 32-bit identity
+/// widened to `u64`, matching JS `pointerId >>> 0` and preventing iOS Safari sign extension.
+#[inline]
+pub(crate) const fn normalize_web_pointer_id_i32(raw: i32) -> u64 {
+    raw as u32 as u64
+}
+
+/// Encodes a Web touch `pointerId` for lookup in `bridge.js` as an exact 32-bit unsigned integer
+/// inside IEEE-754 `f64`'s 53-bit significand (matching `rawId >>> 0`).
+#[inline]
+pub(crate) const fn encode_web_touch_lookup_id(id: u64) -> f64 {
+    (id as u32) as f64
+}
+
 /// Encodes a winit `TouchPhase` into the `bridge.js` `touchRing` phase tag.
 pub(crate) const fn web_touch_phase_code(phase: winit::event::TouchPhase) -> u8 {
     match phase {
@@ -53,15 +67,7 @@ pub(crate) const fn web_touch_phase_code(phase: winit::event::TouchPhase) -> u8 
     }
 }
 
-/// Decoded Safari/WebKit trackpad `GestureEvent` sample ready for host dispatch.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct WebGestureEvent {
-    pub phase: crate::GesturePhase,
-    pub scale_delta: f32,
-    pub rotation_deg: f32,
-    pub point: Option<(f32, f32)>,
-    pub cancelled: bool,
-}
+pub(crate) use crate::platform::target_hooks::WebGestureEvent;
 
 /// Decodes a 6-lane Safari `GestureEvent` buffer captured in `web/bridge.js`.
 ///

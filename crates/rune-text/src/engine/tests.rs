@@ -1,5 +1,5 @@
 //! Standalone first-party `crate::engine` 0-ULP invariants:
-//! `rebreak_into` vs fresh `break_paragraph`, ASCII fast path vs `harfrust`, UAX #9 L1 trailing
+//! `rebreak_into` vs fresh `break_paragraph`, ASCII fast path vs `rune-font`, UAX #9 L1 trailing
 //! whitespace & balanced isolates, `byte_order_ltr`, `no_wrap`, `total_fit`, emoji DFA,
 //! CRLF/combining, multi-span, empty text, and per-line `char_cap`.
 
@@ -267,11 +267,13 @@ fn with_uniform_advance(mut font: Vec<u8>, advance: u16) -> Vec<u8> {
 }
 
 fn font_family_name(face: &crate::engine::ShapedFace) -> String {
-    use skrifa::{FontRef, MetadataProvider, string::StringId};
+    use rune_font::{FontRef, name_id};
     FontRef::from_index(face.blob.as_ref(), face.index)
         .ok()
         .and_then(|f| {
-            f.localized_strings(StringId::FAMILY_NAME)
+            f.name()
+                .ok()?
+                .localized_strings(name_id::FAMILY)
                 .english_or_first()
                 .map(|v| v.to_string())
         })
@@ -336,8 +338,8 @@ fn shape_and_break_with_locale(
 fn cjk_common_punctuation_falls_back_to_cjk_script_while_latin_stays_in_inter() {
     use crate::engine::unicode::{is_cjk_common_char, is_cjk_script};
     use crate::fonts::locale::{FallbackKey, Script};
-    use crate::fonts::system_fonts::tests::make_test_font;
-    use icu_properties::props::Script as IcuScript;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
+    use rune_unicode::Script as IcuScript;
 
     assert!(is_cjk_script(IcuScript::Han));
     assert!(is_cjk_script(IcuScript::Hiragana));
@@ -433,7 +435,7 @@ fn cjk_common_punctuation_falls_back_to_cjk_script_while_latin_stays_in_inter() 
 #[test]
 fn cjk_common_punctuation_respects_locale_and_preserves_single_run_kana_hira() {
     use crate::fonts::locale::{FallbackKey, Language, Script};
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let mut fonts = FontCollection::new();
     fonts.register_fonts(FontBlob::from_static(INTER), None);
@@ -518,7 +520,7 @@ fn cjk_common_punctuation_respects_locale_and_preserves_single_run_kana_hira() {
 fn face_select_zero_coverage_falls_through_and_keeps_primary_when_uncovered() {
     use crate::engine::shaper::cluster_map::{GraphemeCluster, select_face_for_cluster};
     use crate::fonts::locale::{Attributes, Script};
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let mut cluster = GraphemeCluster::default();
     cluster.chars.push(('、', false, true));
@@ -603,4 +605,351 @@ fn face_select_zero_coverage_falls_through_and_keeps_primary_when_uncovered() {
     let comma_glyphs = glyphs_in_byte_range(&broken, comma..comma + '、'.len_utf8());
     assert_eq!(comma_glyphs.len(), 1);
     assert!(comma_glyphs[0].0 == "Collection Only CJK" && comma_glyphs[0].1 != 0);
+}
+
+#[test]
+fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_order() {
+    use crate::engine::{InlineBox, LogicalItem};
+
+    let mut h = Harness::new();
+    let default = SpanInput::plain(h.sans.clone(), 16.0);
+
+    // Unsorted boxes spanning `fi` inside `"afib"` and `"fi"` must split into separate runs,
+    // preventing cross-box ligation and keeping logical/visual box order sorted by byte index.
+    let fi_boxes = [InlineBox::new(20, 2, 8.0, 12.0), InlineBox::new(10, 1, 8.0, 12.0)];
+    let fi_shaped = h.scratch.shape_paragraph(
+        "fi", &default, &[], &fi_boxes, &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.fonts,
+    );
+    let fi_runs: Vec<_> = fi_shaped.runs.iter().map(|r| r.byte_range()).collect();
+    assert_eq!(fi_runs, vec![0..1, 1..2]);
+    assert!(fi_shaped.ligature_advances.is_empty());
+    assert!(fi_shaped.clusters.iter().all(|c| !c.is_ligature_cont()));
+    assert_eq!(
+        fi_shaped.inline_boxes.iter().map(|b| (b.inline_box.id, b.inline_box.index)).collect::<Vec<_>>(),
+        vec![(10, 1), (20, 2)],
+    );
+    assert_eq!(
+        fi_shaped.logical_items.as_slice(),
+        &[
+            LogicalItem::TextRun(0),
+            LogicalItem::InlineBox(0),
+            LogicalItem::TextRun(1),
+            LogicalItem::InlineBox(1),
+        ],
+    );
+    let fi_broken = h.scratch.break_paragraph(Arc::clone(&fi_shaped), &BreakParams::default());
+    let positioned: Vec<(u64, f32)> = fi_broken
+        .get(0)
+        .unwrap()
+        .items()
+        .filter_map(|it| match it {
+            PositionedItem::InlineBox(ib) => Some((ib.id, ib.x)),
+            PositionedItem::GlyphRun(_) => None,
+        })
+        .collect();
+    assert_eq!(positioned.len(), 2);
+    assert_eq!((positioned[0].0, positioned[1].0), (10, 20));
+    assert!(positioned[0].1 < positioned[1].1);
+
+    // Mid-UTF-8 (`4` inside 'é' at `3..5`), exact (`3`), out-of-bounds (`99`), and earlier (`1`)
+    // boxes snap to grapheme boundaries before stable-sorting (preserving `(1, 3)` before `(2, 3)`).
+    let utf8_boxes = [
+        InlineBox::new(1, 4, 10.0, 12.0),
+        InlineBox::new(2, 3, 10.0, 12.0),
+        InlineBox::new(3, 99, 10.0, 12.0),
+        InlineBox::new(0, 1, 10.0, 12.0),
+    ];
+    let utf8_shaped = h.scratch.shape_paragraph(
+        "café", &default, &[], &utf8_boxes, &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.fonts,
+    );
+    assert_eq!(
+        utf8_shaped.runs.iter().map(|r| r.byte_range()).collect::<Vec<_>>(),
+        vec![0..1, 1..3, 3..5],
+    );
+    assert_eq!(
+        utf8_shaped.inline_boxes.iter().map(|b| (b.inline_box.id, b.inline_box.index)).collect::<Vec<_>>(),
+        vec![(0, 1), (1, 3), (2, 3), (3, 5)],
+    );
+    assert_eq!(
+        utf8_shaped.logical_items.as_slice(),
+        &[
+            LogicalItem::TextRun(0),
+            LogicalItem::InlineBox(0),
+            LogicalItem::TextRun(1),
+            LogicalItem::InlineBox(1),
+            LogicalItem::InlineBox(2),
+            LogicalItem::TextRun(2),
+            LogicalItem::InlineBox(3),
+        ],
+    );
+
+    // Mid-grapheme boxes inside `e\u{0301}` (bytes `2..5` in `"a e\u{0301}z"`) snap to `2` in order.
+    let comb_boxes = [InlineBox::new(7, 4, 6.0, 12.0), InlineBox::new(8, 3, 6.0, 12.0)];
+    let comb_shaped = h.scratch.shape_paragraph(
+        "a e\u{0301}z", &default, &[], &comb_boxes, &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &h.fonts,
+    );
+    assert_eq!(
+        comb_shaped.runs.iter().map(|r| r.byte_range()).collect::<Vec<_>>(),
+        vec![0..2, 2..6],
+    );
+    assert_eq!(
+        comb_shaped.inline_boxes.iter().map(|b| (b.inline_box.id, b.inline_box.index)).collect::<Vec<_>>(),
+        vec![(7, 2), (8, 2)],
+    );
+    assert!(comb_shaped.clusters.iter().any(|c| c.byte_range() == (2..5)));
+
+    // Transparent zero-width overlay snaps its index without splitting runs or entering `logical_items`.
+    let mut overlay = InlineBox::new(42, 4, 0.0, 12.0);
+    overlay.transparent_break = true;
+    let ov_shaped = h.scratch.shape_paragraph(
+        "café", &default, &[], &[overlay], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.fonts,
+    );
+    assert_eq!(ov_shaped.runs.iter().map(|r| r.byte_range()).collect::<Vec<_>>(), vec![0..5]);
+    assert_eq!(ov_shaped.inline_boxes.len(), 1);
+    assert_eq!((ov_shaped.inline_boxes[0].inline_box.id, ov_shaped.inline_boxes[0].inline_box.index), (42, 3));
+    assert_eq!(ov_shaped.logical_items.as_slice(), &[LogicalItem::TextRun(0)]);
+}
+
+#[test]
+fn inline_box_snaps_to_analysis_graphemes_across_bidi_split_and_empty_fonts() {
+    use crate::engine::InlineBox;
+
+    let mut h = Harness::new();
+    let default = SpanInput::plain(h.sans.clone(), 16.0);
+
+    // U+0600 (`Prepend`, UAX #29 GB9b) joins with `'b'` into one grapheme (`1..4`) even when
+    // bidi splits it from `'b'` into separate shaped runs/clusters.
+    let bidi_shaped = h.scratch.shape_paragraph(
+        "a\u{0600}b", &default, &[], &[InlineBox::new(1, 3, 8.0, 12.0)], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &h.fonts,
+    );
+    assert!(!h.scratch.analysis.char_info()[2].is_grapheme_start());
+    assert_eq!(bidi_shaped.inline_boxes.len(), 1);
+    assert_eq!(bidi_shaped.inline_boxes[0].inline_box.index, 1);
+
+    // Empty `FontCollection` produces zero clusters, yet a mid-UTF-8 box (`4` inside `'é'`
+    // at `3..5`) still snaps to byte `3`.
+    let empty_fonts = FontCollection::new();
+    let empty_default = SpanInput::plain(FamilyStack::new(), 16.0);
+    let empty_shaped = h.scratch.shape_paragraph(
+        "café", &empty_default, &[], &[InlineBox::new(2, 4, 8.0, 12.0)], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &empty_fonts,
+    );
+    assert!(empty_shaped.clusters.is_empty());
+    assert_eq!(empty_shaped.inline_boxes.len(), 1);
+    assert_eq!(empty_shaped.inline_boxes[0].inline_box.index, 3);
+}
+
+#[test]
+fn span_boundary_inside_crlf_or_combining_grapheme_never_doubles_newline_or_tears_cluster() {
+    use crate::engine::InlineBox;
+
+    let mut h = Harness::new();
+    let default = SpanInput::plain(h.sans.clone(), 14.0);
+    let mut big = SpanInput::plain(h.sans.clone(), 22.0);
+
+    // Style override cutting between `\r` and `\n` in `"a\r\nb"` (both starting and ending at byte 2).
+    for range in [2..4, 1..2] {
+        big.range = range.clone();
+        let shaped = h.scratch.shape_paragraph(
+            "a\r\nb", &default, &[big.clone()], &[], &[], BaseDirection::Ltr,
+            AnalysisMode::default(), LineBreakConfig::default(), true, &h.fonts,
+        );
+        let nl: Vec<_> = shaped
+            .clusters
+            .iter()
+            .filter(|c| c.is_hard_line_break())
+            .map(|c| c.byte_range())
+            .collect();
+        assert_eq!(nl, vec![1..3], "override {range:?} must keep CRLF as one newline cluster");
+        let broken = h.scratch.break_paragraph(Arc::clone(&shaped), &BreakParams::default());
+        assert_eq!(broken.len(), 2, "override {range:?} must not double CRLF line count");
+        assert_eq!(broken.get(0).unwrap().break_reason(), BreakReason::Explicit);
+    }
+
+    // Inline box landing between `\r` and `\n` snaps to byte 1 without doubling the newline.
+    let box_crlf = h.scratch.shape_paragraph(
+        "a\r\nb", &default, &[], &[InlineBox::new(5, 2, 8.0, 12.0)], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &h.fonts,
+    );
+    let box_nl: Vec<_> = box_crlf
+        .clusters
+        .iter()
+        .filter(|c| c.is_hard_line_break())
+        .map(|c| c.byte_range())
+        .collect();
+    assert_eq!(box_nl, vec![1..3]);
+    assert_eq!(box_crlf.inline_boxes[0].inline_box.index, 1);
+
+    // Style override cutting between `'e'` and `'\u{0301}'` in `"cafe\u{0301}x"` (bytes `3..6`).
+    for range in [4..7, 0..4] {
+        big.range = range.clone();
+        let shaped = h.scratch.shape_paragraph(
+            "cafe\u{0301}x", &default, &[big.clone()], &[], &[], BaseDirection::Ltr,
+            AnalysisMode::default(), LineBreakConfig::default(), true, &h.fonts,
+        );
+        assert!(
+            shaped.clusters.iter().any(|c| c.byte_range() == (3..6)),
+            "override {range:?} tore combining grapheme: {:?}",
+            shaped.clusters.iter().map(|c| c.byte_range()).collect::<Vec<_>>(),
+        );
+        assert!(
+            !shaped.runs.iter().any(|r| r.byte_start == 4),
+            "override {range:?} must not start a run mid-grapheme",
+        );
+    }
+}
+
+#[test]
+fn variation_span_metrics_reuse_run_metrics_0ulp_and_clear_caches_shrinks_span_scratch() {
+    use crate::engine::shaped::ShapedParagraphBuilder;
+    use crate::engine::spans::{FlattenedStyles, SpanScratch, finalize_span_metrics, flatten_spans};
+    use crate::engine::{FontMetrics, InlineBox, Variation};
+
+    const INTER_VAR: &[u8] = include_bytes!("../../../../themes/opencode/assets/fonts/InterVariable.ttf");
+
+    let mut fonts = FontCollection::new();
+    fonts.register_fonts(FontBlob::from_static(INTER_VAR), None);
+    let inter = fonts.family_id("Inter").expect("InterVariable registered");
+    fonts.set_generic_families(GenericFamily::SansSerif, [inter]);
+    let mut sans = FamilyStack::new();
+    sans.push(inter);
+
+    let opsz_20 = [Variation::new(*b"opsz", 20.0)];
+    let opsz_32 = [Variation::new(*b"opsz", 32.0)];
+    let mut default = SpanInput::plain(sans.clone(), 20.0);
+    default.weight = FontWeight::new(600.0);
+    default.variations = &opsz_20;
+
+    let mut scratch = EngineScratch::new();
+    let single = scratch.shape_paragraph(
+        "Hello", &default, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), false, &fonts,
+    );
+    let run_m = single.font_metrics[single.runs[0].metrics_index as usize];
+    assert_eq!(single.span_metrics[0].ascent.to_bits(), run_m.ascent.to_bits());
+    assert_eq!(single.span_metrics[0].descent.to_bits(), run_m.descent.to_bits());
+
+    // Style 2 (`opsz=20`) owns the single run; style 0 (`opsz=20`) matches via `variations`,
+    // while shadowed style 1 (`opsz=32`) must miss the sentinel and resolve via `rune-font`.
+    let mut ov_diff = default.clone();
+    ov_diff.range = 0..2;
+    ov_diff.variations = &opsz_32;
+    let mut ov_same = default.clone();
+    ov_same.range = 0..2;
+    ov_same.letter_spacing = 1.0;
+
+    let mut flat_scratch = SpanScratch::default();
+    let overrides = [ov_diff.clone(), ov_same.clone()];
+    scratch.analyze_paragraph(
+        "ab", &[], BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(),
+    );
+    let flat = flatten_spans("ab", &default, &overrides, &mut flat_scratch);
+    let mut builder = ShapedParagraphBuilder::new(2, scratch.analysis.paragraph_level(), false);
+    scratch.shaper.shape_into("ab", &scratch.analysis, &flat, &[], &fonts, &mut builder);
+    assert_eq!(builder.runs.len(), 1);
+    assert_eq!(builder.run_style_indices, vec![2]);
+    assert_eq!(builder.font_metrics[builder.runs[0].metrics_index as usize], run_m);
+
+    let sentinel = FontMetrics { ascent: 123.5, descent: 45.25, ..FontMetrics::fallback(20.0) };
+    let sentinel_idx = builder.font_metrics.len() as u32;
+    builder.font_metrics.push(sentinel);
+    builder.runs[0].metrics_index = sentinel_idx;
+    finalize_span_metrics(&flat, &fonts, &mut builder, false);
+    assert_eq!(builder.span_metrics[0].ascent.to_bits(), sentinel.ascent.to_bits());
+    assert_eq!(builder.span_metrics[0].descent.to_bits(), sentinel.descent.to_bits());
+    assert_eq!(builder.span_metrics[2].ascent.to_bits(), sentinel.ascent.to_bits());
+    assert_eq!(builder.span_metrics[2].descent.to_bits(), sentinel.descent.to_bits());
+    assert_ne!(builder.span_metrics[1].ascent.to_bits(), sentinel.ascent.to_bits());
+
+    // Dead overrides (empty, out-of-bounds, inverted, collapsed mid-UTF-8) take `Single` fast path.
+    let mut dead_empty = default.clone();
+    dead_empty.range = 1..1;
+    let mut dead_oob = default.clone();
+    dead_oob.range = 10..20;
+    let mut dead_inv = default.clone();
+    #[allow(clippy::reversed_empty_ranges)]
+    {
+        dead_inv.range = 4..2;
+    }
+    let mut dead_mid = default.clone();
+    dead_mid.range = 3..4;
+    let mut dead_scratch = SpanScratch::default();
+    let dead_flat = flatten_spans(
+        "café", &default, &[dead_empty, dead_oob, dead_inv, dead_mid], &mut dead_scratch,
+    );
+    assert!(matches!(dead_flat.styles, FlattenedStyles::Single(_)));
+    assert!(!dead_flat.has_multiple_styles);
+    assert!(dead_flat.char_style_indices.is_empty());
+    assert_eq!(dead_flat.runs.len(), 1);
+    assert_eq!(dead_flat.runs[0].byte_range, 0..5);
+
+    // `EngineScratch::clear_caches` releases both `span_scratch` and `shaper` scratch capacity.
+    let _ = scratch.shape_paragraph(
+        "ab", &default, &overrides, &[InlineBox::new(1, 1, 8.0, 12.0)], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
+    );
+    assert!(scratch.span_scratch.total_capacity() > 0);
+    assert!(scratch.shaper.retained_bytes() > 0);
+    scratch.clear_caches();
+    assert_eq!(scratch.span_scratch.total_capacity(), 0);
+    assert_eq!(scratch.shaper.retained_bytes(), 0);
+}
+
+#[test]
+fn cjk_fallback_beats_symbol_tail_for_fullwidth_punct_only() {
+    use crate::fonts::locale::{FallbackKey, Script};
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
+
+    let mut fonts = FontCollection::new();
+    let reg = |fonts: &mut FontCollection, name: &str, cps: &[char]| {
+        fonts.register_fonts(FontBlob::from_vec(make_test_font(name, cps, false)), None)[0].0
+    };
+    let primary = reg(&mut fonts, "Mock Primary", &['A']);
+    let sym = reg(&mut fonts, "Mock Sym", &['？', '，', '！', '：', '；', '→', '⌘']);
+    let cjk = reg(&mut fonts, "Mock CJK", &['测', '试', '文', '字', '？', '，', '。', '！', '：', '；', '→', '⌘']);
+    let hani = Script::from_bytes(*b"Hani");
+    assert!(fonts.set_fallbacks(FallbackKey::new(hani, None), [cjk]));
+
+    let mut stack = FamilyStack::from_slice(&[primary, sym]);
+    stack.set_explicit_len(1);
+    assert_eq!(stack.explicit_len(), 1);
+    let mut scratch = EngineScratch::new();
+    let sample = "A测试文字？，。！：；→⌘";
+    let (_, broken) = shape_and_break_with_locale(&fonts, &mut scratch, &stack, sample, None);
+    for (idx, ch) in sample.char_indices() {
+        let g = glyphs_in_byte_range(&broken, idx..idx + ch.len_utf8());
+        let expected = match ch {
+            'A' => "Mock Primary",
+            '→' | '⌘' => "Mock Sym",
+            _ => "Mock CJK",
+        };
+        assert_eq!(g.len(), 1, "{ch:?}");
+        assert_eq!(g[0].0, expected, "char {ch:?} resolved to {:?}", g[0]);
+        assert_ne!(g[0].1, 0, "char {ch:?} must not be .notdef");
+    }
+
+    // Explicit user-listed symbol font keeps priority over CJK script fallback.
+    stack.set_explicit_len(2);
+    let (_, explicit_broken) = shape_and_break_with_locale(&fonts, &mut scratch, &stack, "测试？。", None);
+    for (idx, ch) in "测试？。".char_indices() {
+        let g = glyphs_in_byte_range(&explicit_broken, idx..idx + ch.len_utf8());
+        assert_eq!(g[0].0, if ch == '？' { "Mock Sym" } else { "Mock CJK" }, "{ch:?}");
+    }
+
+    // Symbol tail still covers fullwidth punctuation when no CJK fallback font has it.
+    let mut no_punct = FontCollection::new();
+    let p2 = reg(&mut no_punct, "Mock Primary", &['A']);
+    let s2 = reg(&mut no_punct, "Mock Sym", &['？']);
+    let c2 = reg(&mut no_punct, "Mock CJK", &['测']);
+    assert!(no_punct.set_fallbacks(FallbackKey::new(hani, None), [c2]));
+    let mut st2 = FamilyStack::from_slice(&[p2, s2]);
+    st2.set_explicit_len(1);
+    let (_, tail_broken) = shape_and_break_with_locale(&no_punct, &mut scratch, &st2, "测？", None);
+    let q_idx = "测".len();
+    assert_eq!(glyphs_in_byte_range(&tail_broken, q_idx..q_idx + '？'.len_utf8())[0].0, "Mock Sym");
 }

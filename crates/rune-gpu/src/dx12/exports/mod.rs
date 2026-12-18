@@ -14,9 +14,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use raw_window_handle::RawWindowHandle;
-use windows::Win32::Foundation::{HWND, LUID};
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIFactory4};
+use rune_win32::Win32::Foundation::{HWND, LUID};
+use crate::win_com::d3d12::*;
+use crate::win_com::{DxWrapper, IDCompositionVisual, IDXGIAdapter1, IDXGIFactory4};
 
 pub use raw_window_handle as rwh;
 
@@ -24,7 +24,7 @@ pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize, BufferUsages,
     CreateSurfaceError, DeviceDescriptor, DeviceKey,
-    DownlevelCapabilities, ErrorFilter, ExternalTextureParams, Features,
+    ErrorFilter, ExternalTextureParams, Features,
     InstanceDescriptor, InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError,
     PollStatus, PollType, PresentationTimestamp, QuerySetDescriptor, RequestAdapterError,
     RequestAdapterOptions, RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor,
@@ -198,7 +198,7 @@ impl Instance {
                 }
                 // SAFETY: caller guarantees `visual_ptr` is a valid live `IDCompositionVisual` COM pointer.
                 let visual = unsafe {
-                    <windows::Win32::Graphics::DirectComposition::IDCompositionVisual as windows::core::Interface>::from_raw_borrowed(&visual_ptr)
+                    IDCompositionVisual::from_raw_borrowed(&visual_ptr)
                 }
                 .ok_or_else(|| CreateSurfaceError::from_message("null IDCompositionVisual pointer"))?
                 .clone();
@@ -225,7 +225,7 @@ impl Instance {
                 "DX12 surface requires a Win32 HWND window handle",
             ));
         };
-        let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+        let hwnd: HWND = h.hwnd.get() as *mut core::ffi::c_void;
         // SAFETY: caller upholds `hwnd` validity and lifetime.
         Ok(unsafe { inst.create_surface_for_hwnd(hwnd) })
     }
@@ -267,7 +267,6 @@ impl Adapter {
     #[must_use] pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 { self.0.raw_dxgi_adapter() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
-    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
     #[must_use] pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
         self.0.is_surface_supported(&surface.raw)
     }

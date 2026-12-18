@@ -18,13 +18,13 @@
 //! # }
 //! ```
 
-use bytemuck::{Pod, Zeroable};
+#![forbid(unsafe_code)]
 
 use crate::{FLAG_EMISSIVE, Prim};
 
 /// One glass slab, in device px.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glass {
     pub a: [f32; 4],
     pub b: [f32; 4],
@@ -127,7 +127,7 @@ impl Glass {
 
 /// A glowing UI element as a sphere light for the glass's highlights.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassLight {
     /// x, y, z, radius
     pub pos: [f32; 4],
@@ -146,11 +146,26 @@ impl GlassLight {
         if p.flags() & FLAG_EMISSIVE == 0 {
             return None;
         }
-        let r = 0.5 * (p.rect[2] * p.rect[3]).sqrt();
-        Some(GlassLight {
-            pos: [p.rect[0] + p.rect[2] * 0.5, p.rect[1] + p.rect[3] * 0.5, z, r],
-            color: [p.emit[0] * gain, p.emit[1] * gain, p.emit[2] * gain, 0.0],
-        })
+        if !z.is_finite()
+            || !gain.is_finite()
+            || !p.rect.iter().all(|v| v.is_finite())
+            || !p.emit[..3].iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let w = f64::from(p.rect[2]);
+        let h = f64::from(p.rect[3]);
+        let pos = [
+            (f64::from(p.rect[0]) + w * 0.5) as f32,
+            (f64::from(p.rect[1]) + h * 0.5) as f32,
+            z,
+            (0.5 * (w * h).max(0.0).sqrt()) as f32,
+        ];
+        let color = [p.emit[0] * gain, p.emit[1] * gain, p.emit[2] * gain, 0.0];
+        if !pos.iter().all(|v| v.is_finite()) || !color[..3].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(GlassLight { pos, color })
     }
 }
 
@@ -173,7 +188,7 @@ impl Default for GlassSettings {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 pub(crate) struct GlassU {
     pub(crate) size: [f32; 4],
     pub(crate) misc: [f32; 4],
@@ -186,6 +201,13 @@ const _: () = {
     assert!(std::mem::offset_of!(GlassU, misc) == 16);
     assert!(std::mem::offset_of!(GlassU, shadow) == 32);
 };
+
+impl GlassU {
+    #[inline]
+    const fn to_rows(&self) -> [[f32; 4]; 3] {
+        [self.size, self.misc, self.shadow]
+    }
+}
 
 /// Initial storage capacity for glass slabs before growing on demand.
 const INITIAL_GLASS: usize = 8;
@@ -349,7 +371,13 @@ impl GlassRenderer {
                 crate::bgl::sampler(6, f),
             ],
         );
-        let pipeline = |label: &str, src: &'static str, vs: &str, fs: &str, layout: &rune_gpu::BindGroupLayout, fmt: rune_gpu::TextureFormat| {
+        let pipeline = |label: &str,
+                        src: &'static str,
+                        vs: &str,
+                        fs: &str,
+                        fs_module: Option<&rune_gpu::ShaderModule>,
+                        layout: &rune_gpu::BindGroupLayout,
+                        fmt: rune_gpu::TextureFormat| {
             let m = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some(label), source: rune_gpu::ShaderSource::Wgsl(src.into()) });
             let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
             device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
@@ -360,7 +388,7 @@ impl GlassRenderer {
                 depth_stencil: None,
                 multisample: Default::default(),
                 fragment: Some(rune_gpu::FragmentState {
-                    module: &m,
+                    module: fs_module.unwrap_or(&m),
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
                     targets: &[Some(rune_gpu::ColorTargetState { format: fmt, blend: None, write_mask: rune_gpu::ColorWrites::ALL })],
@@ -369,9 +397,13 @@ impl GlassRenderer {
                 cache: None,
             })
         };
-        let pipe = pipeline("glass", section("glass"), "vs", "fs", &bgl, format);
+        #[cfg(target_os = "windows")]
+        let warp_fs = crate::dxbc::warp_glass_fs_module(device);
+        #[cfg(not(target_os = "windows"))]
+        let warp_fs: Option<rune_gpu::ShaderModule> = None;
+        let pipe = pipeline("glass", section("glass"), "vs", "fs", warp_fs.as_ref(), &bgl, format);
         let down_bgl = crate::layout(device, "glass down", &[crate::bgl::f2(0, f), crate::bgl::sampler(1, f)]);
-        let down = pipeline("glass down", section("pyramid"), "vs_down", "fs_down", &down_bgl, rune_gpu::TextureFormat::Rgba16Float);
+        let down = pipeline("glass down", section("pyramid"), "vs_down", "fs_down", None, &down_bgl, rune_gpu::TextureFormat::Rgba16Float);
         let dims = pyramid_mip_dims(width, height);
         let half = dims[0];
         let mips = dims.len() as u32;
@@ -499,7 +531,7 @@ impl GlassRenderer {
             misc: [self.mips as f32, settings.env, settings.shadow, settings.caustic],
             shadow: [settings.shadow_offset[0], settings.shadow_offset[1], settings.shadow_blur, 0.0],
         };
-        staging.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
+        staging.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u.to_rows()));
         staging.flush(encoder);
         if ng > 0 {
             let first = self.first_bg.get(backdrop.clone(), || {

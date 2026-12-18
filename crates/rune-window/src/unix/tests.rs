@@ -8,7 +8,7 @@ use crate::unix::xkb::keymap::{keysym_location, keysym_to_key};
 
 #[test]
 fn xkb_maps_meta_keysyms_to_named_meta_with_sided_locations() {
-    use xkbcommon_dl::keysyms;
+    use rune_xkb::keysyms;
     assert_eq!(keysym_to_key(keysyms::Meta_L), Key::Named(NamedKey::Meta));
     assert_eq!(keysym_to_key(keysyms::Meta_R), Key::Named(NamedKey::Meta));
     assert_eq!(keysym_location(keysyms::Meta_L), KeyLocation::Left);
@@ -57,9 +57,9 @@ fn timer_queue_orders_cancels_and_pops_due() {
     assert_eq!(q.next_deadline(), None);
 }
 
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 mod wayland_tests {
-    use wayland_client::protocol::wl_pointer::AxisSource;
+    use rune_wayland::protocol::wl_pointer::AxisSource;
 
     use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
     use crate::event::{MouseScrollDelta, TouchPhase};
@@ -67,6 +67,7 @@ mod wayland_tests {
     use crate::unix::wayland::seat::axis::{
         AxisFrame, PendingAxisFrame, translate_axis_frame, value120_to_lines,
     };
+    #[cfg(feature = "wayland-full")]
     use crate::unix::wayland::seat::gestures::{
         PinchState, pinch_rotation_delta, pinch_scale_delta,
     };
@@ -76,7 +77,9 @@ mod wayland_tests {
         opaque_region_rects, parse_wm_capabilities, position_within_surface,
         suspended_occlusion_transition,
     };
-    use crate::window::{WaylandWmCapabilities, WindowId};
+    use crate::window::WaylandWmCapabilities;
+    #[cfg(feature = "wayland-full")]
+    use crate::window::WindowId;
 
     #[test]
     fn empty_sink_read_sets_dispatched_only_when_wake_flag_enabled() {
@@ -127,6 +130,7 @@ mod wayland_tests {
         assert_eq!(touches.latest(), None);
     }
 
+    #[cfg(feature = "wayland-full")]
     #[test]
     fn wayland_icon_center_pads_non_square_rgba_to_square_premultiplied_argb() {
         use crate::unix::wayland::icon::rgba_to_square_premultiplied_argb8888;
@@ -186,7 +190,7 @@ mod wayland_tests {
             ..prev
         };
         let sz = LogicalSize::new(800, 600);
-        let outcome = evaluate_configure(6, Some(prev), next, sz, sz);
+        let outcome = evaluate_configure(6, Some(prev), next, true, sz, sz);
         assert!(!outcome.resized);
         assert_eq!(outcome.occluded, Some(true));
 
@@ -219,6 +223,7 @@ mod wayland_tests {
         assert!(!caps.contains(WaylandWmCapabilities::FULLSCREEN));
     }
 
+    #[cfg(feature = "wayland-full")]
     #[test]
     fn pinch_state_scale_and_ccw_rotation() {
         let mut prev = 1.0;
@@ -278,8 +283,8 @@ mod wayland_tests {
 mod x11_tests {
     use std::path::PathBuf;
 
-    use x11rb::protocol::sync;
-    use x11rb::protocol::xinput::{NotifyDetail, NotifyMode};
+    use rune_x11::sync;
+    use rune_x11::xinput::{NotifyDetail, NotifyMode};
 
     use crate::dpi::{LogicalSize, PhysicalSize, Size};
     use crate::unix::x11::dnd::{Dnd, DndDataParseError, DndState};
@@ -368,6 +373,8 @@ mod x11_tests {
     fn xinput2_focus_filter_ignores_grab_ungrab_and_pointer() {
         assert!(ignores_xinput2_focus(NotifyMode::GRAB, NotifyDetail::ANCESTOR));
         assert!(ignores_xinput2_focus(NotifyMode::UNGRAB, NotifyDetail::NONLINEAR));
+        assert!(ignores_xinput2_focus(NotifyMode::PASSIVE_GRAB, NotifyDetail::ANCESTOR));
+        assert!(ignores_xinput2_focus(NotifyMode::PASSIVE_UNGRAB, NotifyDetail::NONLINEAR));
         assert!(ignores_xinput2_focus(NotifyMode::NORMAL, NotifyDetail::POINTER));
         assert!(ignores_xinput2_focus(NotifyMode::WHILE_GRABBED, NotifyDetail::POINTER));
 
@@ -449,7 +456,7 @@ fn xkb_read_utf8_snprintf_handles_empty_error_stack_boundary_heap_and_invalid_ut
     assert_eq!(read_utf8_snprintf(sim(&[0xff, 0xfe])), None);
 }
 
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 #[test]
 fn wayland_serial_tracker_records_press_popup_and_input_serials() {
     use crate::platform::wayland::{WaylandCapturedSerial, WaylandSerialKind};
@@ -494,7 +501,7 @@ fn wayland_serial_tracker_records_press_popup_and_input_serials() {
     tracker.on_surface_destroyed(20);
     assert_eq!(tracker.latest_popup_grab(20), None);
 }
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 #[test]
 fn wayland_output_snapshot_stages_until_done_and_commits_v1_immediately() {
     use crate::unix::wayland::output::OutputSnapshotState;
@@ -536,7 +543,7 @@ fn wayland_output_snapshot_stages_until_done_and_commits_v1_immediately() {
     assert_eq!(out_v1.committed().unwrap().physical_size, (1920, 1080));
 }
 
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 #[test]
 fn wayland_set_parent_rejects_cross_display_and_self_parent() {
     use crate::unix::wayland::window::can_set_wayland_parent;

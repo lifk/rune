@@ -4,14 +4,14 @@ use rune::{Cx, El, Env, Key, KeyEvent, LinkHandler, LinkSecondaryHandler, Mods, 
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, k: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == k {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, k))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -183,4 +183,215 @@ fn markdown_slots_dispatches_pluggable_slots_and_interactive_tasks() {
     let task_after = find_a11y(&a11y_after, "doc-task-114").expect("task done");
     assert!(has_state(task_after, "checked"));
     assert!(!has_state(task_after, "disabled"));
+}
+
+#[test]
+fn markdown_slots_uses_unique_hierarchical_keys_and_caps_depth() {
+    use std::collections::HashSet;
+
+    fn collect_keys(v: &rune::rune_json::Value, seen: &mut HashSet<String>) {
+        if let Some(k) = v["key"].as_str() {
+            assert!(seen.insert(k.to_owned()), "duplicate element key: {k}");
+        }
+        if let Some(children) = v["children"].as_array() {
+            for c in children {
+                collect_keys(c, seen);
+            }
+        }
+    }
+
+    fn view(doc: &MarkdownDocument, _: &mut Cx<MarkdownDocument>) -> El {
+        MarkdownSlots::new("doc").build(doc)
+    }
+
+    let sep = || MarkdownBlock::ThematicBreak { source: 0..0 };
+    let doc = MarkdownDocument::new(vec![
+        MarkdownBlock::BlockQuote { blocks: (0..1025).map(|_| sep()).collect(), source: 0..0 },
+        MarkdownBlock::BlockQuote { blocks: vec![sep()], source: 0..0 },
+        MarkdownBlock::List {
+            ordered_start: None,
+            items: vec![
+                MarkdownListItem {
+                    task: None,
+                    blocks: (0..33).map(|_| sep()).collect(),
+                    source: 0..0,
+                },
+                MarkdownListItem { task: None, blocks: vec![sep()], source: 0..0 },
+            ],
+            source: 0..0,
+        },
+    ]);
+
+    let mut rt = Runtime::new(doc, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let a11y = rt.accessibility_json();
+    let mut seen = HashSet::new();
+    collect_keys(&a11y, &mut seen);
+    for expected in [
+        "doc",
+        "doc-b-0",
+        "doc-b-0-q-0",
+        "doc-b-0-q-1024",
+        "doc-b-1",
+        "doc-b-1-q-0",
+        "doc-b-2",
+        "doc-b-2-li-0",
+        "doc-b-2-li-0-b-0",
+        "doc-b-2-li-0-b-32",
+        "doc-b-2-li-1",
+        "doc-b-2-li-1-b-0",
+    ] {
+        assert!(seen.contains(expected), "missing key: {expected}");
+    }
+
+    // Empty root key leaves the root unkeyed while keeping list-item keys well-formed.
+    let unkeyed = MarkdownSlots::new("").build(&MarkdownDocument::new(vec![sep()]));
+    assert_eq!(unkeyed.key_ref(), None);
+
+    // Recursion stops at `MAX_MARKDOWN_DEPTH` (depths `0..128` render; depth `>= 128` is empty),
+    // and arbitrarily deep ASTs build and drop in `O(1)` call stack (verified on a 512 KiB stack).
+    fn check_deep_nesting_and_drop() {
+        use std::cell::Cell;
+
+        fn wrap_quotes(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
+            for _ in 0..depth {
+                inner = MarkdownBlock::BlockQuote { blocks: vec![inner], source: 0..0 };
+            }
+            inner
+        }
+
+        fn wrap_lists(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
+            for _ in 0..depth {
+                inner = MarkdownBlock::List {
+                    ordered_start: None,
+                    items: vec![MarkdownListItem { task: None, blocks: vec![inner], source: 0..0 }],
+                    source: 0..0,
+                };
+            }
+            inner
+        }
+
+        let leaf = MarkdownBlock::CodeBlock { language: None, code: "ok".into(), source: 0..2 };
+        let hits = Rc::new(Cell::new(0usize));
+        let hits_c = hits.clone();
+        let slots = MarkdownSlots::new("doc").code_slot(move |_| {
+            hits_c.set(hits_c.get() + 1);
+            row()
+        });
+
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+            slots::MAX_MARKDOWN_DEPTH - 1,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 1);
+
+        hits.set(0);
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+            slots::MAX_MARKDOWN_DEPTH,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 0);
+
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+            slots::MAX_MARKDOWN_DEPTH + 16,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 0);
+
+        let _ = slots.build(&MarkdownDocument::new(vec![wrap_lists(
+            slots::MAX_MARKDOWN_DEPTH,
+            leaf.clone(),
+        )]));
+        assert_eq!(hits.get(), 0);
+
+        // 512-deep nested lists and blockquotes must build and drop cleanly without overflowing.
+        let deep_lists = MarkdownDocument::new(vec![wrap_lists(512, leaf.clone())]);
+        let _ = slots.build(&deep_lists);
+        drop(deep_lists);
+        let deep_quotes = MarkdownDocument::new(vec![wrap_quotes(512, leaf)]);
+        let _ = slots.build(&deep_quotes);
+        drop(deep_quotes);
+        assert_eq!(hits.get(), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::Builder::new()
+        .name("markdown-slots-depth".into())
+        .stack_size(512 * 1024)
+        .spawn(check_deep_nesting_and_drop)
+        .expect("spawn markdown depth test thread")
+        .join()
+        .expect("markdown depth test panicked");
+    #[cfg(target_arch = "wasm32")]
+    check_deep_nesting_and_drop();
+}
+
+#[test]
+fn markdown_task_box_slot_chains_caller_press_and_key() {
+    struct App {
+        task_state: MarkdownTaskState,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let doc = MarkdownDocument::new(vec![MarkdownBlock::List {
+            ordered_start: None,
+            items: vec![MarkdownListItem {
+                task: Some((s.task_state, 114)),
+                blocks: vec![MarkdownBlock::Paragraph {
+                    inlines: vec![MarkdownInline::Text { text: "Ship".into(), source: 118..122 }],
+                    source: 118..122,
+                }],
+                source: 112..122,
+            }],
+            source: 112..122,
+        }]);
+        MarkdownSlots::new("doc")
+            .task_box_slot(|state, _| {
+                row()
+                    .size(24.0, 24.0)
+                    .on_press(|a: &mut App| a.log.push("caller-press"))
+                    .on_key(|a: &mut App, ev, _| {
+                        if matches!(&ev.key, Key::Text(t) if t == " ") {
+                            a.log.push("caller-key");
+                        }
+                        false
+                    })
+                    .child(text(state.marker()))
+            })
+            .on_task_toggle(|a: &mut App, _, next, _| {
+                a.task_state = next;
+                a.log.push("builder-toggle");
+            })
+            .build(&doc)
+    }
+
+    let mut rt = Runtime::new(
+        App { task_state: MarkdownTaskState::Open, log: Vec::new() },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let r = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("doc-task-114"))
+        .expect("task box")
+        .rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.task_state, MarkdownTaskState::Done);
+    assert_eq!(rt.state.log, ["caller-press", "builder-toggle"]);
+
+    rt.state.log.clear();
+    rt.update(|_, tx| tx.focus("doc-task-114", true));
+    rt.frame(0.016);
+    rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.task_state, MarkdownTaskState::Open);
+    assert_eq!(rt.state.log, ["caller-key", "builder-toggle"]);
 }

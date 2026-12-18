@@ -2,6 +2,8 @@
 //! `live_text_reflow`, `memo`, `selection_group`, `.secure()`, width relayout, native copy,
 //! Web `sync_copy` (`copy_text()`), and Web a11y.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use crate::el::{El, col, el, row, text, text_input};
 use crate::memo::memo;
 use crate::runtime::{Env, Runtime};
@@ -47,7 +49,7 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
     let max_x = flow
         .range_boxes(0, byte, true)
         .into_iter()
-        .map(|(bb, _)| bb.x1 as f32 / scale)
+        .map(|(bb, _)| bb.x1 / scale)
         .fold(0.0f32, f32::max);
     left + max_x
 }

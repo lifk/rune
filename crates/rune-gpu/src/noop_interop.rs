@@ -8,12 +8,10 @@
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vulkan_stubs {
-    use std::time::Duration;
-
-    use ash::vk;
+    use crate::vulkan::vk_ffi as vk;
 
     use crate::noop::command::NoopCommandEncoder;
-    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue, NoopSurface};
+    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue};
     use crate::noop::exports::{Texture, TextureDescriptor};
 
     impl NoopInstance {
@@ -31,9 +29,9 @@ mod vulkan_stubs {
     }
 
     impl NoopDevice {
-        #[must_use] pub const fn try_raw_vk_instance(&self) -> Option<&ash::Instance> { None }
+        #[must_use] pub const fn try_raw_vk_instance(&self) -> Option<&vk::Instance> { None }
         #[must_use] pub const fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> { None }
-        #[must_use] pub const fn try_raw_vk_device(&self) -> Option<&ash::Device> { None }
+        #[must_use] pub const fn try_raw_vk_device(&self) -> Option<&vk::Device> { None }
         #[must_use] pub const fn try_graphics_queue_family(&self) -> Option<u32> { None }
         #[must_use] pub const fn instance_api_version(&self) -> u32 { 0 }
         #[must_use] pub const fn has_queue_family_foreign(&self) -> bool { false }
@@ -83,11 +81,20 @@ mod vulkan_stubs {
         /// No-op stub; never invokes `f` because no Vulkan command buffer exists.
         pub unsafe fn with_raw_vk_cmd<R>(
             &mut self,
-            _f: impl FnOnce(&ash::Device, vk::CommandBuffer) -> R,
+            _f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
         ) -> Option<R> {
             None
         }
     }
+}
+
+// Shared across non-Apple Unix (Linux, Android, FreeBSD, etc.); uses no Vulkan FFI types and
+// stays disjoint from dx12_stubs::set_present_rects(&[RECT]) on Windows.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod unix_surface_stubs {
+    use std::time::Duration;
+
+    use crate::noop::NoopSurface;
 
     impl NoopSurface<'_> {
         #[must_use] pub const fn presents_rects(&self) -> bool { false }
@@ -98,12 +105,10 @@ mod vulkan_stubs {
 
 #[cfg(target_os = "windows")]
 mod dx12_stubs {
-    use windows::Win32::Foundation::{HANDLE, LUID, RECT};
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_STATES, ID3D12Device, ID3D12Fence, ID3D12Resource,
-    };
-    use windows::Win32::Graphics::Dxgi::{
-        DXGI_FRAME_STATISTICS, IDXGIAdapter1, IDXGIFactory4, IDXGISwapChain3,
+    use rune_win32::Win32::Foundation::{HANDLE, LUID, RECT};
+    use crate::win_com::{
+        D3D12_RESOURCE_STATES, DXGI_FRAME_STATISTICS, ID3D12Device, ID3D12Fence, ID3D12Resource,
+        IDXGIAdapter1, IDXGIFactory4, IDXGISwapChain3,
     };
 
     use crate::noop::resources::{NoopShaderModule, NoopTexture};
@@ -193,7 +198,7 @@ mod metal_stubs {
         #[must_use]
         pub const fn try_raw_metal_device(
             &self,
-        ) -> Option<&objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>> {
+        ) -> Option<&rune_objc::metal::MTLDevice> {
             None
         }
 
@@ -201,7 +206,7 @@ mod metal_stubs {
         #[must_use]
         pub fn texture_from_metal(
             &self,
-            _raw: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
+            _raw: rune_objc::Retained<rune_objc::metal::MTLTexture>,
             desc: &crate::noop::exports::TextureDescriptor<'_>,
             _owner: crate::metal::Owner,
         ) -> NoopTexture {
@@ -230,7 +235,7 @@ mod metal_stubs {
         #[cfg(feature = "metal-backend")]
         pub fn wait_for_metal_event(
             &mut self,
-            _event: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLEvent>,
+            _event: &rune_objc::metal::MTLEvent,
             _value: u64,
         ) {
         }
@@ -238,7 +243,7 @@ mod metal_stubs {
         #[cfg(feature = "metal-backend")]
         pub fn signal_metal_event_on_finish(
             &mut self,
-            _event: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLEvent>,
+            _event: &rune_objc::metal::MTLEvent,
             _value: u64,
         ) {
         }
@@ -246,7 +251,7 @@ mod metal_stubs {
 
     impl NoopSurface<'_> {
         #[must_use]
-        pub const fn layer(&self) -> Option<&objc2::runtime::AnyObject> {
+        pub const fn layer(&self) -> Option<&rune_objc::AnyObject> {
             None
         }
     }

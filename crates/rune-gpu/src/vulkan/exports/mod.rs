@@ -13,7 +13,7 @@ use core::future::{Ready, ready};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 pub use raw_window_handle as rwh;
 
@@ -21,7 +21,7 @@ pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize,
     CreateSurfaceError, DeviceDescriptor, DeviceKey,
-    DownlevelCapabilities, ErrorFilter, Features, InstanceDescriptor,
+    ErrorFilter, Features, InstanceDescriptor,
     InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError, PollStatus, PollType,
     PresentationTimestamp, QuerySetDescriptor, RequestAdapterError, RequestAdapterOptions,
     RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, SurfaceTarget,
@@ -229,7 +229,6 @@ impl Adapter {
     #[must_use] pub fn get_info(&self) -> AdapterInfo { self.0.get_info() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits().clone() }
-    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
     #[must_use] pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
         surface.with_raw(|raw| self.0.is_surface_supported(raw)).unwrap_or(false)
     }
@@ -281,13 +280,13 @@ impl Device {
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.0.adapter_info() }
-    #[must_use] pub fn raw_vk_instance(&self) -> &ash::Instance { self.0.raw_vk_instance() }
+    #[must_use] pub fn raw_vk_instance(&self) -> &vk::Instance { self.0.raw_vk_instance() }
     #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.0.raw_physical_device() }
-    #[must_use] pub fn raw_vk_device(&self) -> &ash::Device { self.0.raw_vk_device() }
+    #[must_use] pub fn raw_vk_device(&self) -> &vk::Device { self.0.raw_vk_device() }
     #[must_use] pub fn graphics_queue_family(&self) -> u32 { self.0.graphics_queue_family() }
-    #[must_use] pub fn try_raw_vk_instance(&self) -> Option<&ash::Instance> { Some(self.0.raw_vk_instance()) }
+    #[must_use] pub fn try_raw_vk_instance(&self) -> Option<&vk::Instance> { Some(self.0.raw_vk_instance()) }
     #[must_use] pub fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> { Some(self.0.raw_physical_device()) }
-    #[must_use] pub fn try_raw_vk_device(&self) -> Option<&ash::Device> { Some(self.0.raw_vk_device()) }
+    #[must_use] pub fn try_raw_vk_device(&self) -> Option<&vk::Device> { Some(self.0.raw_vk_device()) }
     #[must_use] pub fn try_graphics_queue_family(&self) -> Option<u32> { Some(self.0.graphics_queue_family()) }
     #[must_use] pub fn instance_api_version(&self) -> u32 { self.0.instance_api_version() }
     #[must_use] pub fn has_queue_family_foreign(&self) -> bool { self.0.has_queue_family_foreign() }
@@ -352,6 +351,9 @@ impl Device {
         match self.0.poll(mapped) {
             Ok(status) => Ok(status),
             Err(VulkanError::Vulkan { code: vk::Result::TIMEOUT, .. }) => Err(PollError::Timeout),
+            Err(VulkanError::WrongSubmissionIndex { requested, last }) => {
+                Err(PollError::WrongSubmissionIndex(requested, last))
+            }
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
                 Ok(PollStatus::Poll)
@@ -601,28 +603,30 @@ impl Device {
         };
         let vs = vs_arc.as_ref();
         let fs = fs_arc.as_deref();
-        let vbs: Vec<VertexBufferDesc<'_>> = desc
+        let vbs: Vec<Option<VertexBufferDesc<'_>>> = desc
             .vertex
             .buffers
             .iter()
-            .flatten()
-            .map(|vb| VertexBufferDesc {
-                array_stride: vb.array_stride,
-                step_mode: vb.step_mode,
-                attributes: vb.attributes,
+            .map(|vb_opt| {
+                vb_opt.as_ref().map(|vb| VertexBufferDesc {
+                    array_stride: vb.array_stride,
+                    step_mode: vb.step_mode,
+                    attributes: vb.attributes,
+                })
             })
             .collect();
-        let targets: Vec<ColorTargetDesc> = desc
+        let targets: Vec<Option<ColorTargetDesc>> = desc
             .fragment
             .as_ref()
             .map(|f| {
                 f.targets
                     .iter()
-                    .flatten()
-                    .map(|t| ColorTargetDesc {
-                        format: t.format,
-                        blend: t.blend,
-                        write_mask: t.write_mask,
+                    .map(|t_opt| {
+                        t_opt.as_ref().map(|t| ColorTargetDesc {
+                            format: t.format,
+                            blend: t.blend,
+                            write_mask: t.write_mask,
+                        })
                     })
                     .collect()
             })
@@ -748,5 +752,7 @@ impl Device {
 }
 
 
+#[cfg(test)]
+mod parity_tests;
 #[cfg(test)]
 mod tests;

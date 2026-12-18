@@ -20,8 +20,25 @@ type IdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
 pub(super) enum KeyOutcome {
     Ignored,
     Handled,
-    Moved,
-    Open(usize),
+    Moved(String),
+    Open(String),
+}
+
+pub(super) struct ClickPlan {
+    id: String,
+    anchor_idx: Option<usize>,
+    range: Option<(usize, Vec<String>)>,
+}
+
+pub(super) enum KeyPlan {
+    Ignored,
+    Handled,
+    Open(String),
+    SelectAll(HashSet<String>),
+    ResetSelection,
+    CollapseTo { row: usize, id: String },
+    Select { target: usize, target_id: String, moved: bool },
+    Extend { target: usize, target_id: String, set_anchor: bool, selected: HashSet<String>, moved: bool },
 }
 
 /// Computes a uniform scale factor for un-overridden `Width::Flex` columns when one or more
@@ -272,6 +289,10 @@ pub struct TableState {
     pub(super) order: Vec<String>,
     /// A header pressed or dragged sideways to move its column.
     pub(super) reorder: Grip<order::ColumnLift>,
+    /// Declared column ids (in declared order) captured while `reorder` is held; empty when idle.
+    pub(super) drag_declared: Vec<String>,
+    /// Non-zero identity of the `Layout::declared` snapshot matching `drag_declared`, or `0`.
+    pub(super) drag_declared_id: u64,
     /// Each column's laid-out width, for starting a drag.
     pub(super) laid_out: HashMap<String, f32>,
     /// The header row's last laid-out width, used to preserve fractional-flex free-space ratios
@@ -313,6 +334,8 @@ impl TableState {
             hidden: HashSet::new(),
             order: Vec::new(),
             reorder: Grip::Idle,
+            drag_declared: Vec::new(),
+            drag_declared_id: 0,
             laid_out: HashMap::new(),
             header_width: 0.0,
             resize: Grip::Idle,
@@ -355,7 +378,12 @@ impl TableState {
     /// The width the user gave `column` by dragging, if any.
     pub fn column_width(&self, column: &str) -> Option<f32> { self.widths.get(column).copied() }
     /// Sets `column`'s width as a drag does (the table clamps it to the column's bounds).
-    pub fn set_column_width(&mut self, column: impl Into<String>, w: f32) { self.widths.insert(column.into(), w); }
+    /// Non-finite values are ignored; negative values clamp to `0.0`.
+    pub fn set_column_width(&mut self, column: impl Into<String>, w: f32) {
+        if w.is_finite() {
+            self.widths.insert(column.into(), w.max(0.0));
+        }
+    }
     /// Puts `column` back to its declared width.
     pub fn reset_column_width(&mut self, column: &str) { self.widths.remove(column); }
 
@@ -371,7 +399,15 @@ impl TableState {
     /// assert!(state.is_column_hidden("size"));
     /// assert_eq!(state.column_width("size"), Some(140.0));
     /// ```
-    pub fn hide_column(&mut self, column: impl Into<String>) { self.hidden.insert(column.into()); }
+    pub fn hide_column(&mut self, column: impl Into<String>) {
+        let col_id = column.into();
+        if self.held_column_id() == Some(col_id.as_str()) {
+            self.release_reorder();
+        }
+        if self.hidden.insert(col_id) {
+            self.sync_drag_column();
+        }
+    }
     /// Shows a previously hidden `column`, restoring any resized width it had before hiding.
     ///
     /// ```
@@ -382,7 +418,11 @@ impl TableState {
     /// state.show_column("size");
     /// assert!(!state.is_column_hidden("size"));
     /// ```
-    pub fn show_column(&mut self, column: &str) { self.hidden.remove(column); }
+    pub fn show_column(&mut self, column: &str) {
+        if self.hidden.remove(column) {
+            self.sync_drag_column();
+        }
+    }
     /// Sets whether `column` is hidden (`true`) or visible (`false`), preserving any resized
     /// width in [`Self::column_width`].
     ///
@@ -397,9 +437,10 @@ impl TableState {
     /// ```
     pub fn set_column_hidden(&mut self, column: impl Into<String>, hidden: bool) {
         if hidden {
-            self.hidden.insert(column.into());
+            self.hide_column(column);
         } else {
-            self.hidden.remove(&column.into());
+            let col_id = column.into();
+            self.show_column(&col_id);
         }
     }
     /// Whether `column` is currently hidden.
@@ -496,62 +537,64 @@ impl TableState {
         Self::find_at(self.anchor.as_deref()?, &self.anchor_hint, len, id_at)
     }
 
-    /// A click on row `i` with `mods`, as [`super::Table`] handles it.
-    pub(super) fn click(&mut self, i: usize, len: usize, mods: rune::Mods, id_at: &IdAt<'_>) {
-        let anchor_idx = if self.multi && mods.shift { self.anchor_row(len, id_at) } else { None };
+    /// Pre-reads row ids for a click on row `i` under a shared borrow so the caller can commit
+    /// the selection with a single mutable borrow and no `mem::take` window.
+    pub(super) fn plan_click(&self, i: usize, len: usize, mods: rune::Mods, id_at: &IdAt<'_>) -> ClickPlan {
+        let id = id_at(i).into_owned();
+        if self.multi && mods.shift {
+            let anchor_idx = self.anchor_row(len, id_at);
+            let a_idx = anchor_idx.unwrap_or(i);
+            let (lo, hi) = (a_idx.min(i), a_idx.max(i));
+            let range = (lo..=hi).map(|j| id_at(j).into_owned()).collect();
+            ClickPlan { id, anchor_idx, range: Some((lo, range)) }
+        } else {
+            ClickPlan { id, anchor_idx: None, range: None }
+        }
+    }
+
+    /// Commits a planned click on row `i` and returns the clicked row's id.
+    pub(super) fn apply_click(&mut self, i: usize, mods: rune::Mods, plan: ClickPlan) -> String {
         let (cur_idx, anc_idx) = htable::apply_row_click(
             &mut self.selected,
             &mut self.cursor,
             &mut self.anchor,
-            anchor_idx,
+            plan.anchor_idx,
             i,
             self.multi,
             mods,
-            |j| id_at(j).into_owned(),
+            |j| {
+                if let Some((lo, ids)) = &plan.range
+                    && let Some(id) = j.checked_sub(*lo).and_then(|k| ids.get(k))
+                {
+                    id.clone()
+                } else {
+                    plan.id.clone()
+                }
+            },
         );
         self.cursor_hint.set(cur_idx);
         self.anchor_hint.set(anc_idx);
+        plan.id
     }
 
-    /// Selects from the anchor to row `i`.
-    fn extend(&mut self, i: usize, len: usize, id_at: &IdAt<'_>) {
-        let anchor = self.anchor_row(len, id_at).unwrap_or_else(|| {
-            self.anchor = Some(id_at(i).into_owned());
-            self.anchor_hint.set(i);
-            i
-        });
-        let (a, b) = (anchor.min(i), anchor.max(i));
-        self.selected.clear();
-        self.selected.reserve(b - a + 1);
-        for j in a..=b {
-            self.selected.insert(id_at(j).into_owned());
-        }
-        self.cursor = Some(id_at(i).into_owned());
-        self.cursor_hint.set(i);
-    }
-
-    /// Applies a key to `len` rows named by `id_at`. Returns `Some(row)` for Return on a row.
-    pub(super) fn handle_key(&mut self, ev: &KeyEvent, len: usize, id_at: &IdAt<'_>, table_key: &str, tx: &mut Tx) -> KeyOutcome {
+    /// Pre-reads row ids for a keyboard action under a shared borrow so the caller can apply the
+    /// mutation with a single mutable borrow and queue any reveal strictly afterward.
+    pub(super) fn plan_key(&self, ev: &KeyEvent, len: usize, key_repeat: bool, id_at: &IdAt<'_>) -> KeyPlan {
         let page = page_size(self.viewport, self.row_height);
         let Some(action) = NavPolicy::list(self.multi).decode(ev, page) else {
-            return KeyOutcome::Ignored;
+            return KeyPlan::Ignored;
         };
         let at = self.cursor_row(len, id_at);
         let (target, extend) = match action {
-            NavAction::SelectAll if len == 0 => return KeyOutcome::Ignored,
+            NavAction::SelectAll if len == 0 => return KeyPlan::Ignored,
             NavAction::SelectAll => {
-                self.selected.clear();
-                self.selected.reserve(len);
-                for i in 0..len {
-                    self.selected.insert(id_at(i).into_owned());
-                }
-                return KeyOutcome::Handled;
+                return KeyPlan::SelectAll((0..len).map(|i| id_at(i).into_owned()).collect());
             }
             NavAction::Activate => {
                 return match at {
-                    Some(_) if tx.key_repeat() => KeyOutcome::Handled,
-                    Some(r) => KeyOutcome::Open(r),
-                    None => KeyOutcome::Ignored,
+                    Some(_) if key_repeat => KeyPlan::Handled,
+                    Some(r) => KeyPlan::Open(id_at(r).into_owned()),
+                    None => KeyPlan::Ignored,
                 };
             }
             NavAction::Escape => {
@@ -559,40 +602,74 @@ impl TableState {
                     && (self.cursor.is_some()
                         || (self.anchor.is_some() && self.anchor_row(len, id_at).is_none()))
                 {
-                    self.reset_selection();
-                    return KeyOutcome::Handled;
+                    return KeyPlan::ResetSelection;
                 }
                 if self.multi && self.selected.len() > 1 {
-                    if let Some(r) = at {
-                        self.cursor_hint.set(r);
-                        self.anchor_hint.set(r);
-                        self.select(id_at(r).into_owned());
-                    } else {
-                        self.reset_selection();
-                    }
-                    return KeyOutcome::Handled;
+                    return match at {
+                        Some(r) => KeyPlan::CollapseTo { row: r, id: id_at(r).into_owned() },
+                        None => KeyPlan::ResetSelection,
+                    };
                 }
-                return KeyOutcome::Ignored;
+                return KeyPlan::Ignored;
             }
             NavAction::Move { step, extend } => match step.target(at, len, false) {
                 Some(target) => (target, extend),
-                None => return KeyOutcome::Ignored,
+                None => return KeyPlan::Ignored,
             },
         };
-        let target_id = id_at(target);
-        let moved = self.cursor.as_deref() != Some(target_id.as_ref())
-            || !self.selected.contains(target_id.as_ref());
+        let target_id = id_at(target).into_owned();
+        let moved = self.cursor.as_deref() != Some(target_id.as_str())
+            || !self.selected.contains(target_id.as_str());
         if extend && self.multi {
-            self.extend(target, len, id_at);
-            tx.scroll_into_view_in(table_key.to_owned(), target_id.into_owned());
+            let anchor_idx = self.anchor_row(len, id_at);
+            let a_idx = anchor_idx.unwrap_or(target);
+            let (a, b) = (a_idx.min(target), a_idx.max(target));
+            let selected = (a..=b).map(|j| id_at(j).into_owned()).collect();
+            KeyPlan::Extend { target, target_id, set_anchor: anchor_idx.is_none(), selected, moved }
         } else {
-            self.cursor_hint.set(target);
-            self.anchor_hint.set(target);
-            let id = target_id.into_owned();
-            tx.scroll_into_view_in(table_key.to_owned(), id.clone());
-            self.select(id);
+            KeyPlan::Select { target, target_id, moved }
         }
-        if moved { KeyOutcome::Moved } else { KeyOutcome::Handled }
+    }
+
+    /// Commits a planned keyboard action and returns the outcome plus any row id to scroll into view.
+    pub(super) fn apply_key(&mut self, plan: KeyPlan) -> (KeyOutcome, Option<String>) {
+        match plan {
+            KeyPlan::Ignored => (KeyOutcome::Ignored, None),
+            KeyPlan::Handled => (KeyOutcome::Handled, None),
+            KeyPlan::Open(id) => (KeyOutcome::Open(id), None),
+            KeyPlan::SelectAll(selected) => {
+                self.selected = selected;
+                (KeyOutcome::Handled, None)
+            }
+            KeyPlan::ResetSelection => {
+                self.reset_selection();
+                (KeyOutcome::Handled, None)
+            }
+            KeyPlan::CollapseTo { row, id } => {
+                self.cursor_hint.set(row);
+                self.anchor_hint.set(row);
+                self.select(id);
+                (KeyOutcome::Handled, None)
+            }
+            KeyPlan::Select { target, target_id, moved } => {
+                self.cursor_hint.set(target);
+                self.anchor_hint.set(target);
+                self.select(target_id.clone());
+                let out = if moved { KeyOutcome::Moved(target_id.clone()) } else { KeyOutcome::Handled };
+                (out, Some(target_id))
+            }
+            KeyPlan::Extend { target, target_id, set_anchor, selected, moved } => {
+                if set_anchor {
+                    self.anchor = Some(target_id.clone());
+                    self.anchor_hint.set(target);
+                }
+                self.selected = selected;
+                self.cursor = Some(target_id.clone());
+                self.cursor_hint.set(target);
+                let out = if moved { KeyOutcome::Moved(target_id.clone()) } else { KeyOutcome::Handled };
+                (out, Some(target_id))
+            }
+        }
     }
 
     pub(super) fn report_header_width(&mut self, width: f32, tx: &mut Tx) {
@@ -608,6 +685,7 @@ impl TableState {
     }
 
     pub(super) fn report_column_width(&mut self, id: &str, width: f32, live_only: bool, tx: &mut Tx) {
+        let width = if width.is_finite() && width > 0.0 { width } else { 0.0 };
         if self.laid_out.get(id).copied() == Some(width) {
             tx.live_only();
         } else {
@@ -630,6 +708,8 @@ impl TableState {
 
     pub(super) fn update_viewport(&mut self, x: f32, width: f32, height: f32, row_height: f32, tx: &mut Tx) {
         self.columns.set_viewport_bounds(x, width);
+        let height = if height.is_finite() && height > 0.0 { height } else { 0.0 };
+        let row_height = if row_height.is_finite() && row_height > 0.0 { row_height } else { 28.0 };
         if self.viewport == height && self.row_height == row_height {
             tx.live_only();
         }

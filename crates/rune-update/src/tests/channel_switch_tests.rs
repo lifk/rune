@@ -48,6 +48,7 @@ impl MapTransport {
         self.routes.lock().unwrap().insert(url.into(), body.into());
     }
 
+    #[cfg(feature = "electron-yaml")]
     fn seen_urls(&self) -> Vec<String> {
         self.seen_urls.lock().unwrap().clone()
     }
@@ -91,7 +92,7 @@ fn linux_plat() -> TargetPlatform {
 }
 
 fn release_v1_manifest(channel: &str, version: &str, sequence: u64, sha: &str) -> String {
-    serde_json::json!({
+    rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "acme",
         "artifact": "desktop",
@@ -108,12 +109,12 @@ fn release_v1_manifest(channel: &str, version: &str, sequence: u64, sha: &str) -
                 }
             }
         }
-    })
-    .to_string()
+    }))
+    .unwrap()
 }
 
 fn unified_manifest(channel: &str, version: &str, sequence: u64, sha: &str) -> String {
-    serde_json::json!({
+    rune_json::to_string(&rune_json::json!({
         "channel": channel,
         "name": "desktop",
         "distribution": "acme",
@@ -129,8 +130,8 @@ fn unified_manifest(channel: &str, version: &str, sequence: u64, sha: &str) -> S
                 }
             }
         }
-    })
-    .to_string()
+    }))
+    .unwrap()
 }
 
 fn poll_until(svc: &mut UpdaterService, pred: impl Fn(&UpdaterService) -> bool) {
@@ -260,8 +261,7 @@ fn anomaly_feed_with_channel_release_v1_and_unified_and_version_policy() {
 #[cfg(feature = "electron-yaml")]
 #[test]
 fn electron_yaml_feed_with_channel_maps_stable_and_enforces_version_policy() {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
+    use rune_base64::STANDARD;
 
     use crate::feed::ElectronYamlFeed;
 

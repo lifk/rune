@@ -7,11 +7,11 @@ fn has_live_key<S>(rt: &Runtime<S>, key: &str) -> bool {
     rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some(key))
 }
 
-fn find_tree_node<'a>(tree: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_tree_node<'a>(tree: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     tree["elements"]
         .as_array()?
         .iter()
-        .find(|el| el.get("key").and_then(serde_json::Value::as_str) == Some(key))
+        .find(|el| el.get("key").and_then(rune_json::Value::as_str) == Some(key))
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn web_document_page_mode_reports_layout_viewport_height_not_overscan_band() {
 #[test]
 fn headless_snap_and_tree_at_size_without_settle_renders_narrow_layout_on_frame_0() {
     if !crate::render::Gpu::test_adapter_available() { return; }
-    let _turn = crate::tooling::headless_run::test_turn();
+    let _turn = crate::app::headless_run::test_turn();
 
     fn view(_: &(), cx: &mut Cx<()>) -> El {
         let (w, h) = cx.window_size();
@@ -320,10 +320,10 @@ fn headless_snap_and_tree_at_size_without_settle_renders_narrow_layout_on_frame_
         "--size".into(), "800x870".into(),
         "--scale".into(), "1".into(),
     ];
-    crate::tooling::headless(App::new(spec), crate::tooling::Args::parse_from(argv));
+    crate::tooling::headless(App::new(spec), crate::app::Args::parse_from(argv));
 
-    let img = image::open(&snap).unwrap().into_rgba8();
-    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
+    let json = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
     assert_eq!(json["t"].as_f64(), Some(0.0));

@@ -12,9 +12,12 @@ impl Scene {
             || matches!(anim.curve, Curve::Decay(_));
         match slot {
             SlotRef::Active(i) => {
-                let needs_track = !self.at_base(i, prop, target) || extra_motion;
+                let has_live = self.sync_node_track(i, prop).is_some();
+                let needs_track = has_live || !self.is_base_value(i, prop, target) || extra_motion;
                 if needs_track {
-                    self.ensure_prop(i, prop);
+                    if !has_live {
+                        self.ensure_prop(i, prop);
+                    }
                     self.track_animate(i, prop, target, anim);
                 } else if anim.token != 0 {
                     self.store.push_completed(id, prop.id, anim.token);
@@ -49,10 +52,17 @@ impl Scene {
     /// Retarget the two offset lanes independently, keeping each component's velocity.
     pub fn animate_offset_axes(&mut self, id: NodeId, to: Vec2, [x, y]: [Spring; 2]) {
         let Some(i) = self.active_or_promote(id) else { return };
-        self.ensure_prop(i, prop::OFFSET);
-        let t = self.node_track(i, prop::OFFSET.id).unwrap().index_usize();
-        let v = self.store.velocity(id, prop::OFFSET).unwrap_or(Vec2::ZERO);
-        self.store.animate_axes_2(t, [to.x, to.y], [x.into(), y.into()], [v.x, v.y]);
+        let tid = match self.sync_node_track(i, prop::OFFSET) {
+            Some(tid) => tid,
+            None => {
+                self.track_set(i, prop::OFFSET, Vec2::ZERO);
+                self.node_track(i, prop::OFFSET.id).unwrap()
+            }
+        };
+        self.store.set_scene_owned(tid, true);
+        self.store.flush_due_track(tid);
+        let v = self.store.sample_velocity(id, prop::OFFSET).unwrap_or(Vec2::ZERO);
+        self.store.animate_axes_2(tid.index_usize(), [to.x, to.y], [x.into(), y.into()], [v.x, v.y]);
         self.mark_dirty(i);
         self.intent(id, Intent::POSITION, x.duration.max(y.duration));
     }
@@ -110,20 +120,7 @@ impl Scene {
         if self.in_flight_to(id, prop, value) {
             return;
         }
-        match self.slot_ref(id) {
-            Some(SlotRef::Active(i)) => {
-                if !self.at_base(i, prop, value) {
-                    self.track_set(i, prop, value);
-                }
-            }
-            Some(SlotRef::Resting(r)) => {
-                if !self.resting_at_base(r, prop, value) {
-                    let i = self.promote_resting(r);
-                    self.track_set(i, prop, value);
-                }
-            }
-            None => {}
-        }
+        self.snap(id, prop, value);
     }
 
     /// Sets a property immediately, cancelling any in-flight motion even when it is already
@@ -131,7 +128,8 @@ impl Scene {
     pub fn snap<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, value: T) {
         match self.slot_ref(id) {
             Some(SlotRef::Active(i)) => {
-                if !self.at_base(i, prop, value) {
+                let has_live = self.sync_node_track(i, prop).is_some();
+                if has_live || !self.is_base_value(i, prop, value) {
                     self.track_set(i, prop, value);
                 }
             }
@@ -182,6 +180,38 @@ impl Scene {
         }
     }
 
+    /// True when `id` is present and its last-presented pose is at rest: either in the lazy
+    /// resting tier, or in an active slot that is presented, clean, not retiring, not following a
+    /// path, not riding a parent's trailing or vertical edge, presence-resting, stationary at its
+    /// exact resting origin/frame, and has no animating store tracks.
+    ///
+    /// Unlike [`Self::is_resting`], this returns `true` for settled active-tier nodes (which may
+    /// still carry static transforms or blur), so callers that assume zero transforms/blur must
+    /// keep calling [`Self::is_resting`]. Evaluates `id`'s own last-presented state; call after
+    /// [`Self::frame_at`] so ancestor mutations have cascaded.
+    #[inline]
+    pub fn is_pose_settled(&self, id: NodeId) -> bool {
+        match self.slot_ref(id) {
+            Some(SlotRef::Resting(_)) => true,
+            Some(SlotRef::Active(i)) => {
+                let n = &self.nodes[i];
+                let r = &self.rests[i];
+                n.last.is_presented()
+                    && !n.is_dirty()
+                    && !n.is_retiring()
+                    && !n.has_path()
+                    && !n.ride_trailing()
+                    && !n.has_ride_vertical()
+                    && self.presence_resting(i)
+                    && !r.moving
+                    && r.origin_x == r.rest_x
+                    && r.origin_y == r.rest_y
+                    && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
+            }
+            None => false,
+        }
+    }
+
     pub(super) fn ensure_prop<T: Animatable>(&mut self, i: usize, p: Prop<T>) {
         if !self.has_track(i, p)
             && let Some(base) = self.base::<T>(i, p.id)
@@ -191,17 +221,93 @@ impl Scene {
     }
 
     pub(super) fn has_track<T: Animatable>(&self, i: usize, p: Prop<T>) -> bool {
-        self.node_track(i, p.id).is_some()
+        let id = self.nodes[i].id;
+        let owner = Some((id, p.id));
+        self.node_track(i, p.id).is_some_and(|t| self.store.owner(t) == owner)
             || (p.id == prop::PRESENCE_OPACITY.id
                 && !self.presence_opacity_tracks.is_empty()
-                && self.presence_opacity_tracks.contains_key(&self.nodes[i].id.0))
-            || self.store.has(self.nodes[i].id, p)
+                && self
+                    .presence_opacity_tracks
+                    .get(&id.0)
+                    .copied()
+                    .is_some_and(|t| self.store.owner(t) == owner))
+            || self.store.has(id, p)
+    }
+
+    /// Returns the live cached [`TrackId`] for `(i, p)`, clearing any stale or mismatched cache
+    /// entry (marking `i` changed so it re-presents) and re-binding from `self.store` when the
+    /// track was created directly via `store_mut()`.
+    pub(super) fn sync_node_track<T>(&mut self, i: usize, p: Prop<T>) -> Option<TrackId> {
+        let id = self.nodes[i].id;
+        let owner = Some((id, p.id));
+        let mut had_stale_cache = false;
+        if (p.id.0 as usize) < B {
+            if let Some(tid) = self.node_track(i, p.id) {
+                if self.store.owner(tid) == owner {
+                    return Some(tid);
+                }
+                self.clear_node_track(i, p.id);
+                had_stale_cache = true;
+            }
+        } else if p.id == prop::PRESENCE_OPACITY.id
+            && !self.presence_opacity_tracks.is_empty()
+            && let Some(tid) = self.presence_opacity_tracks.get(&id.0).copied()
+        {
+            if self.store.owner(tid) == owner {
+                return Some(tid);
+            }
+            self.presence_opacity_tracks.remove(&id.0);
+            had_stale_cache = true;
+        }
+        let Some(tid) = self.store.track_id(id, p) else {
+            if had_stale_cache {
+                self.mark_changed(i, p.id);
+            }
+            return None;
+        };
+        if (p.id.0 as usize) < B {
+            self.set_node_track(i, p.id, tid);
+        } else if p.id == prop::PRESENCE_OPACITY.id {
+            self.presence_opacity_tracks.insert(id.0, tid);
+        }
+        if had_stale_cache {
+            self.mark_changed(i, p.id);
+        }
+        Some(tid)
+    }
+
+    /// Binds any pre-existing live tracks for active node `i` from `self.store` into the node's
+    /// track cache and marks `i` changed according to each track's property scope.
+    pub(super) fn bind_existing_store_tracks(&mut self, i: usize) {
+        let id = self.nodes[i].id;
+        if !self.store.has_node_tracks(id) {
+            return;
+        }
+        let nodes = &mut self.nodes;
+        let hot_tracks = &mut self.hot_tracks;
+        let cold_tracks = &mut self.cold_tracks;
+        let presence_opacity_tracks = &mut self.presence_opacity_tracks;
+        let dirty_slots = &mut self.dirty_slots;
+        let dirty_all = self.dirty_all;
+        self.store.for_each_node_track(id, |p, tid| {
+            if (p.0 as usize) < B {
+                Self::set_node_track_parts(nodes, hot_tracks, cold_tracks, i, p, tid);
+            } else if p == prop::PRESENCE_OPACITY.id {
+                presence_opacity_tracks.insert(id.0, tid);
+            }
+            Self::push_changed(nodes, dirty_slots, dirty_all, i, p);
+        });
+    }
+
+    #[inline]
+    fn is_base_value<T: Animatable>(&self, i: usize, p: Prop<T>, value: T) -> bool {
+        self.base::<T>(i, p.id).is_some_and(|b| lanes(&b)[..T::LANES] == lanes(&value)[..T::LANES])
     }
 
     /// The property has no track and `value` is its base value: it shows `value` already, and
     /// a node that never moves keeps no track for it.
     pub(super) fn at_base<T: Animatable>(&self, i: usize, p: Prop<T>, value: T) -> bool {
-        !self.has_track(i, p) && self.base::<T>(i, p.id).is_some_and(|b| lanes(&b)[..T::LANES] == lanes(&value)[..T::LANES])
+        !self.has_track(i, p) && self.is_base_value(i, p, value)
     }
 
     pub(super) fn base<T: Animatable>(&self, i: usize, p: PropId) -> Option<T> {
@@ -284,5 +390,75 @@ mod tests {
 
         s.remove(id);
         assert!(!s.is_resting_at(id, r1), "exiting node is not resting");
+    }
+
+    #[test]
+    fn is_pose_settled_distinguishes_settled_active_from_moving_or_riding() {
+        let mut s = Scene::new();
+        let rest_id = NodeId(1);
+        let id = NodeId(2);
+        let r0 = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let r1 = Rect::new(10.0, 0.0, 40.0, 20.0);
+
+        assert!(!s.is_pose_settled(id), "missing node is not pose-settled");
+
+        s.insert_lazy_resting(rest_id, None, None, r0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0);
+        assert!(s.is_resting(rest_id));
+        assert!(s.is_pose_settled(rest_id));
+
+        s.insert(id, NodeSpec::new(r0), Mount::Initial);
+        assert!(!s.is_resting(id));
+        assert!(!s.is_pose_settled(id), "unpresented active node is not pose-settled");
+
+        s.frame_at(0.0);
+        assert!(!s.is_resting(id), "active tier remains unchanged");
+        assert!(s.is_pose_settled(id), "presented stationary active node is pose-settled");
+
+        s.set_frame(id, r1, Spring::SMOOTH);
+        assert!(!s.is_pose_settled(id), "dirty active node before frame_at");
+        s.frame_at(1.0 / 60.0);
+        assert!(!s.is_pose_settled(id), "still springing toward r1");
+        assert!(s.is_pose_settled(rest_id), "unrelated resting node stays pose-settled");
+
+        s.frame_at(5.0);
+        assert!(!s.is_resting(id), "settled active node remains in active tier");
+        assert!(s.is_pose_settled(id), "settled active node is pose-settled");
+
+        // Static non-zero offset is dirty until stepped, then settled again.
+        s.set(id, prop::OFFSET, Vec2::new(12.0, -4.0));
+        assert!(!s.is_pose_settled(id), "offset update marks active node dirty before frame_at");
+        s.frame_at(6.0);
+        assert!(s.is_pose_settled(id), "static offset is pose-settled once presented");
+
+        // Active node riding a parent's trailing or vertical edge stays excluded.
+        s.set_ride_trailing(id, true);
+        s.frame_at(7.0);
+        assert!(!s.is_pose_settled(id), "ride_trailing node must not be pose-settled");
+        s.set_ride_trailing(id, false);
+        s.frame_at(8.0);
+        assert!(s.is_pose_settled(id));
+
+        s.set_ride_vertical(id, 1.0);
+        s.frame_at(9.0);
+        assert!(!s.is_pose_settled(id), "ride_vertical node must not be pose-settled");
+        s.set_ride_vertical(id, 0.0);
+        s.frame_at(10.0);
+        assert!(s.is_pose_settled(id));
+
+        // Active property track and retiring flag both block pose-settled.
+        s.animate(id, prop::OPACITY, 0.5, Spring::SMOOTH);
+        assert!(!s.is_pose_settled(id), "active property track blocks pose-settled");
+        s.frame_at(15.0);
+        assert!(s.is_pose_settled(id));
+
+        let Some(SlotRef::Active(slot)) = s.slot_ref(id) else {
+            panic!("expected active slot");
+        };
+        s.nodes[slot].set_retiring(true);
+        assert!(!s.is_pose_settled(id), "retiring node must not be pose-settled");
+        s.nodes[slot].set_retiring(false);
+
+        s.remove(id);
+        assert!(!s.is_pose_settled(id), "removed node is not pose-settled");
     }
 }

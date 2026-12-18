@@ -5,21 +5,24 @@ use std::ffi::c_void;
 use std::mem;
 use std::ptr;
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::ScreenToClient;
+use rune_win32::Win32::System::SystemServices::{
+    MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2,
 };
-use windows::Win32::UI::Input::Pointer::{
+use rune_win32::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use rune_win32::Win32::UI::Input::Pointer::{
     POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP,
     POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
-use windows::Win32::UI::Input::Touch::{
-    CloseTouchInputHandle, GetTouchInputInfo, HTOUCHINPUT, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE,
+use rune_win32::Win32::UI::Input::Touch::{
+    CloseTouchInputHandle, GetTouchInputInfo, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE,
     TOUCHEVENTF_UP, TOUCHINPUT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     GetClientRect, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, WHEEL_DELTA, WM_CAPTURECHANGED,
     WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
@@ -55,11 +58,37 @@ pub(crate) unsafe fn handle_pointer_message(
     let window_id = hwnd_to_window_id(window);
     match msg {
         WM_MOUSEMOVE => {
-            let x = i32::from(get_x_lparam(lparam.0 as u32));
-            let y = i32::from(get_y_lparam(lparam.0 as u32));
+            let x = i32::from(get_x_lparam(lparam as u32));
+            let y = i32::from(get_y_lparam(lparam as u32));
             let position = PhysicalPosition::new(f64::from(x), f64::from(y));
 
-            let was_inside = userdata.window_state_lock().mouse.cursor_flags().contains(CursorFlags::IN_WINDOW);
+            let (was_inside, has_pressed, capture_count_zero) = {
+                let state = userdata.window_state_lock();
+                (
+                    state.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW),
+                    state.mouse.pressed_buttons != 0,
+                    state.mouse.capture_count == 0,
+                )
+            };
+            if has_pressed {
+                // SAFETY: `GetCapture` is a thread-local query with no preconditions.
+                let uncaptured =
+                    capture_count_zero || window.is_null() || unsafe { GetCapture() != window };
+                if uncaptured {
+                    let lost = {
+                        let mut state = userdata.window_state_lock();
+                        let mouse = &mut state.mouse;
+                        let mask = drain_released_move_buttons(wparam, true, &mut mouse.pressed_buttons);
+                        if mask != 0 {
+                            mouse.clear_capture_tracking();
+                        }
+                        mask != 0
+                    };
+                    if lost {
+                        userdata.send_window_event(window_id, WindowEvent::CaptureLost);
+                    }
+                }
+            }
             match pointer_move_kind(window, was_inside, x, y) {
                 PointerMoveKind::Enter => {
                     crate::win32::ignore(MouseProperties::set_cursor_flags_unlocked(
@@ -113,7 +142,7 @@ pub(crate) unsafe fn handle_pointer_message(
             Some(ProcResult::Value(0))
         }
         WM_MOUSEWHEEL => {
-            let value = f32::from((wparam.0 >> 16) as i16) / (WHEEL_DELTA as f32);
+            let value = f32::from((wparam >> 16) as i16) / (WHEEL_DELTA as f32);
             update_modifiers(window, userdata);
             userdata.send_window_event(
                 window_id,
@@ -126,7 +155,7 @@ pub(crate) unsafe fn handle_pointer_message(
             Some(ProcResult::Value(0))
         }
         WM_MOUSEHWHEEL => {
-            let value = -f32::from((wparam.0 >> 16) as i16) / (WHEEL_DELTA as f32);
+            let value = -f32::from((wparam >> 16) as i16) / (WHEEL_DELTA as f32);
             update_modifiers(window, userdata);
             userdata.send_window_event(
                 window_id,
@@ -169,21 +198,33 @@ pub(crate) unsafe fn handle_pointer_message(
             Some(ProcResult::Value(0))
         }
         WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
-            let button = decode_xbutton(get_xbutton_wparam(wparam.0 as u32));
+            let button = decode_xbutton(get_xbutton_wparam(wparam as u32));
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
             unsafe { emit_button_down(window, lparam, userdata, button, ButtonDownKind::X) };
-            Some(ProcResult::Value(0))
+            // Win32 requires `TRUE` (1) when handling `WM_XBUTTON*`; returning 0 lets mouse
+            // driver hooks synthesize fallback navigation chords (e.g. `Alt+Left`/`Alt+Right`).
+            Some(ProcResult::Value(1))
         }
         WM_XBUTTONUP => {
-            let button = decode_xbutton(get_xbutton_wparam(wparam.0 as u32));
+            let button = decode_xbutton(get_xbutton_wparam(wparam as u32));
             // SAFETY: caller guarantees `window` is a valid HWND on this UI thread.
             unsafe { emit_button_up(window, lparam, userdata, button) };
-            Some(ProcResult::Value(0))
+            // Win32 requires `TRUE` (1) when handling `WM_XBUTTON*` (matching `WM_XBUTTONDOWN`).
+            Some(ProcResult::Value(1))
         }
         WM_CAPTURECHANGED => {
-            let gaining = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(lparam.0 as usize));
-            if gaining != window {
-                userdata.window_state_lock().mouse.capture_count = 0;
+            let gaining = ptr::with_exposed_provenance_mut::<c_void>(lparam as usize);
+            let lost = {
+                let mut state = userdata.window_state_lock();
+                let mouse = &mut state.mouse;
+                drain_capture_lost_buttons(
+                    gaining == window,
+                    &mut mouse.capture_count,
+                    &mut mouse.pressed_buttons,
+                ) != 0
+            };
+            if lost {
+                userdata.send_window_event(window_id, WindowEvent::CaptureLost);
             }
             Some(ProcResult::Value(0))
         }
@@ -208,6 +249,72 @@ pub(crate) unsafe fn handle_pointer_message(
     }
 }
 
+const PRESSED_BUTTON_MAP: [(u8, u32); 5] = [
+    (1 << 0, MK_LBUTTON),
+    (1 << 1, MK_RBUTTON),
+    (1 << 2, MK_MBUTTON),
+    (1 << 3, MK_XBUTTON1),
+    (1 << 4, MK_XBUTTON2),
+];
+
+#[inline]
+pub(crate) const fn pressed_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+        MouseButton::Back => 1 << 3,
+        MouseButton::Forward => 1 << 4,
+        MouseButton::Other(_) => 0,
+    }
+}
+
+/// Clears `capture_count` and drains tracked held buttons when capture moves off this window.
+#[inline]
+pub(crate) fn drain_capture_lost_buttons(
+    same_window: bool,
+    capture_count: &mut u32,
+    pressed_buttons: &mut u8,
+) -> u8 {
+    if same_window {
+        return 0;
+    }
+    *capture_count = 0;
+    mem::take(pressed_buttons)
+}
+
+/// Drains tracked buttons whose `MK_*BUTTON` flag is clear in `WM_MOUSEMOVE` while uncaptured.
+#[inline]
+pub(crate) fn drain_released_move_buttons(
+    wparam: WPARAM,
+    uncaptured: bool,
+    pressed_buttons: &mut u8,
+) -> u8 {
+    if !uncaptured || *pressed_buttons == 0 {
+        return 0;
+    }
+    let mut released = 0u8;
+    for &(bit, mk_flag) in &PRESSED_BUTTON_MAP {
+        if (*pressed_buttons & bit) != 0 && (wparam & (mk_flag as usize)) == 0 {
+            released |= bit;
+        }
+    }
+    *pressed_buttons &= !released;
+    released
+}
+
+/// Returns `true` only when the capture refcount reached zero and `window` still owns thread-local
+/// Win32 mouse capture (`GetCapture() == window`), so a late release cannot drop another window's
+/// capture.
+#[inline]
+pub(crate) fn should_release_capture(
+    should_release: bool,
+    window: HWND,
+    capture_owner: HWND,
+) -> bool {
+    should_release && !window.is_null() && capture_owner == window
+}
+
 fn decode_xbutton(xbutton: u16) -> MouseButton {
     match xbutton {
         1 => MouseButton::Back,
@@ -223,15 +330,16 @@ unsafe fn emit_button_down(
     button: MouseButton,
     kind: ButtonDownKind,
 ) {
-    let x = i32::from(loword_i16(lparam.0));
-    let y = i32::from(hiword_i16(lparam.0));
+    let x = i32::from(loword_i16(lparam));
+    let y = i32::from(hiword_i16(lparam));
     let activated = userdata.hooks.take_pending_mouse_activate(kind);
     let _scope = PressPointScope::enter(window, x, y, Some(activated));
     {
         let mut state = userdata.window_state_lock();
         state.mouse.capture_count = state.mouse.capture_count.saturating_add(1);
+        state.mouse.pressed_buttons |= pressed_button_bit(button);
     }
-    if !window.0.is_null() {
+    if !window.is_null() {
         // SAFETY: retains mouse capture after releasing `window_state_lock`.
         let _ = unsafe { SetCapture(window) };
     }
@@ -243,17 +351,23 @@ unsafe fn emit_button_down(
 }
 
 unsafe fn emit_button_up(window: HWND, lparam: LPARAM, userdata: &WindowData, button: MouseButton) {
-    let x = i32::from(loword_i16(lparam.0));
-    let y = i32::from(hiword_i16(lparam.0));
+    let x = i32::from(loword_i16(lparam));
+    let y = i32::from(hiword_i16(lparam));
     let _scope = PressPointScope::enter(window, x, y, None);
     let should_release = {
         let mut state = userdata.window_state_lock();
+        let had_capture = state.mouse.capture_count > 0;
         state.mouse.capture_count = state.mouse.capture_count.saturating_sub(1);
-        state.mouse.capture_count == 0
+        state.mouse.pressed_buttons &= !pressed_button_bit(button);
+        had_capture && state.mouse.capture_count == 0
     };
-    if should_release && !window.0.is_null() {
-        // SAFETY: releases mouse capture once all pressed buttons are up.
-        crate::win32::ignore(unsafe { ReleaseCapture() });
+    if should_release && !window.is_null() {
+        // SAFETY: `GetCapture` is thread-local; release only while `window` still holds capture.
+        let owner = unsafe { GetCapture() };
+        if should_release_capture(true, window, owner) {
+            // SAFETY: `window` is non-null and currently owns mouse capture on this thread.
+            crate::win32::ignore(unsafe { ReleaseCapture() });
+        }
     }
     update_modifiers(window, userdata);
     userdata.send_window_event(
@@ -271,7 +385,7 @@ enum PointerMoveKind {
 fn pointer_move_kind(window: HWND, was_inside: bool, x: i32, y: i32) -> PointerMoveKind {
     let mut rect = RECT::default();
     // SAFETY: queries client rectangle of `window`.
-    if unsafe { GetClientRect(window, &mut rect) }.is_err() {
+    if unsafe { GetClientRect(window, &mut rect) } == 0 {
         return PointerMoveKind::None;
     }
     let inside = x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
@@ -283,26 +397,26 @@ fn pointer_move_kind(window: HWND, was_inside: bool, x: i32, y: i32) -> PointerM
 }
 
 unsafe fn handle_wm_touch(window: HWND, wparam: WPARAM, lparam: LPARAM, userdata: &WindowData) {
-    let count = usize::from(loword(wparam.0 as u32));
-    let htouch = HTOUCHINPUT(std::ptr::with_exposed_provenance_mut::<c_void>(lparam.0 as usize));
+    let count = usize::from(loword(wparam as u32));
+    let htouch = ptr::with_exposed_provenance_mut::<c_void>(lparam as usize);
     let mut inputs = vec![TOUCHINPUT::default(); count];
     // SAFETY: reads `count` `TOUCHINPUT` structs from `htouch` and closes the handle afterwards.
     let ok = unsafe {
-        GetTouchInputInfo(htouch, &mut inputs, mem::size_of::<TOUCHINPUT>() as i32).is_ok()
+        GetTouchInputInfo(htouch, inputs.len() as u32, inputs.as_mut_ptr(), mem::size_of::<TOUCHINPUT>() as i32) != 0
     };
     if ok {
         let window_id = hwnd_to_window_id(window);
         for input in &inputs {
             let mut pt = POINT { x: input.x / 100, y: input.y / 100 };
             // SAFETY: converts touch screen coordinate to `window` client coordinates.
-            if !unsafe { ScreenToClient(window, &mut pt) }.as_bool() {
+            if unsafe { ScreenToClient(window, &mut pt) } == 0 {
                 continue;
             }
-            let phase = if input.dwFlags.contains(TOUCHEVENTF_DOWN) {
+            let phase = if (input.dwFlags & TOUCHEVENTF_DOWN) != 0 {
                 TouchPhase::Started
-            } else if input.dwFlags.contains(TOUCHEVENTF_UP) {
+            } else if (input.dwFlags & TOUCHEVENTF_UP) != 0 {
                 TouchPhase::Ended
-            } else if input.dwFlags.contains(TOUCHEVENTF_MOVE) {
+            } else if (input.dwFlags & TOUCHEVENTF_MOVE) != 0 {
                 TouchPhase::Moved
             } else {
                 continue;
@@ -339,13 +453,13 @@ pub(crate) fn split_screen_subpixel(coord: f64) -> (i32, f64) {
 /// Maps Win32 `POINTER_FLAGS` to a Rune [`TouchPhase`], returning `None` for hovering frames so
 /// `DefWindowProcW` promotes them cleanly to `WM_SETCURSOR`/`WM_MOUSEMOVE`.
 pub(crate) fn classify_pointer_phase(flags: POINTER_FLAGS) -> Option<TouchPhase> {
-    if flags.contains(POINTER_FLAG_CANCELED) {
+    if (flags & POINTER_FLAG_CANCELED) != 0 {
         Some(TouchPhase::Cancelled)
-    } else if flags.contains(POINTER_FLAG_DOWN) {
+    } else if (flags & POINTER_FLAG_DOWN) != 0 {
         Some(TouchPhase::Started)
-    } else if flags.contains(POINTER_FLAG_UP) {
+    } else if (flags & POINTER_FLAG_UP) != 0 {
         Some(TouchPhase::Ended)
-    } else if flags.contains(POINTER_FLAG_UPDATE) && flags.contains(POINTER_FLAG_INCONTACT) {
+    } else if (flags & POINTER_FLAG_UPDATE) != 0 && (flags & POINTER_FLAG_INCONTACT) != 0 {
         Some(TouchPhase::Moved)
     } else {
         None
@@ -379,7 +493,7 @@ unsafe fn pointer_info_client_location(
     let mut device_rect = RECT::default();
     let mut display_rect = RECT::default();
     // SAFETY: queries device and display bounds for `info.sourceDevice`.
-    if !unsafe { get_rects(info.sourceDevice, &mut device_rect, &mut display_rect) }.as_bool() {
+    if unsafe { get_rects(info.sourceDevice, &mut device_rect, &mut display_rect) } == 0 {
         return None;
     }
     let dw = (device_rect.right - device_rect.left) as f64;
@@ -397,7 +511,7 @@ unsafe fn pointer_info_client_location(
     let (py, fy) = split_screen_subpixel(y);
     let mut pt = POINT { x: px, y: py };
     // SAFETY: converts pointer desktop position to `window` client coordinates.
-    if !unsafe { ScreenToClient(window, &mut pt) }.as_bool() {
+    if unsafe { ScreenToClient(window, &mut pt) } == 0 {
         return None;
     }
     Some(PhysicalPosition::new(f64::from(pt.x) + fx, f64::from(pt.y) + fy))
@@ -411,18 +525,17 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
     ) else {
         return false;
     };
-    let pointer_id = u32::from(loword(wparam.0 as u32));
+    let pointer_id = u32::from(loword(wparam as u32));
     let mut entries = 0u32;
     let mut pointers = 0u32;
     // SAFETY: queries frame history dimensions.
-    if !unsafe { get_history(pointer_id, &mut entries, &mut pointers, ptr::null_mut()) }.as_bool() {
+    if unsafe { get_history(pointer_id, &mut entries, &mut pointers, ptr::null_mut()) } == 0 {
         return false;
     }
     let total = (entries as usize).saturating_mul(pointers as usize);
     let mut infos = vec![POINTER_INFO::default(); total];
     // SAFETY: fills `infos` with `entries * pointers` pointer records.
-    if !unsafe { get_history(pointer_id, &mut entries, &mut pointers, infos.as_mut_ptr()) }
-        .as_bool()
+    if unsafe { get_history(pointer_id, &mut entries, &mut pointers, infos.as_mut_ptr()) } == 0
     {
         return false;
     }
@@ -449,7 +562,7 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
                 let ti_opt = dll::get_pointer_touch_info().and_then(|f| {
                     let mut ti = POINTER_TOUCH_INFO::default();
                     // SAFETY: `ti` is a valid writable `POINTER_TOUCH_INFO`.
-                    unsafe { f(info.pointerId, &mut ti) }.as_bool().then_some(ti)
+                    (unsafe { f(info.pointerId, &mut ti) } != 0).then_some(ti)
                 });
                 let force = ti_opt.and_then(|ti| normalize_pressure(ti.pressure));
                 let touch_info = ti_opt.map(|ti| Win32TouchInfo {
@@ -465,7 +578,7 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
                 let pi_opt = dll::get_pointer_pen_info().and_then(|f| {
                     let mut pi = POINTER_PEN_INFO::default();
                     // SAFETY: `pi` is a valid writable `POINTER_PEN_INFO`.
-                    unsafe { f(info.pointerId, &mut pi) }.as_bool().then_some(pi)
+                    (unsafe { f(info.pointerId, &mut pi) } != 0).then_some(pi)
                 });
                 let force = pi_opt.and_then(|pi| normalize_pressure(pi.pressure));
                 let pen_info = pi_opt.map(|pi| Win32PenInfo {
@@ -551,7 +664,7 @@ fn handle_wm_pointer_capture_changed(
     wparam: WPARAM,
     userdata: &WindowData,
 ) {
-    let pointer_id = u32::from(loword(wparam.0 as u32));
+    let pointer_id = u32::from(loword(wparam as u32));
     let (live_pos, live_sample) = resolve_pointer_capture_info(window, pointer_id);
     let cached_sample = take_cached_pointer_source(pointer_id);
     let sample = live_sample.or(cached_sample);
@@ -578,7 +691,7 @@ fn resolve_pointer_capture_info(
     let Some(get_info) = dll::get_pointer_info() else { return (None, None) };
     let mut info = POINTER_INFO::default();
     // SAFETY: `info` is a valid writable `POINTER_INFO` buffer for `GetPointerInfo`.
-    if !unsafe { get_info(pointer_id, &mut info) }.as_bool() {
+    if unsafe { get_info(pointer_id, &mut info) } == 0 {
         return (None, None);
     }
     let sample = match info.pointerType {
@@ -596,8 +709,7 @@ fn resolve_pointer_capture_info(
     }
     let mut pt = info.ptPixelLocation;
     // SAFETY: converts pointer screen pixel coordinate to `window` client coordinates.
-    let pos = unsafe { ScreenToClient(window, &mut pt) }
-        .as_bool()
+    let pos = (unsafe { ScreenToClient(window, &mut pt) } != 0)
         .then(|| PhysicalPosition::new(f64::from(pt.x), f64::from(pt.y)));
     (pos, sample)
 }
@@ -605,3 +717,7 @@ fn resolve_pointer_capture_info(
 fn normalize_pressure(pressure: u32) -> Option<Force> {
     (1..=1024).contains(&pressure).then(|| Force::Normalized(f64::from(pressure) / 1024.0))
 }
+
+#[cfg(test)]
+#[path = "pointer_xbutton_tests.rs"]
+mod xbutton_tests;

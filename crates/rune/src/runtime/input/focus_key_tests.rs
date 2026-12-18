@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use crate::{Direction, Mods, col, el, row, text};
 
@@ -299,7 +301,7 @@ fn press_on_return_preserves_button_role_and_leaves_ordinary_buttons_unchanged()
 
     // press_on_return does not promote the accessibility role to default-button.
     let tree = rt.accessibility_json();
-    fn find_by_key<'a>(n: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_by_key<'a>(n: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
         if n["key"].as_str() == Some(key) { return Some(n); }
         n["children"].as_array()?.iter().find_map(|c| find_by_key(c, key))
     }
@@ -592,7 +594,7 @@ fn keyboard_focus_only_stays_reachable_by_tab_modal_and_a11y() {
 
     // 2. AccessKit tree exposes role button + Focus action, and Action::Focus focuses it.
     let tree = rt.accessibility_json();
-    fn find_by_key<'a>(n: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_by_key<'a>(n: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
         if n["key"].as_str() == Some(key) { return Some(n); }
         n["children"].as_array()?.iter().find_map(|c| find_by_key(c, key))
     }

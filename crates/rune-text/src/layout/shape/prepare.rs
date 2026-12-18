@@ -86,9 +86,9 @@ impl TextSystem {
     ) -> bool {
         if has_ctrl { return false; }
         let mut single: Option<(u64, u32, crate::fonts::blob::FontBlob)> = None;
-        for run in layout.lines().flat_map(|l| l.runs()) {
-            if run.font_size() <= 0.0 || crate::is_hidden_size(run.font_size()) { return false; }
-            let f = run.face();
+        for run in &layout.shaped.runs {
+            if run.font_size <= 0.0 || crate::is_hidden_size(run.font_size) { return false; }
+            let f = &layout.shaped.faces[run.face_id as usize];
             match &single {
                 Some((id, idx, _)) if *id == f.blob.id() && *idx == f.index => {}
                 Some(_) => return false,
@@ -100,38 +100,36 @@ impl TextSystem {
         if crate::fonts::optical_scale::scale_for_font(&blob, idx).is_some() {
             return false;
         }
-        !self.traks.has_trak(&blob, idx)
-            && (self.family_features.is_empty()
+        !self.font_state.traks.has_trak(&blob, idx)
+            && (self.font_state.family_features.is_empty()
                 || self.face_family_features(&blob, idx).as_deref().unwrap_or(&[])
                     == predicted.unwrap_or(&[]))
     }
     /// Checks whether any shaped run requires `exact_spacings` (an AAT `trak` table or a
-    /// zero-size run with non-zero `base_spacing`), caching the last face ID across lines so
-    /// single-font wrapped paragraphs avoid `Rc<Trak>` clones and per-run subrange walks.
+    /// zero-size run with non-zero `base_spacing`), iterating Stage-1 `shaped.runs` (`O(R)`)
+    /// instead of wrapped visual lines (`O(L)`).
     pub(super) fn runs_need_exact_spacing(
         &mut self,
         layout: &BrokenParagraph,
         base_spacing: f32,
     ) -> bool {
         let mut last_face: Option<(u64, u32)> = None;
-        for line in layout.lines() {
-            for run in line.runs() {
-                if run.font_size() <= 0.0 {
-                    if base_spacing != 0.0 {
-                        return true;
-                    }
-                    continue;
-                }
-                let f = run.face();
-                let face = (f.blob.id(), f.index);
-                if last_face == Some(face) {
-                    continue;
-                }
-                if self.traks.has_trak(&f.blob, f.index) {
+        for run in &layout.shaped.runs {
+            if run.font_size <= 0.0 {
+                if base_spacing != 0.0 {
                     return true;
                 }
-                last_face = Some(face);
+                continue;
             }
+            let f = &layout.shaped.faces[run.face_id as usize];
+            let face = (f.blob.id(), f.index);
+            if last_face == Some(face) {
+                continue;
+            }
+            if self.font_state.traks.has_trak(&f.blob, f.index) {
+                return true;
+            }
+            last_face = Some(face);
         }
         false
     }
@@ -244,6 +242,10 @@ impl TextSystem {
                 InlineAlign::Middle => (crate::engine::VerticalAlign::MIDDLE, None),
                 InlineAlign::TextTop => (crate::engine::VerticalAlign::TEXT_TOP, None),
                 InlineAlign::TextBottom => (crate::engine::VerticalAlign::TEXT_BOTTOM, None),
+                _ => (
+                    crate::engine::VerticalAlign::BASELINE,
+                    ib.slot.baseline_offset().map(scale_dim),
+                ),
             };
             scratch.placed_boxes.push(crate::engine::InlineBox {
                 id: crate::INLINE_BOX | (i as u64),
@@ -282,14 +284,16 @@ impl TextSystem {
         scratch: &mut ShapeScratch,
         mono_spans: &SpanMap<()>,
         sans: &[FontFamilyName<'static>],
+        sans_tail_len: usize,
         mono: &[FontFamilyName<'static>],
+        mono_tail_len: usize,
         preferred_emoji: &[String],
         selected_emoji_mono: &[String],
         selected_emoji_sans: &[String],
         keyboard_families: &[String],
     ) {
-        let math = self.math.as_deref().unwrap_or(&[]);
-        let emoji = self.emoji.as_slice();
+        let math = self.font_state.math.as_deref().unwrap_or(&[]);
+        let emoji = self.font_state.emoji.as_slice();
         // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
@@ -301,6 +305,7 @@ impl TextSystem {
         for s in &mut scratch.stacks {
             s.clear();
         }
+        scratch.stack_primary_lens = [0; 6];
         scratch.routed.clear();
         for (range, route) in &scratch.routes {
             let mono_span = mono_spans.overlaps(range.clone());
@@ -311,7 +316,7 @@ impl TextSystem {
                     }
                     let stack = mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
-                        let base = if mono_span { mono } else { sans };
+                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
                             scratch
                                 .resolved_styles
@@ -323,6 +328,7 @@ impl TextSystem {
                                 }))
                                 .chain(base.iter().cloned()),
                         );
+                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
@@ -337,7 +343,7 @@ impl TextSystem {
                     }
                     let stack = 2 + mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
-                        let base = if mono_span { mono } else { sans };
+                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
                             preferred_emoji
                                 .iter()
@@ -364,6 +370,7 @@ impl TextSystem {
                                 )
                                 .chain(base.iter().cloned()),
                         );
+                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
@@ -373,13 +380,14 @@ impl TextSystem {
                     }
                     let stack = 4 + mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
-                        let base = if mono_span { mono } else { sans };
+                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
                             keyboard_families
                                 .iter()
                                 .map(|n| FontFamilyName::Named(std::borrow::Cow::Owned(n.clone())))
                                 .chain(base.iter().cloned()),
                         );
+                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
@@ -397,9 +405,9 @@ impl TextSystem {
         let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
         let mut weight_corr = if system {
             system_weight::corrections(
-                &mut self.system_faces,
-                &self.fonts,
-                &self.font_files,
+                &mut self.font_state.system_faces,
+                &self.font_state.fonts,
+                &self.font_state.font_files,
                 layout,
                 wanted,
             )
@@ -420,7 +428,7 @@ impl TextSystem {
                     // system face (primary or fallback, such as CJK Microsoft YaHei / Yu Gothic);
                     // only restore raw `wanted` on variable or non-system faces that it ignores.
                     if self
-                        .system_faces
+                        .font_state.system_faces
                         .is_non_variable_system_face(font.blob.id(), font.index)
                     {
                         continue;

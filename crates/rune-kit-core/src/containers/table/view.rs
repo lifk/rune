@@ -3,6 +3,7 @@ mod builder;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
 
@@ -16,8 +17,8 @@ use crate::Kit;
 
 pub(super) type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
 type RowFn<S> = Rc<dyn Fn(&S, usize, El) -> El>;
-pub(super) type GetFn<S> = Rc<dyn Fn(&S) -> &TableState>;
-pub(super) type GetMutFn<S> = Rc<dyn Fn(&mut S) -> &mut TableState>;
+pub(super) type GetFn<S> = Rc<dyn for<'a> Fn(&'a S) -> Option<&'a TableState>>;
+pub(super) type GetMutFn<S> = Rc<dyn for<'a> Fn(&'a mut S) -> Option<&'a mut TableState>>;
 pub(super) type LenFn<S> = Rc<dyn Fn(&S) -> usize>;
 pub(super) type RowIdFn<S> = Rc<dyn for<'a> Fn(&'a S, usize) -> Cow<'a, str>>;
 type ReorderFn<S> = Rc<dyn Fn(&mut S, usize, usize, &mut Tx)>;
@@ -49,7 +50,14 @@ pub(super) trait TableBind {
     fn bind_header_layout(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize, live_only: bool) -> El;
     fn bind_header_sort(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El;
     fn bind_header_secondary_press(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El;
-    fn bind_header_reorder(&self, cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El;
+    fn bind_header_reorder(
+        &self,
+        cell: El,
+        col_id: String,
+        columns: Rc<[TableColumn]>,
+        declared_id: u64,
+        held: bool,
+    ) -> El;
     fn needs_fit_measure(&self) -> bool;
     fn bind_resize(
         &self,
@@ -97,7 +105,11 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let Some(get_mut) = self.get_mut.clone() else {
             return header;
         };
-        header.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| get_mut(s).report_header_width(r[2], tx))
+        header.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
+            if let Some(st) = get_mut(s) {
+                st.report_header_width(r[2], tx);
+            }
+        })
     }
 
     fn bind_header_layout(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize, live_only: bool) -> El {
@@ -105,7 +117,9 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             return cell;
         };
         cell.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            get_mut(s).report_column_width(&columns[idx].id, r[2], live_only, tx)
+            if let Some(st) = get_mut(s) {
+                st.report_column_width(&columns[idx].id, r[2], live_only, tx);
+            }
         })
     }
 
@@ -116,7 +130,10 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let on_sort = self.on_sort.clone();
         cell.on_press(move |s: &mut S, tx: &mut Tx| {
             let id = &columns[idx].id;
-            let dir = get_mut(s).sort_click(id);
+            let Some(st) = get_mut(s) else {
+                return;
+            };
+            let dir = st.sort_click(id);
             if let Some(f) = &on_sort {
                 f(s, id, dir, tx);
             }
@@ -127,10 +144,23 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let Some(f) = self.on_header_secondary_press.clone() else {
             return cell;
         };
-        cell.on_secondary_press(move |s: &mut S, press, tx| f(s, &columns[idx].id, press, tx))
+        let get_mut = self.get_mut.clone();
+        cell.on_secondary_press(move |s: &mut S, press, tx| {
+            if get_mut.as_ref().is_some_and(|gm| gm(s).is_none()) {
+                return;
+            }
+            f(s, &columns[idx].id, press, tx);
+        })
     }
 
-    fn bind_header_reorder(&self, mut cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El {
+    fn bind_header_reorder(
+        &self,
+        mut cell: El,
+        col_id: String,
+        columns: Rc<[TableColumn]>,
+        declared_id: u64,
+        held: bool,
+    ) -> El {
         let (Some(f), Some(get_mut)) = (self.on_reorder.clone(), self.get_mut.clone()) else {
             return cell;
         };
@@ -139,14 +169,23 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         if held {
             let gm = get_mut.clone();
             cell = cell.on_pointer_move_local(move |s: &mut S, p: PointerEvent, tx: &mut Tx| {
-                if !gm(s).column_pointer([p.window_x, p.window_y]) {
+                let Some(st) = gm(s) else {
+                    return;
+                };
+                if !st.column_pointer([p.window_x, p.window_y]) {
                     tx.live_only();
                 }
             });
         }
         cell.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            if let Some((from, to)) = get_mut(s).reorder_drag(&columns, index, d) {
+            let Some(st) = get_mut(s) else {
+                return;
+            };
+            let (moved, visual_changed) = st.reorder_drag(&columns, declared_id, &col_id, d);
+            if let Some((from, to)) = moved {
                 f(s, from, to, tx);
+            } else if !visual_changed {
+                tx.live_only();
             }
         })
     }
@@ -173,7 +212,10 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
                 let left = &drag_cols[left_idx];
                 let right = right_idx.map(|ri| &drag_cols[ri]);
-                let end = get_mut(s).resize_drag(left, right, d);
+                let Some(st) = get_mut(s) else {
+                    return;
+                };
+                let end = st.resize_drag(left, right, d);
                 if let Some(f) = &on_resize_end {
                     let mut buf: [(&str, f32); 2] = [("", 0.0); 2];
                     let mut n = 0;
@@ -203,9 +245,11 @@ impl<S: 'static> TableBind for TableHandlers<S> {
                 let left_id = &columns[left_idx].id;
                 let right_id = right_idx.map(|ri| columns[ri].id.as_str());
                 if let Some(f) = &on_fit {
-                    f(s, left_id, tx);
-                } else {
-                    get_mut(s).reset_divider_widths(left_id, right_id);
+                    if get_mut(s).is_some() {
+                        f(s, left_id, tx);
+                    }
+                } else if let Some(st) = get_mut(s) {
+                    st.reset_divider_widths(left_id, right_id);
                 }
             })
         }
@@ -221,15 +265,21 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let auto_row_height = spec.auto_row_height;
         let fallback = TableState::new();
         let build_row = move |s: &S, i: usize| -> El {
-            let st = get.as_ref().map_or(&fallback, |g| g(s));
-            if get.is_some() {
-                st.note_built_row(spec.built_gen, i);
-            }
+            let st = match &get {
+                Some(g) => match g(s) {
+                    Some(st) => {
+                        st.note_built_row(spec.built_gen, i);
+                        st
+                    }
+                    None => return rune::row().h(row_height),
+                },
+                None => &fallback,
+            };
             let id = row_id(s, i);
             let resolved_h = resolve_row_height(row_heights_build.as_ref().map(|f| f(s, i)), auto_row_height, row_height);
             let focus_gm = get_mut.clone();
             let bind_toggle = |chev: El| match &row_nesting {
-                Some(nf) => tree::bind_chevron_toggle(chev, i, len.clone(), row_id.clone(), nf.clone(), on_toggle.clone()),
+                Some(nf) => tree::bind_chevron_toggle(chev, i, get_mut.clone(), len.clone(), row_id.clone(), nf.clone(), on_toggle.clone()),
                 None => chev,
             };
             let row_tree = row_nesting.as_ref().map(|nf| RowTreeBind { nesting: nf(s, i), bind_toggle: &bind_toggle });
@@ -246,36 +296,46 @@ impl<S: 'static> TableBind for TableHandlers<S> {
                     };
                     let cid = col_id.to_owned();
                     el.on_focus_within_change(move |s: &mut S, within, tx: &mut Tx| {
-                        gm(s).set_focused_column(&cid, within, in_base, tx);
+                        if let Some(st) = gm(s) {
+                            st.set_focused_column(&cid, within, in_base, tx);
+                        }
                     })
                 },
                 row_tree,
             );
             if spec.interactive_grid
-                && let Some(get_mut) = get_mut.clone()
+                && let (Some(get), Some(get_mut)) = (get.clone(), get_mut.clone())
             {
                 let sel = sel.clone();
                 let (len_at, id_at) = (len.clone(), row_id.clone());
                 r = r.on_press(move |s: &mut S, tx: &mut Tx| {
-                    let (len, row_id) = (&len_at, &id_at);
-                    let n = len(s);
-                    if i >= n {
-                        return;
-                    }
                     let mods = tx.mods();
-                    // Row ids borrow `s`; work on a copy of the state's selection, then store it.
-                    let mut st = std::mem::take(get_mut(s));
-                    st.click(i, n, mods, &|j| row_id(s, j));
-                    *get_mut(s) = st;
+                    let plan = {
+                        let s_ref: &S = &*s;
+                        let Some(st) = get(s_ref) else {
+                            return;
+                        };
+                        let n = len_at(s_ref);
+                        if i >= n {
+                            return;
+                        }
+                        st.plan_click(i, n, mods, &|j| id_at(s_ref, j))
+                    };
+                    let Some(slot) = get_mut(s) else {
+                        return;
+                    };
+                    let id = slot.apply_click(i, mods, plan);
                     if let Some(f) = &sel {
-                        let id = row_id(s, i).into_owned();
                         f(s, &id, tx);
                     }
                 });
             }
             if let Some(f) = open.clone() {
-                let (len, row_id) = (len.clone(), row_id.clone());
+                let (get_mut, len, row_id) = (get_mut.clone(), len.clone(), row_id.clone());
                 r = r.on_double_press(move |s: &mut S, tx: &mut Tx| {
+                    if get_mut.as_ref().is_some_and(|gm| gm(s).is_none()) {
+                        return;
+                    }
                     if i < len(s) {
                         let id = row_id(s, i).into_owned();
                         f(s, &id, tx);
@@ -287,10 +347,29 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             }
             r
         };
+        let key_get = self.get.clone();
         let key = self.row_id.clone();
-        let mut rows = rows.virtual_rows(count, row_height, move |s: &S, i| key(s, i), build_row);
+        let mut rows = rows.virtual_rows(
+            count,
+            row_height,
+            move |s: &S, i| {
+                if key_get.as_ref().is_some_and(|g| g(s).is_none()) {
+                    Cow::Borrowed("")
+                } else {
+                    key(s, i)
+                }
+            },
+            build_row,
+        );
         if let Some(heights) = row_heights {
-            rows = rows.virtual_row_heights(move |s: &S, i| heights(s, i));
+            let heights_get = self.get.clone();
+            rows = rows.virtual_row_heights(move |s: &S, i| {
+                if heights_get.as_ref().is_some_and(|g| g(s).is_none()) {
+                    None
+                } else {
+                    heights(s, i)
+                }
+            });
             if let Some(version) = row_heights_version {
                 rows = rows.virtual_row_heights_version(version);
             }
@@ -305,7 +384,9 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         // Inside a scrolling page this reports every frame of the scroll; only a new height
         // changes what the view reads.
         viewport.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            get_mut(s).update_viewport(r[0], r[2], (r[3] - header_inset).max(0.0), row_height, tx)
+            if let Some(st) = get_mut(s) {
+                st.update_viewport(r[0], r[2], (r[3] - header_inset).max(0.0), row_height, tx);
+            }
         })
     }
 
@@ -314,46 +395,61 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             return content;
         };
         content.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            get_mut(s).update_scroll_x(r[0], band, tx);
+            if let Some(st) = get_mut(s) {
+                st.update_scroll_x(r[0], band, tx);
+            }
         })
     }
 
     fn bind_root_key(&self, root: El, table_key: String, wide_scroll: Option<(String, f32)>) -> El {
-        let Some(get_mut) = self.get_mut.clone() else {
+        let (Some(get), Some(get_mut)) = (self.get.clone(), self.get_mut.clone()) else {
             return root;
         };
         let (len, row_id) = (self.len.clone(), self.row_id.clone());
         let (on_select, on_open) = (self.on_select.clone(), self.on_open.clone());
-        let tree_ctx = self.row_nesting.clone().zip(self.get.clone()).map(|(nesting, get)| TreeKeyCtx {
-            get, get_mut: get_mut.clone(), len: len.clone(), row_id: row_id.clone(),
+        let tree_ctx = self.row_nesting.clone().map(|nesting| TreeKeyCtx {
+            get: get.clone(), get_mut: get_mut.clone(), len: len.clone(), row_id: row_id.clone(),
             table_key: table_key.clone(), nesting, on_select: on_select.clone(), on_toggle: self.on_toggle.clone(),
         });
         root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             if let Some(ctx) = &tree_ctx && tree::handle_tree_key(s, ev, ctx, tx) {
                 return true;
             }
-            if let Some((vp, total_w)) = &wide_scroll
-                && get_mut(s).handle_horizontal_key(ev, vp, *total_w, tx)
-            {
-                return true;
+            if let Some((vp, total_w)) = &wide_scroll {
+                let Some(st) = get_mut(s) else {
+                    return false;
+                };
+                if st.handle_horizontal_key(ev, vp, *total_w, tx) {
+                    return true;
+                }
             }
-            let n = len(s);
-            let mut st = std::mem::take(get_mut(s));
-            let out = st.handle_key(ev, n, &|j| row_id(s, j), &table_key, tx);
-            let cursor = st.cursor.clone();
-            *get_mut(s) = st;
+            let key_repeat = tx.key_repeat();
+            let plan = {
+                let s_ref: &S = &*s;
+                let Some(st) = get(s_ref) else {
+                    return false;
+                };
+                let n = len(s_ref);
+                st.plan_key(ev, n, key_repeat, &|j| row_id(s_ref, j))
+            };
+            let Some(slot) = get_mut(s) else {
+                return false;
+            };
+            let (out, scroll_id) = slot.apply_key(plan);
+            if let Some(id) = scroll_id {
+                tx.scroll_into_view_in(table_key.clone(), id);
+            }
             match out {
                 KeyOutcome::Ignored => false,
                 KeyOutcome::Handled => true,
-                KeyOutcome::Moved => {
-                    if let (Some(f), Some(id)) = (&on_select, cursor) {
+                KeyOutcome::Moved(id) => {
+                    if let Some(f) = &on_select {
                         f(s, &id, tx);
                     }
                     true
                 }
-                KeyOutcome::Open(r) => {
+                KeyOutcome::Open(id) => {
                     if let Some(f) = &on_open {
-                        let id = row_id(s, r).into_owned();
                         f(s, &id, tx);
                     }
                     true
@@ -387,10 +483,21 @@ pub(super) struct TableCore {
     pub(super) fallback_state: TableState,
 }
 
+fn next_declared_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 /// The columns a table shows, in order, with their widths, and every declared column (which a
 /// header drag needs to work out the new order).
 pub(super) struct Layout {
     pub(super) declared: Rc<[TableColumn]>,
+    pub(super) declared_id: u64,
     pub(super) columns: Rc<[TableColumn]>,
     pub(super) sizes: Rc<[Width]>,
 }
@@ -399,7 +506,12 @@ impl Layout {
     fn new(declared: Vec<TableColumn>, state: &TableState) -> Layout {
         let columns = state.visible_columns(&declared);
         let sizes: Vec<Width> = columns.iter().map(|c| c.resolved_width(state.column_width(&c.id))).collect();
-        Layout { declared: Rc::from(declared), columns: Rc::from(columns), sizes: Rc::from(sizes) }
+        Layout {
+            declared: Rc::from(declared),
+            declared_id: next_declared_id(),
+            columns: Rc::from(columns),
+            sizes: Rc::from(sizes),
+        }
     }
 }
 

@@ -28,35 +28,41 @@ fn app(name: &'static str) -> App<State> {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn inspect(s: &State) -> serde_json::Value {
-    use objc2::{class, msg_send, runtime::AnyObject};
+fn inspect(s: &State) -> rune_json::Value {
     use raw_window_handle::RawWindowHandle;
+    use rune_objc::app_kit::NSApplication;
+    use rune_objc::foundation::NSThread;
+    use rune_objc::{AnyObject, BOOL, NSRect, class, from_objc_bool, msg_send};
     let native = s.native.as_ref().and_then(|h| h.with_raw_handle(|raw| {
-        let RawWindowHandle::AppKit(raw) = raw.as_raw() else { return serde_json::Value::Null };
-        // SAFETY: update closure runs on the event thread, the WindowHandle holds the view.
+        let RawWindowHandle::AppKit(raw) = raw.as_raw() else { return rune_json::Value::Null };
+        assert!(NSThread::is_main_thread(), "must run on the main thread");
+        // SAFETY: update closure runs on the main event thread, the WindowHandle holds the view.
         unsafe {
             let view = raw.ns_view.as_ptr().cast::<AnyObject>();
             let window: *mut AnyObject = msg_send![view, window];
-            let key: bool = msg_send![window, isKeyWindow];
-            let visible: bool = msg_send![window, isVisible];
+            let key: BOOL = msg_send![window, isKeyWindow];
+            let key = from_objc_bool(key);
+            let visible: BOOL = msg_send![window, isVisible];
+            let visible = from_objc_bool(visible);
             let alpha: f64 = msg_send![window, alphaValue];
-            let ignores_mouse: bool = msg_send![window, ignoresMouseEvents];
+            let ignores_mouse: BOOL = msg_send![window, ignoresMouseEvents];
+            let ignores_mouse = from_objc_bool(ignores_mouse);
             let style: usize = msg_send![window, styleMask];
             let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
             let frontmost: *mut AnyObject = msg_send![workspace, frontmostApplication];
             let frontmost_pid: i32 = msg_send![frontmost, processIdentifier];
-            let frame: objc2_foundation::NSRect = msg_send![window, frame];
-            let app = objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
-            serde_json::json!({"key":key,"visible":visible,"alpha":alpha,"ignores_mouse":ignores_mouse,
-                "ready":s.native.as_ref().unwrap().is_ready(),"style":style,"active":app.isActive(),
+            let frame: NSRect = msg_send![window, frame];
+            let app = NSApplication::shared_application();
+            rune_json::json!({"key":key,"visible":visible,"alpha":alpha,"ignores_mouse":ignores_mouse,
+                "ready":s.native.as_ref().unwrap().is_ready(),"style":style,"active":app.is_active(),
                 "frontmost_pid":frontmost_pid,"number":s.native.as_ref().unwrap().window_number(),
                 "frame":[frame.origin.x,frame.origin.y,frame.size.width,frame.size.height]})
         }
     }).ok());
-    serde_json::json!({"name":s.name,"polls":s.polls,"focus":s.focus,"native":native})
+    rune_json::json!({"name":s.name,"polls":s.polls,"focus":&s.focus,"native":native})
 }
 #[cfg(not(target_os = "macos"))]
-fn inspect(s: &State) -> serde_json::Value { serde_json::json!({"name":s.name,"polls":s.polls,"focus":s.focus}) }
+fn inspect(s: &State) -> rune_json::Value { rune_json::json!({"name":s.name,"polls":s.polls,"focus":&s.focus}) }
 
 fn main() {
     run_windows_with(RunOptions { accessory: true }, |_| {
@@ -92,7 +98,7 @@ fn main() {
                             quick.update(move |s, _| { tx.send(inspect(s)).unwrap(); });
                             let rows: Vec<_> = (0..2).map(|_| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).collect();
                             let mut w = std::io::BufWriter::new(&mut stream);
-                            serde_json::to_writer(&mut w, &rows).unwrap();
+                            w.write_all(&rune_json::to_vec(&rune_json::Value::Array(rows)).unwrap()).unwrap();
                             w.write_all(b"\n").unwrap();
                             w.flush().unwrap();
                             continue;

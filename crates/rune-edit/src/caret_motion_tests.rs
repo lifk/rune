@@ -1,8 +1,11 @@
 use rune_core::color::Color;
 use rune_core::tok::TextStyle;
 
-use super::{CaretMove, classify_caret_key_on, next_word_in, prev_word_in, runs, take_line_runs_stats};
-use crate::{Block, Ime, Key, KeyEvent, KeyPlatform, Mark, Mods, RichStyle, TextEdit};
+use super::{
+    CaretMove, classify_caret_key_on, next_word_in, next_word_in_on, next_word_in_on_with_half,
+    prev_word_in, prev_word_in_with_half, runs, take_line_runs_stats,
+};
+use crate::{Block, Ime, Key, KeyEvent, KeyPlatform, Mark, Mods, RichStyle, TextEdit, prev_backspace};
 
 #[test]
 fn word_motion_on_100k_space_line_segments_once_and_skips_space_interior() {
@@ -234,4 +237,147 @@ fn paragraph_navigation_concealed_newlines_and_crlf() {
         empty_crlf.key_in_on(&ev(Key::Up, ctrl_cmd), None, KeyPlatform::Windows);
         assert_eq!(empty_crlf.focus, exp);
     }
+}
+
+#[test]
+fn exported_backspace_and_word_stepping_never_panic_on_mid_utf8_or_oob_offsets() {
+    let s = "aé日😀👨‍👩‍👧‍👦\r\nfoo";
+    let len = s.len();
+    let crlf_mid = s.find("\r\n").unwrap() + 1;
+    let is_mid_crlf = |text: &str, at: usize| {
+        let b = text.as_bytes();
+        at > 0 && b.get(at - 1) == Some(&b'\r') && b.get(at) == Some(&b'\n')
+    };
+    let raw_pills = [
+        (0, crlf_mid),
+        (crlf_mid, len),
+        (0, 0),
+        (2, 2),
+        (1, 2),
+        (2, 1),
+        (2, 5),
+        (4, 8),
+        (7, 12),
+        (12, len + 10),
+        (len + 2, len + 9),
+        (usize::MAX, 0),
+        (usize::MAX, usize::MAX),
+    ];
+    let norm_pills: Vec<(usize, usize)> = raw_pills
+        .iter()
+        .filter_map(|&(a, b)| {
+            let ca = s.floor_char_boundary(a.min(len));
+            let cb = s.floor_char_boundary(b.min(len));
+            (ca < cb).then_some((ca, cb))
+        })
+        .collect();
+    let empty_only_pills = [
+        (0, 0),
+        (1, 2),
+        (4, 5),
+        (9, 2),
+        (len, len + 4),
+        (usize::MAX, 1),
+    ];
+    let platforms = [KeyPlatform::Mac, KeyPlatform::Linux, KeyPlatform::Windows];
+
+    for i in 0..=len + 8 {
+        let clamped = s.floor_char_boundary(i.min(len));
+        let bs = prev_backspace(s, i);
+        assert!(bs <= clamped && s.is_char_boundary(bs), "prev_backspace({i}) = {bs}");
+        assert_eq!(bs, prev_backspace(s, clamped), "prev_backspace({i}) must match clamped {clamped}");
+
+        let pw_empty = prev_word_in(s, i, &[]);
+        assert!(pw_empty <= clamped && s.is_char_boundary(pw_empty) && !is_mid_crlf(s, pw_empty), "prev_word_in({i}, &[]) = {pw_empty}");
+        assert_eq!(pw_empty, prev_word_in(s, clamped, &[]));
+        assert_eq!(prev_word_in(s, i, &empty_only_pills), pw_empty);
+
+        let pw_pills = prev_word_in(s, i, &raw_pills);
+        assert!(pw_pills <= clamped && s.is_char_boundary(pw_pills) && !is_mid_crlf(s, pw_pills), "prev_word_in({i}, raw) = {pw_pills}");
+        assert_eq!(pw_pills, prev_word_in(s, clamped, &norm_pills));
+
+        let nw_cur = next_word_in(s, i, &raw_pills);
+        assert!(nw_cur >= clamped && nw_cur <= len && s.is_char_boundary(nw_cur) && !is_mid_crlf(s, nw_cur));
+
+        for platform in platforms {
+            let nw_empty = next_word_in_on(s, i, &[], platform);
+            assert!(nw_empty >= clamped && nw_empty <= len && s.is_char_boundary(nw_empty) && !is_mid_crlf(s, nw_empty));
+            assert_eq!(nw_empty, next_word_in_on(s, clamped, &[], platform));
+            assert_eq!(next_word_in_on(s, i, &empty_only_pills, platform), nw_empty);
+
+            let nw_pills = next_word_in_on(s, i, &raw_pills, platform);
+            assert!(nw_pills >= clamped && nw_pills <= len && s.is_char_boundary(nw_pills) && !is_mid_crlf(s, nw_pills));
+            assert_eq!(nw_pills, next_word_in_on(s, clamped, &norm_pills, platform));
+        }
+    }
+
+    assert_eq!(prev_backspace(s, usize::MAX), prev_backspace(s, len));
+    assert_eq!(prev_backspace("", 5), 0);
+    assert_eq!(prev_backspace("aé\r\n", 99), "aé".len());
+    assert_eq!(prev_word_in("", 5, &[(0, 9), (3, 1)]), 0);
+    assert_eq!(next_word_in_on("", 5, &[(0, 9), (3, 1)], KeyPlatform::Mac), 0);
+
+    // Forward and backward word navigation never land strictly between `\r` and `\n`.
+    for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
+        assert_eq!(next_word_in_on("ab\r\ncd", 0, &[], platform), 2);
+        assert_eq!(next_word_in_on("ab\r\ncd", 2, &[], platform), 4);
+        assert_eq!(next_word_in_on("ab\r\ncd", 3, &[], platform), 4);
+        assert_eq!(next_word_in_on("ab \r\ncd", 2, &[], platform), 3);
+        assert_eq!(next_word_in_on("ab \r\ncd", 3, &[], platform), 5);
+        assert_eq!(next_word_in_on("ab\r\ncd", 0, &[(0, 3)], platform), 4);
+    }
+    assert_eq!(next_word_in_on("ab\r\ncd", 2, &[], KeyPlatform::Mac), 6);
+    assert_eq!(next_word_in_on("ab\r\ncd", 3, &[], KeyPlatform::Mac), 6);
+    assert_eq!(prev_word_in("ab\r\ncd", 3, &[]), 0);
+    assert_eq!(prev_word_in("xy\r\nab\r\ncd", 7, &[]), 4);
+    assert_eq!(prev_word_in("ab\r\ncd", 6, &[(3, 6)]), 2);
+    assert_eq!(prev_word_in("\r\ncd", 1, &[]), 0);
+}
+
+#[test]
+fn word_motion_on_100k_prose_line_segments_only_local_window() {
+    let doc = "alpha beta gamma delta ".repeat(4_500);
+    for &pos in &[0, 7, doc.len() / 2, doc.len() - 3, doc.len()] {
+        let _ = take_line_runs_stats();
+        let _ = prev_word_in(&doc, pos, &[]);
+        let (calls, seg_bytes) = take_line_runs_stats();
+        assert!(calls <= 1, "prev pos={pos} calls={calls}");
+        assert!(seg_bytes <= 1024, "prev pos={pos} seg_bytes={seg_bytes}");
+        for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
+            let _ = take_line_runs_stats();
+            let _ = next_word_in_on(&doc, pos, &[], platform);
+            let (calls, seg_bytes) = take_line_runs_stats();
+            assert!(calls <= 1, "next {platform:?} pos={pos} calls={calls}");
+            assert!(seg_bytes <= 1024, "next {platform:?} pos={pos} seg_bytes={seg_bytes}");
+        }
+    }
+}
+
+#[test]
+fn windowed_word_motion_matches_full_line_across_unicode_and_pills() {
+    let pad = "alpha beta gamma delta ".repeat(16);
+    let sample = format!(
+        "{pad}foo.bar a:b 1.5 1,000.50 can't foo   bar\t\u{00a0}baz a \u{0301} b \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} \u{1F1FA}\u{1F1F8}\u{1F1EC}\u{1F1E7} 日本語 ภาษาไทย {pad}\r\nnext   line\n\r\n{pad}end"
+    );
+    let p_a = sample.find("foo.bar").unwrap();
+    let p_b = sample.find("日本語").unwrap();
+    let pills = [(p_a, p_a + 7), (p_b, p_b + "日本語".len())];
+    for (i, _) in sample.char_indices().chain([(sample.len(), '\0')]) {
+        let want_prev = prev_word_in_with_half(&sample, i, &pills, usize::MAX);
+        assert_eq!(prev_word_in_with_half(&sample, i, &pills, 8), want_prev, "prev half=8 @{i}");
+        assert_eq!(prev_word_in(&sample, i, &pills), want_prev, "prev default @{i}");
+        for platform in [KeyPlatform::Mac, KeyPlatform::Windows] {
+            let want_next = next_word_in_on_with_half(&sample, i, &pills, platform, usize::MAX);
+            assert_eq!(next_word_in_on_with_half(&sample, i, &pills, platform, 8), want_next, "next {platform:?} half=8 @{i}");
+            assert_eq!(next_word_in_on(&sample, i, &pills, platform), want_next, "next {platform:?} default @{i}");
+        }
+    }
+    // VT (`0x0b`) must coalesce with a trailing ASCII space instead of splitting at the window edge.
+    let vt = format!("{} foo", "\x0b".repeat(256));
+    assert_eq!(next_word_in_on(&vt, 0, &[], KeyPlatform::Windows), 257);
+    assert_eq!(next_word_in_on(&vt, 0, &[], KeyPlatform::Mac), vt.len());
+    assert_eq!(
+        next_word_in_on(&vt, 0, &[], KeyPlatform::Windows),
+        next_word_in_on_with_half(&vt, 0, &[], KeyPlatform::Windows, usize::MAX),
+    );
 }

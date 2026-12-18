@@ -1,5 +1,7 @@
 //! Parity and shift-diagnostic tests for unkeyed positional plain same-slot reuse.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::*;
 use crate::{Color, Cx, El, Env, Runtime, TextStyle, col, row, text};
 
@@ -146,7 +148,10 @@ fn unkeyed_positional_children_reuse_while_sibling_mutates_without_coalescing() 
         .epoch();
 
     reset_plain_slot_reuse_hits();
-    rt.update(|s, _| s.tick = 1);
+    rt.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
     rt.frame(1.0 / 60.0);
 
     assert_eq!(rt.paint_keep_mismatches(), 0);

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use super::args::{Args, HELP, RELAUNCH_DROPS, decode_argv};
+use super::args::{Args, ArgsParseExt as _, HELP, RELAUNCH_DROPS, decode_argv};
 use super::flags::{FlagId, FlagValue, flag_names, flags, flags_for, lookup_flag};
 
 fn vec_s(items: &[&str]) -> Vec<String> {
@@ -127,6 +127,7 @@ fn flags_metadata_invariants() {
             FlagValue::Required(hint) | FlagValue::Optional(hint) => {
                 assert!(!hint.is_empty() && hint.trim() == hint, "bad value hint on {}", spec.name);
             }
+            other => panic!("unexpected FlagValue {other:?} on {}", spec.name),
         }
         assert_eq!(spec.repeatable, spec.name == "--crop", "unexpected repeatable on {}", spec.name);
         if spec.name != "--help" && spec.feature.is_none() {
@@ -295,6 +296,7 @@ fn flags_and_parser_stay_synchronized() {
                 let (_, extra_val) = Args::parse_process_argv(with_val, true);
                 assert!(extra_val.is_empty(), "{} {value} left unexpected extra args: {extra_val:?}", spec.name);
             }
+            other => panic!("unexpected FlagValue {other:?} on {}", spec.name),
         }
     }
 
@@ -696,60 +698,62 @@ fn video_encoding_flags_parse_validate_and_gate() {
 
 #[test]
 fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
-    let erased = include_str!("../window/spec/erased.rs").replace("\r\n", "\n");
+    let erased = include_str!("../../../rune-host/src/window/spec/erased.rs").replace("\r\n", "\n");
     assert!(
         erased.contains(
-            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
+            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\")))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
         ),
         "Erased<S>::take_overlays must stub out without tooling so ErasedOverlay is never instantiated"
     );
     assert!(
-        erased.matches("headless_overlay_standalone").count() == 1
-            && erased.contains("DesktopOverlay::try_new"),
-        "ErasedOverlay headless/desktop methods must remain present under tooling"
-    );
-    assert!(
-        erased.contains(
-            "fn without_tooling_error() -> crate::tooling::StartError {\n    crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into())\n}"
-        ),
-        "window/spec/erased.rs must keep without_tooling_error() returning StartError::Window(WITHOUT_TOOLING)"
+        !erased.contains("crate::tooling") && !erased.contains("crate::desktop"),
+        "window/spec/erased.rs must not reference crate::tooling or crate::desktop directly"
     );
     let erased_overlay_pos = erased.find("impl ErasedWindow for ErasedOverlay").expect("ErasedOverlay impl");
     let erased_overlay = &erased[erased_overlay_pos..];
     assert!(
-        erased_overlay.matches("Err(without_tooling_error())").count() >= 3,
-        "ErasedOverlay::headless, into_headless, and desktop must return Err(without_tooling_error()) without tooling"
+        erased_overlay.contains(
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test, feature = \"test-hooks\"))]\n    fn into_headless_spec(self: Box<Self>) -> crate::window::tooling_hooks::ErasedHeadlessSpec {\n        crate::window::tooling_hooks::ErasedHeadlessSpec::Overlay(self.0)\n    }"
+        ),
+        "ErasedOverlay::into_headless_spec must remain gated under tooling/devtools-debug builds"
+    );
+    let headless_spec = include_str!("../../../rune-devtools/src/tooling/headless/windows/spec.rs").replace("\r\n", "\n");
+    assert!(
+        headless_spec.contains(
+            "fn without_tooling_error() -> crate::app::StartError {\n    crate::app::StartError::Window(crate::app::WITHOUT_TOOLING.into())\n}"
+        ) && headless_spec.matches("Err(without_tooling_error())").count() >= 2,
+        "headless/windows/spec.rs must return StartError::Window(WITHOUT_TOOLING) when tooling is gated out"
     );
 
-    let host = include_str!("../window/host.rs").replace("\r\n", "\n");
+    let host = include_str!("../../../rune-host/src/window/host.rs").replace("\r\n", "\n");
     for gated in [
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod inspect;",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod window_script;",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) trace: Option<crate::tooling::Trace>,",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n#[doc(hidden)] pub mod inspect;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n#[doc(hidden)] pub mod window_script;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n    #[doc(hidden)] pub trace: Option<tooling_hooks::TraceHandle>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n    #[doc(hidden)] pub window_script: Option<window_script::WindowScript>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n    #[doc(hidden)] pub inspect: inspect_state::HostInspectState,",
     ] {
         assert!(host.contains(gated), "missing release gate in window/host.rs: {gated}");
     }
 
-    let startup = include_str!("../window/startup.rs").replace("\r\n", "\n");
+    let startup = include_str!("../../../rune-host/src/window/startup.rs").replace("\r\n", "\n");
     assert!(
         startup.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(super) inspect: Option<host::inspect::InspectBridge>,"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test, feature = \"test-hooks\"))]\n    #[doc(hidden)] pub inspect: Option<host::inspect::InspectBridge>,"
         ),
         "Windows::inspect must be gated out of non-tooling release builds"
     );
 
-    let event_loop = include_str!("../window/event_loop.rs").replace("\r\n", "\n");
+    let event_loop = include_str!("../../../rune-host/src/window/event_loop.rs").replace("\r\n", "\n");
     assert!(
         event_loop.contains("if args.window_script.is_some() || args.trace.is_some()"),
         "run_configured must reject --window-script and --trace when compiled without tooling"
     );
 
-    let args = include_str!("args.rs").replace("\r\n", "\n");
+    let args = include_str!("../../../rune-devtools/src/tooling/args.rs").replace("\r\n", "\n");
     assert!(
         args.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test))]\n        if a.window_script.is_some()"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test, feature = \"test-hooks\"))]\n        if a.window_script.is_some()"
         ),
         "Args::try_parse_split must gate try_read_window_script out of non-tooling release builds"
     );
@@ -772,17 +776,17 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
             "crates/rune/Cargo.toml default must keep `{opt_in}` opt-in: {rune_default}"
         );
     }
-    assert!(rune.contains("media = [\"dep:rune-media\", \"rune-render/media\"]"));
-    assert!(rune.contains("audio-decode = [\"media\", \"rune-media?/audio-decode\"]"));
-    assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media?/ogg-audio\"]"));
-    assert!(rune.contains("woff2 = [\"rune-text/woff2\"]"));
+    assert!(rune.contains("media = [\"full-runtime\", \"dep:rune-media-surface\", \"dep:rune-media-av\", \"rune-render-core/media\", \"rune-render-fx?/media\", \"rune-el/media\", \"rune-runtime/media\", \"rune-runtime-paint/media\", \"rune-host/media\", \"rune-devtools/media\"]"));
+    assert!(rune.contains("audio-decode = [\"media\", \"rune-media-av?/audio-decode\"]"));
+    assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media-av?/ogg-audio\"]"));
+    assert!(rune.contains("woff2 = [\"text-full\", \"rune-text/woff2\"]"));
 
-    let media = include_str!("../../../rune-media/Cargo.toml").replace("\r\n", "\n");
-    let media_default = default_line(&media, "crates/rune-media/Cargo.toml");
+    let media = include_str!("../../../rune-media-av/Cargo.toml").replace("\r\n", "\n");
+    let media_default = default_line(&media, "crates/rune-media-av/Cargo.toml");
     for opt_in in ["audio-decode", "ogg-audio"] {
         assert!(
             !media_default.contains(&format!("\"{opt_in}\"")),
-            "crates/rune-media/Cargo.toml default must keep `{opt_in}` opt-in: {media_default}"
+            "crates/rune-media-av/Cargo.toml default must keep `{opt_in}` opt-in: {media_default}"
         );
     }
 
@@ -792,10 +796,13 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
         !text_default.contains("\"woff2\""),
         "crates/rune-text/Cargo.toml default must keep `woff2` opt-in on native targets: {text_default}"
     );
-    assert!(text.contains("woff2 = [\"dep:brotli-decompressor\"]"));
+    assert!(text.contains("woff2 = [\"text-full\", \"rune-text-fonts/woff2\"]"));
+    let text_fonts = include_str!("../../../rune-text-fonts/Cargo.toml").replace("\r\n", "\n");
     assert!(
-        text.contains("brotli-decompressor = { workspace = true, optional = true }"),
-        "crates/rune-text/Cargo.toml must keep brotli-decompressor optional on non-browser targets"
+        !default_line(&text_fonts, "crates/rune-text-fonts/Cargo.toml").contains("\"woff2\"")
+            && text_fonts.contains("woff2 = [\"dep:rune-brotli\"]")
+            && text_fonts.contains("rune-brotli = { workspace = true, default-features = false, optional = true }"),
+        "crates/rune-text-fonts/Cargo.toml must keep woff2 and rune-brotli optional on non-browser targets"
     );
 }
 
@@ -803,7 +810,7 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
 fn set_extra_args_populates_slot_and_first_call_wins() {
     use std::sync::OnceLock;
 
-    use super::app_args::{extra_args_in, set_extra_args_in};
+    use crate::app::{extra_args_in, set_extra_args_in};
 
     let slot = OnceLock::new();
     assert!(extra_args_in(&slot).is_empty());
@@ -823,7 +830,7 @@ fn set_extra_args_populates_slot_and_first_call_wins() {
 
 #[test]
 fn set_extra_args_public_signature_and_scoped_guard() {
-    use super::app_args::ExtraArgsGuard;
+    use crate::app::ExtraArgsGuard;
 
     // Compile-time checks against the public API without mutating process-wide EXTRA.
     let _: fn(Vec<String>) = crate::tooling::set_extra_args;
@@ -871,33 +878,41 @@ fn native_cli_parsing_remains_invariant_with_tooling() {
 
 #[test]
 fn wasm32_without_tooling_strips_cli_flag_table_help_and_parser() {
-    let flags_src = include_str!("flags.rs").replace("\r\n", "\n");
+    let flags_src = include_str!("../../../rune-host/src/app/flags.rs").replace("\r\n", "\n");
     for gated in [
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\nmacro_rules! define_flags",
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\ndefine_flags! {",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) fn help_text() -> String",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n#[doc(hidden)] pub fn help_text() -> String",
         "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n    {\n        &[]\n    }",
     ] {
         assert!(flags_src.contains(gated), "missing wasm32 CLI gate in tooling/flags.rs: {gated}");
     }
 
-    let args_src = include_str!("args.rs").replace("\r\n", "\n");
+    let args_src = include_str!("../../../rune-devtools/src/tooling/args.rs").replace("\r\n", "\n");
     for gated in [
         "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            set_extra_args(argv);\n            Args::defaults()\n        }",
         "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            Ok((Args::defaults(), argv))\n        }",
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n    fn try_parse_split(",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) static HELP:",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) fn unwrap_parsed",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n#[doc(hidden)] pub static HELP:",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n#[doc(hidden)] pub fn unwrap_parsed",
     ] {
         assert!(args_src.contains(gated), "missing wasm32 CLI gate in tooling/args.rs: {gated}");
     }
 
-    let tooling_src = include_str!("../tooling.rs").replace("\r\n", "\n");
+    let tooling_src = include_str!("../../../rune-devtools/src/tooling.rs").replace("\r\n", "\n");
     for gated in [
-        "pub use app_args::{extra_args, set_extra_args};",
-        "#[cfg(feature = \"tooling\")]\n        Err(StartError::Help) => eprintln!(\"{}\", *args::HELP),",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n            eprintln!(\"{}\", *args::HELP);",
+        "extra_args,",
+        "set_extra_args,",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n        help_text: || args::HELP.as_str(),",
     ] {
         assert!(tooling_src.contains(gated), "missing wasm32 CLI gate in tooling.rs: {gated}");
+    }
+
+    let start_src = include_str!("../../../rune-host/src/app/start.rs").replace("\r\n", "\n");
+    for gated in [
+        "#[cfg(feature = \"tooling\")]\n        Err(StartError::Help) => eprintln!(\"{}\", tooling_hooks::help_text()),",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n            eprintln!(\"{}\", tooling_hooks::help_text());",
+    ] {
+        assert!(start_src.contains(gated), "missing wasm32 CLI gate in app/start.rs: {gated}");
     }
 }

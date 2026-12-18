@@ -1,6 +1,8 @@
 //! Headless Runtime tests for read-only `text_input` (`El::read_only(true)`), matching
 //! HTML/Chrome `<input readonly>` and `<textarea readonly>` semantics.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData, TextPosition, TextSelection};
 
 use crate::{
@@ -480,7 +482,7 @@ fn read_only_field_keeps_web_editing_proxy_inactive_and_rejects_web_edits() {
 
     // Even if a browser edit event arrives for its path, web_edit rejects it.
     let path = rt.core().kbd.focus.owned().unwrap();
-    let ev = serde_json::json!({
+    let ev = rune_json::json!({
         "kind": "edit",
         "key": path,
         "base": 0,

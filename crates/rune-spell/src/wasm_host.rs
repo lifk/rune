@@ -1,5 +1,5 @@
 //! Browser `wasm32-unknown-unknown` host executing the lazily-fetched `spell.wasm` engine via
-//! the browser's native `WebAssembly` runtime instead of compiling `spellbook` into the main web
+//! the browser's native `WebAssembly` runtime instead of compiling `rune-hunspell` into the main web
 //! bundle.
 //!
 //! - On the first spellcheck request (when at least one web dictionary tag is configured), fetches
@@ -20,9 +20,9 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
+use rune_core::web_promise::JsFuture;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     AbortController, AbortSignal, Headers, ReadableStreamDefaultReader, RequestInit, RequestMode,
     Response, Window,
@@ -37,7 +37,7 @@ use crate::wasm_state::{
 };
 
 /// Maximum decoded UTF-8 byte size accepted for a single `.aff` or `.dic` buffer (64 MiB: a
-/// 32 MiB Latin-1 dictionary can expand up to 2x as UTF-8, matching Linux `spellbook`).
+/// 32 MiB Latin-1 dictionary can expand up to 2x as UTF-8, matching Linux `rune-hunspell`).
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum UTF-8 byte length of a single checked or suggested word.
 const MAX_WORD_BYTES: usize = 512;
@@ -226,7 +226,7 @@ fn run_effect(effect: Option<ModuleEffect>) {
     match effect {
         None => {}
         Some(ModuleEffect::StartFetch { attempt, url }) => {
-            wasm_bindgen_futures::spawn_local(async move {
+            rune_core::web_promise::spawn_local(async move {
                 let outcome = fetch_and_compile(url).await;
                 let event = match outcome {
                     Some(module) => ModuleEvent::Loaded { attempt, module },

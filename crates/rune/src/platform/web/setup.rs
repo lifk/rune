@@ -1,5 +1,6 @@
 //! Primary web app startup (`Browser::start_app`), error overlay rendering, and startup diagnostics.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 
 use rune_window::{
@@ -342,7 +343,6 @@ impl Browser {
             Some(ready) => match gpu::gpu_side(
                 ready,
                 gpu::GpuSideConfig {
-                    canvas: window.html_canvas(),
                     size: physical,
                     start_covered,
                     transparent: self.transparent,

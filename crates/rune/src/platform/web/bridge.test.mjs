@@ -7888,6 +7888,69 @@ test('appIme external blur emits disabled without field_blur, cancelIme clears s
     }
 });
 
+test('compositioncancel clears stuck composing without committing, and initial empty appIme preedit emits once', async () => {
+    const { events, h } = setup();
+    try {
+        // Built-in text input: compositioncancel restores DOM value and selection, clears
+        // h.composing, drops queued compositionupdate microtask, and emits empty preedit + sync.
+        bridge.sync(h, 'field', 'hello', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'heかllo';
+        h.textarea.selectionStart = 3;
+        h.textarea.selectionEnd = 3;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'か' });
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        await Promise.resolve();
+        assert.equal(h.composing, false);
+        assert.equal(h.textarea.value, 'hello');
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello', start: 2, end: 2, text: '', anchor: 2, focus: 2 },
+            { kind: 'sync' },
+        ]);
+        // Duplicate/idle compositioncancel is a no-op.
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        assert.deepEqual(events, []);
+
+        // appIme: initial empty preedit (with no prior non-empty preedit) emits once, and
+        // subsequent duplicate empty preedits are suppressed.
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.activate(h);
+        await Promise.resolve();
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea._value = '';
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        assert.deepEqual(events, [{ kind: 'ime', phase: 'preedit', text: '' }]);
+        events.length = 0;
+
+        // appIme: compositioncancel without compositionend clears state and emits empty preedit once.
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea._value = 'に';
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'に' });
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        h.textarea.dispatchEvent({ type: 'compositionend', data: '' });
+        await Promise.resolve();
+        assert.equal(h.composing, false);
+        assert.equal(h.textarea.value, '');
+        assert.deepEqual(events, [{ kind: 'ime', phase: 'preedit', text: '' }]);
+        events.length = 0;
+
+        // appIme: compositionupdate('') with no prior compositionstart also emits empty preedit once.
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: '' });
+        await Promise.resolve();
+        assert.deepEqual(events, [{ kind: 'ime', phase: 'preedit', text: '' }]);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('appIme activates in document (page) mode on user gesture and stays parked when disabled', () => {
     const { doc, body, events, h } = setup({ page: true });
     try {
@@ -9317,11 +9380,50 @@ test('touch telemetry Float64Array ring buffer preserves interleaved multi-touch
     }
 });
 
+function packNvUpdates(items) {
+    const nums = new Float64Array(items.length * 14);
+    const clips = [];
+    for (let k = 0; k < items.length; k += 1) {
+        const it = items[k];
+        const off = k * 14;
+        const big = BigInt(it.id);
+        nums[off] = Number(big & 0xffffffffn);
+        nums[off + 1] = Number((big >> 32n) & 0xffffffffn);
+        if (it.hide) {
+            nums[off + 12] = 16;
+            continue;
+        }
+        const [cx, cy, cw, ch] = it.c;
+        const [ix, iy, iw, ih] = it.i;
+        nums[off + 2] = cx; nums[off + 3] = cy; nums[off + 4] = cw; nums[off + 5] = ch;
+        nums[off + 6] = ix; nums[off + 7] = iy; nums[off + 8] = iw; nums[off + 9] = ih;
+        nums[off + 10] = it.r ?? 0;
+        nums[off + 11] = it.o ?? 1;
+        let flags = 0;
+        if (it.in) flags |= 1;
+        if (it.occ) flags |= 2;
+        const cpChanged = it.cpChanged ?? (it.cp !== undefined);
+        if (cpChanged) flags |= 8;
+        if (it.cp) {
+            flags |= 4;
+            if (cpChanged) clips.push(it.cp);
+        }
+        nums[off + 12] = flags;
+        nums[off + 13] = it.z ?? 1;
+    }
+    return [nums, clips.join('\0')];
+}
+
+function syncNv(h, items, { scale = 1, prune = false } = {}) {
+    const [nums, clips] = packNvUpdates(items);
+    bridge.syncNativeViews(h, scale, prune, nums, clips);
+}
+
 test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z-index without reparenting iframes, and hides on unmount', () => {
     const { h, doc } = setup();
     try {
         // Lazy layer creation: empty sync creates no DOM layer.
-        bridge.syncNativeViews(h, '[]');
+        syncNv(h, []);
         assert.equal(h.nativeViews, null);
 
         const makeSlot = id => {
@@ -9344,40 +9446,53 @@ test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z
         assert.equal(h.nativeViews.getAttribute('data-rune-native-views'), '');
         assert.ok(h.nativeViews.style.cssText.includes('pointer-events:none'));
         assert.ok(h.nativeViews.style.cssText.includes('z-index:2'));
+        assert.ok(slotA.clipEl.style.cssText.includes('left:0;top:0'));
+        assert.ok(slotA.containerEl.style.cssText.includes('left:0;top:0'));
         assert.ok(h.nativeViewStyle, 'container auto-sizing style rule must be installed');
         const bodyKids = doc.body.children;
         assert.ok(bodyKids.indexOf(h.nativeViews) > bodyKids.indexOf(h.a11y), 'nativeViews must follow a11y in DOM order');
 
         const cp = "path(evenodd, 'M0 0H200V95H0Z M20 10H80V40H20Z')";
-        bridge.syncNativeViews(h, JSON.stringify([
+        syncNv(h, [
             { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, o: 0.85, cp, z: 1 },
             { id: '2', c: [40, 50, 160, 80], i: [0, 0, 160, 80], in: true, z: 2 },
-        ]));
+        ]);
 
-        assert.ok(slotA.clipEl.style.cssText.includes('left:10px;top:0px;width:200px;height:95px'));
-        assert.ok(slotA.clipEl.style.cssText.includes('display:block;visibility:visible;pointer-events:auto;z-index:1'));
-        assert.ok(slotA.clipEl.style.cssText.includes('opacity:0.85'));
-        assert.ok(slotA.clipEl.style.cssText.includes(`clip-path:${cp}`));
+        assert.equal(slotA.clipEl.style.transform, 'translate3d(10px,0px,0)');
+        assert.equal(slotA.clipEl.style.width, '200px');
+        assert.equal(slotA.clipEl.style.height, '95px');
+        assert.equal(slotA.clipEl.style.display, 'block');
+        assert.equal(slotA.clipEl.style.visibility, 'visible');
+        assert.equal(slotA.clipEl.style.pointerEvents, 'auto');
+        assert.equal(slotA.clipEl.style.zIndex, '1');
+        assert.equal(slotA.clipEl.style.opacity, '0.85');
+        assert.equal(slotA.clipEl.style.clipPath, cp);
         assert.equal(slotA.clipEl.inert, false);
-        assert.ok(slotA.containerEl.style.cssText.includes('left:0px;top:-25px;width:200px;height:120px'));
-        assert.ok(slotA.containerEl.style.cssText.includes('border-radius:12px'));
+        assert.equal(slotA.containerEl.style.transform, 'translate3d(0px,-25px,0)');
+        assert.equal(slotA.containerEl.style.width, '200px');
+        assert.equal(slotA.containerEl.style.height, '120px');
+        assert.equal(slotA.containerEl.style.borderRadius, '12px');
 
-        assert.ok(slotB.clipEl.style.cssText.includes('pointer-events:none;z-index:2'));
+        assert.equal(slotB.clipEl.style.pointerEvents, 'none');
+        assert.equal(slotB.clipEl.style.zIndex, '2');
         assert.equal(slotB.clipEl.inert, true);
-        assert.ok(slotB.containerEl.style.cssText.includes('pointer-events:none'));
+        assert.equal(slotB.containerEl.style.pointerEvents, 'none');
 
         // Reordering z-index flips stacking via CSS z-index WITHOUT moving iframe wrappers in DOM.
         let moves = 0;
         const origInsert = h.nativeViews.insertBefore.bind(h.nativeViews);
         h.nativeViews.insertBefore = (node, ref) => { moves += 1; return origInsert(node, ref); };
-        bridge.syncNativeViews(h, JSON.stringify([
+        syncNv(h, [
             { id: '2', c: [40, 50, 160, 80], i: [0, 0, 160, 80], occ: true, cp: 'inset(50%)', z: 1 },
-            { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, z: 2 },
-        ]));
+            { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, cp: '', z: 2 },
+        ]);
         assert.equal(moves, 0, 'z-order changes must never reparent live iframe wrappers');
-        assert.ok(slotA.clipEl.style.cssText.includes('z-index:2'));
-        assert.ok(slotB.clipEl.style.cssText.includes('visibility:hidden;pointer-events:none;z-index:1'));
-        assert.ok(slotB.clipEl.style.cssText.includes('clip-path:inset(50%)'));
+        assert.equal(slotA.clipEl.style.zIndex, '2');
+        assert.equal(slotA.clipEl.style.clipPath, '');
+        assert.equal(slotB.clipEl.style.visibility, 'hidden');
+        assert.equal(slotB.clipEl.style.pointerEvents, 'none');
+        assert.equal(slotB.clipEl.style.zIndex, '1');
+        assert.equal(slotB.clipEl.style.clipPath, 'inset(50%)');
         assert.equal(slotB.clipEl.inert, true);
 
         // Keyboard shift translates nativeViews alongside canvas, a11y, and webImages.
@@ -9386,9 +9501,10 @@ test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z
         bridge.syncVisualViewport(h, 0, 300, 600);
         assert.ok(h.nativeViews.style.transform.includes('translate3d(0, -'), 'keyboard shift must translate nativeViews');
 
-        // Empty sync hides slots (preserving parent attachment for in_window() and iframe state).
-        bridge.syncNativeViews(h, '[]');
-        assert.ok(slotA.clipEl.style.cssText.includes('display:none'));
+        // Hide record hides slot without reparenting (preserving in_window() and iframe state).
+        syncNv(h, [{ id: '1', hide: true }, { id: '2', hide: true }]);
+        assert.equal(slotA.clipEl.style.display, 'none');
+        assert.equal(slotA.clipEl.style.pointerEvents, 'none');
         assert.equal(slotA.clipEl.parentElement, h.nativeViews);
         assert.equal(slotA.clipEl.inert, true);
 
@@ -9400,6 +9516,201 @@ test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z
         assert.equal(slotA.iframe.parentElement, slotA.containerEl);
     } finally {
         bridge.destroy(h);
+    }
+});
+
+test('syncNativeViews diffs styles without cssText rewrites, snaps DPR, handles occlusion/clear/u64 IDs, and prunes on request', () => {
+    const { h, doc } = setup();
+    try {
+        const trackStyle = el => {
+            const writes = [];
+            const raw = el.style;
+            el.style = new Proxy(raw, {
+                set(target, prop, value) {
+                    writes.push([String(prop), value]);
+                    target[prop] = value;
+                    return true;
+                },
+            });
+            return writes;
+        };
+        const makeSlot = id => {
+            const clipEl = doc.createElement('div');
+            clipEl.setAttribute('data-rune-native-view-id', String(id));
+            const containerEl = doc.createElement('div');
+            containerEl.setAttribute('data-rune-native-view-container', '');
+            clipEl.insertBefore(containerEl, null);
+            bridge.attachNativeView(h, id, clipEl, containerEl);
+            return { clipEl, containerEl, clipWrites: trackStyle(clipEl), innerWrites: trackStyle(containerEl) };
+        };
+
+        const bigId = '9007199254740999'; // (1n << 53n) + 7n, exceeds f64 safe integer precision
+        const a = makeSlot('1');
+        const b = makeSlot(bigId);
+        const cp = "path(evenodd, 'M0 0H100V80H0Z M10 10H30V30H10Z')";
+
+        syncNv(h, [
+            { id: '1', c: [10.3, 20.1, 100, 80], i: [0, -12.6, 100, 92], r: 8, o: 0.5, cp, z: 1 },
+            { id: bigId, c: [5, 5, 60, 40], i: [0, 0, 60, 40], z: 2 },
+        ], { scale: 2 });
+
+        // DPR = 2 snapping: 10.3 -> 10.5, 20.1 -> 20, -12.6 -> -12.5.
+        assert.equal(a.clipEl.style.transform, 'translate3d(10.5px,20px,0)');
+        assert.equal(a.containerEl.style.transform, 'translate3d(0px,-12.5px,0)');
+        assert.equal(b.clipEl.style.transform, 'translate3d(5px,5px,0)');
+        assert.equal(a.clipWrites.some(([p]) => p === 'cssText'), false, 'sync must never rewrite clipEl.style.cssText');
+        assert.equal(a.innerWrites.some(([p]) => p === 'cssText'), false, 'sync must never rewrite containerEl.style.cssText');
+
+        // (a) Move-only update on `a` writes ONLY `clipEl.style.transform`; `b` is untouched.
+        a.clipWrites.length = 0; a.innerWrites.length = 0;
+        b.clipWrites.length = 0; b.innerWrites.length = 0;
+        syncNv(h, [
+            { id: '1', c: [14.7, 20.1, 100, 80], i: [0, -12.6, 100, 92], r: 8, o: 0.5, cp, cpChanged: false, z: 1 },
+        ], { scale: 2 });
+        assert.deepEqual(a.clipWrites, [['transform', 'translate3d(14.5px,20px,0)']]);
+        assert.deepEqual(a.innerWrites, []);
+        assert.deepEqual(b.clipWrites, []);
+        assert.deepEqual(b.innerWrites, []);
+
+        // (b) DPR = 1.5 snapping (10.4 * 1.5 = 15.6 -> 16 / 1.5; 20.1 * 1.5 = 30.15 -> 30 / 1.5 = 20).
+        a.clipWrites.length = 0;
+        syncNv(h, [
+            { id: '1', c: [10.4, 20.1, 100, 80], i: [0, 0, 100, 80], r: 8, o: 0.5, cp, cpChanged: false, z: 1 },
+        ], { scale: 1.5 });
+        assert.equal(a.clipEl.style.transform, `translate3d(${16 / 1.5}px,20px,0)`);
+
+        // (c) Occlusion toggle hides and restores clipPath; opacity/borderRadius/clipPath clear to ''.
+        syncNv(h, [
+            { id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], r: 8, o: 0.5, occ: true, cp: 'inset(50%)', z: 1 },
+        ], { scale: 1 });
+        assert.equal(a.clipEl.style.visibility, 'hidden');
+        assert.equal(a.clipEl.style.clipPath, 'inset(50%)');
+        syncNv(h, [
+            { id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], r: 8, o: 0.5, occ: false, cp, z: 1 },
+        ], { scale: 1 });
+        assert.equal(a.clipEl.style.visibility, 'visible');
+        assert.equal(a.clipEl.style.clipPath, cp);
+        syncNv(h, [
+            { id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], r: 0, o: 1, cp: '', z: 1 },
+        ], { scale: 1 });
+        assert.equal(a.clipEl.style.opacity, '');
+        assert.equal(a.clipEl.style.clipPath, '');
+        assert.equal(a.containerEl.style.borderRadius, '');
+
+        // Missing slot with a clip-path still advances the clip cursor for subsequent slots.
+        syncNv(h, [
+            { id: '999', c: [0, 0, 10, 10], i: [0, 0, 10, 10], cp: 'inset(10%)', z: 1 },
+            { id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], cp: 'inset(25%)', z: 2 },
+        ], { scale: 1 });
+        assert.equal(a.clipEl.style.clipPath, 'inset(25%)');
+
+        // (e) Hide/show preserves parent attachment without rewriting cssText.
+        a.clipWrites.length = 0;
+        syncNv(h, [{ id: '1', hide: true }]);
+        assert.equal(a.clipEl.parentElement, h.nativeViews);
+        assert.equal(a.clipEl.style.display, 'none');
+        assert.equal(a.clipWrites.some(([p]) => p === 'cssText'), false);
+        a.clipWrites.length = 0;
+        syncNv(h, [{ id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], cp: 'inset(25%)', cpChanged: false, z: 2 }]);
+        assert.equal(a.clipEl.style.display, 'block');
+        assert.equal(a.clipWrites.some(([p]) => p === 'cssText'), false);
+
+        // (f) prune = true removes detached slots and clears nativeViewFocusedId; prune = false skips scan.
+        h.nativeViewFocusedId = bigId;
+        b.clipEl.remove();
+        syncNv(h, [], { prune: false });
+        assert.equal(h.nativeViewSlots.has(bigId), true);
+        syncNv(h, [], { prune: true });
+        assert.equal(h.nativeViewSlots.has(bigId), false);
+        assert.equal(h.nativeViewFocusedId, null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncNativeViews skips stale re-parented slots without mutating new owner or desyncing clipPaths, and avoids 1px clipped content jitter', () => {
+    const { h: hA, doc } = setup();
+    const canvasB = doc.createElement('canvas');
+    doc.body.append(canvasB);
+    const hB = bridge.mount(canvasB, () => {}, false, false, false, 'data-testid');
+    try {
+        const makeEl = id => {
+            const clipEl = doc.createElement('div');
+            clipEl.setAttribute('data-rune-native-view-id', String(id));
+            const containerEl = doc.createElement('div');
+            containerEl.setAttribute('data-rune-native-view-container', '');
+            clipEl.insertBefore(containerEl, null);
+            return { clipEl, containerEl };
+        };
+
+        // (a1) Canvas B adopts slot 1 before canvas A emits HIDE: B's wrapper stays untouched.
+        const s1 = makeEl('1');
+        bridge.attachNativeView(hA, '1', s1.clipEl, s1.containerEl);
+        syncNv(hA, [{ id: '1', c: [0, 0, 100, 50], i: [0, 0, 100, 50], z: 1 }]);
+        hA.nativeViewFocusedId = '1';
+
+        bridge.attachNativeView(hB, '1', s1.clipEl, s1.containerEl);
+        syncNv(hB, [{ id: '1', c: [30, 40, 200, 90], i: [0, 0, 200, 90], z: 3 }]);
+        assert.equal(s1.clipEl.parentElement, hB.nativeViews);
+
+        syncNv(hA, [{ id: '1', hide: true }]);
+        assert.equal(hA.nativeViewSlots.has('1'), false);
+        assert.equal(hA.nativeViewFocusedId, null);
+        assert.equal(s1.clipEl.parentElement, hB.nativeViews);
+        assert.equal(s1.clipEl.style.display, 'block');
+        assert.equal(s1.clipEl.style.pointerEvents, 'auto');
+        assert.equal(s1.clipEl.inert, false);
+        assert.equal(s1.clipEl.style.transform, 'translate3d(30px,40px,0)');
+
+        // (a2) Canvas B adopts slot 2 before canvas A emits a clip-path update followed by valid slot 3:
+        // slot 2 is untouched by A, A drops slot 2 + focus, and slot 3 still gets its exact clipPath.
+        const s2 = makeEl('2');
+        const s3 = makeEl('3');
+        bridge.attachNativeView(hA, '2', s2.clipEl, s2.containerEl);
+        bridge.attachNativeView(hA, '3', s3.clipEl, s3.containerEl);
+        syncNv(hA, [
+            { id: '2', c: [0, 0, 80, 40], i: [0, 0, 80, 40], z: 1 },
+            { id: '3', c: [0, 50, 80, 40], i: [0, 0, 80, 40], z: 2 },
+        ]);
+        hA.nativeViewFocusedId = '2';
+
+        bridge.attachNativeView(hB, '2', s2.clipEl, s2.containerEl);
+        syncNv(hB, [{ id: '2', c: [12, 16, 150, 70], i: [0, 0, 150, 70], cp: 'inset(5%)', z: 4 }]);
+
+        syncNv(hA, [
+            { id: '2', c: [99, 99, 10, 10], i: [0, 0, 10, 10], cp: 'inset(40%)', z: 1 },
+            { id: '3', c: [0, 50, 80, 40], i: [0, 0, 80, 40], cp: 'inset(15%)', z: 2 },
+        ]);
+        assert.equal(hA.nativeViewSlots.has('2'), false);
+        assert.equal(hA.nativeViewFocusedId, null);
+        assert.equal(s2.clipEl.style.transform, 'translate3d(12px,16px,0)');
+        assert.equal(s2.clipEl.style.clipPath, 'inset(5%)');
+        assert.equal(s3.clipEl.style.clipPath, 'inset(15%)');
+
+        // (b) Fractional clip move with constant content origin (cx + ix, cy + iy) preserves scx + six and scy + siy.
+        const parseT = el => {
+            const m = /^translate3d\((-?[\d.]+)px,(-?[\d.]+)px,0\)$/.exec(el.style.transform);
+            assert.ok(m, `unexpected transform: ${el.style.transform}`);
+            assert.ok(!el.style.transform.includes('-0px'), `must not emit -0px: ${el.style.transform}`);
+            return [Number(m[1]), Number(m[2])];
+        };
+        for (const [scale, contentX, contentY, clips] of [
+            [2, 10.2, 20.2, [[10.0, 20.0], [10.3, 20.3], [10.4, 20.1], [10.6, 20.6]]],
+            [1.5, 10.2, 15.2, [[10.0, 15.0], [10.4, 15.4], [10.5, 15.1], [10.7, 15.6]]],
+        ]) {
+            const expectedX = Math.round(contentX * scale) / scale;
+            const expectedY = Math.round(contentY * scale) / scale;
+            for (const [cx, cy] of clips) {
+                syncNv(hA, [{ id: '3', c: [cx, cy, 80, 40], i: [contentX - cx, contentY - cy, 80, 40], cpChanged: false, z: 2 }], { scale });
+                const [scx, scy] = parseT(s3.clipEl);
+                const [six, siy] = parseT(s3.containerEl);
+                assert.ok(Math.abs((scx + six) - expectedX) < 1e-12, `scale=${scale} cx=${cx}: ${scx}+${six} != ${expectedX}`);
+                assert.ok(Math.abs((scy + siy) - expectedY) < 1e-12, `scale=${scale} cy=${cy}: ${scy}+${siy} != ${expectedY}`);
+            }
+        }
+    } finally {
+        bridge.destroy(hA);
+        bridge.destroy(hB);
     }
 });
 
@@ -9418,9 +9729,7 @@ test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, 
         clipEl.insertBefore(containerEl, null);
 
         bridge.attachNativeView(h, '7', clipEl, containerEl);
-        bridge.syncNativeViews(h, JSON.stringify([
-            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
-        ]));
+        syncNv(h, [{ id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 }]);
 
         // 1. Forward Enter focuses first focusable child and emits `entered`.
         events.length = 0;
@@ -9506,9 +9815,7 @@ test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, 
         );
 
         // 7. Going inert while focused reclaims focus back to canvas even if inert drops focus to body.
-        bridge.syncNativeViews(h, JSON.stringify([
-            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], in: true, z: 1 },
-        ]));
+        syncNv(h, [{ id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], in: true, z: 1 }]);
         await Promise.resolve();
         assert.equal(doc.activeElement, canvas);
 
@@ -9522,9 +9829,7 @@ test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, 
         );
 
         // 9. Focus leaving hosted DOM to an external host element emits `blurred` and Reclaim does NOT steal host focus.
-        bridge.syncNativeViews(h, JSON.stringify([
-            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
-        ]));
+        syncNv(h, [{ id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 }]);
         const hostInput = doc.createElement('input');
         doc.body.append(hostInput);
         firstInput.focus();
@@ -9562,9 +9867,7 @@ test('nativeViews large form (>256 focusable inputs) does not exit Tab early and
         clipEl.insertBefore(containerEl, null);
 
         bridge.attachNativeView(h, '9', clipEl, containerEl);
-        bridge.syncNativeViews(h, JSON.stringify([
-            { id: '9', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
-        ]));
+        syncNv(h, [{ id: '9', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 }]);
 
         // Tab on the 256th input (index 255) stays inside the form.
         events.length = 0;
@@ -11323,7 +11626,7 @@ test('preserveHostFocus retains pendingHostTabDir past microtasks, skips mirror 
         const nvInput = doc.createElement('input');
         containerEl.append(nvInput);
         bridge.attachNativeView(h, 7, clipEl, containerEl);
-        bridge.syncNativeViews(h, JSON.stringify([{ id: 7, c: [0, 0, 200, 40], i: [0, 0, 200, 40] }]));
+        syncNv(h, [{ id: 7, c: [0, 0, 200, 40], i: [0, 0, 200, 40] }]);
         assert.equal(h.a11y.inert, false);
         assert.equal(h.nativeViews.inert, false);
 
@@ -11540,15 +11843,15 @@ test('appIme paste targeting an a11y mirror button or text node delivers text, h
             assert.deepEqual(events, []);
         }
 
-        // 8. When appIme is off or a built-in Rune field owns focus, pastes targeting a11y mirror buttons are ignored.
+        // 8. A focused built-in Rune field receives non-editable a11y mirror paste once, while idle ignores it.
         doc.activeElement = h.textarea;
         bridge.sync(h, 'editor', 'hello', 0, 5, 5, false);
         events.length = 0;
-        const { ev: builtInPaste, isPrevented: builtInPrevented } = makePasteEvent(btn, 'ignored built-in');
+        const { ev: builtInPaste, isPrevented: builtInPrevented } = makePasteEvent(btn, 'built-in paste');
         h.a11y.dispatchEvent(builtInPaste);
         doc.dispatchEvent(builtInPaste);
-        assert.equal(builtInPrevented(), false);
-        assert.deepEqual(events, []);
+        assert.equal(builtInPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'built-in paste', html: '', image: false, files: [] }]);
 
         bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false);
         events.length = 0;
@@ -12790,5 +13093,944 @@ test('syncA11y patch.fl and focusA11y f.fl localize hidden input fallback labels
         assert.equal(h.password.getAttribute('aria-label'), 'Passworteingabe');
     } finally {
         bridge.destroy(h);
+    }
+});
+
+test('touch telemetry normalizes negative iOS pointerId, handles iOS 18.2 zeroed coalesced samples, and keeps outer non-positive timeStamp as NaN', () => {
+    const { win, canvas, h } = setup();
+    const origPerf = globalThis.performance;
+    let perfNow = 1000;
+    Object.defineProperty(globalThis, 'performance', { value: { now: () => perfNow }, configurable: true });
+    const out = new Float64Array(10);
+    const rawNeg = -1680392814;
+    const normNeg = rawNeg >>> 0; // 2614574482
+    const PHASE_DOWN = 1;
+    const PHASE_MOVE = 2;
+    const PHASE_UP = 3;
+    try {
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: rawNeg, pressure: 0.5, timeStamp: 200 });
+        win.dispatchEvent({
+            type: 'pointermove',
+            target: canvas,
+            pointerType: 'touch',
+            pointerId: rawNeg,
+            button: -1,
+            timeStamp: 230,
+            getCoalescedEvents: () => [
+                { pointerId: 0, timeStamp: 0, pressure: 0.6 },
+                { pointerId: 0, timeStamp: 215, pressure: 0.7 },
+                { pointerId: rawNeg, timeStamp: -1, pressure: 0.8 },
+            ],
+        });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 260 });
+
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_DOWN), 200);
+        assert.equal(out[1], normNeg);
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_MOVE), 230, 'coalesced timeStamp === 0 falls back to outer');
+        assert.equal(out[1], normNeg, 'coalesced pointerId === 0 falls back to outer');
+        assert.equal(out[2], 0.6);
+        assert.equal(bridge.takeTouchTelemetry(h, rawNeg, out, PHASE_MOVE), 215, 'raw signed lookup matches and keeps positive coalesced timeStamp');
+        assert.equal(out[1], normNeg);
+        assert.equal(out[2], 0.7);
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_MOVE), 230, 'coalesced negative timeStamp falls back to outer');
+        assert.equal(out[1], normNeg);
+        assert.equal(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_UP), 260);
+        assert.equal(out[1], normNeg);
+        assert.ok(Number.isNaN(bridge.takeTouchTelemetry(h, normNeg, out, PHASE_UP)));
+
+        // Outer events with timeStamp 0 or negative still yield NaN.
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 0 });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: -5 });
+        assert.ok(Number.isNaN(bridge.takeTouchTimestamp(h, normNeg)));
+        assert.ok(Number.isNaN(bridge.takeTouchTimestamp(h, normNeg)));
+    } finally {
+        Object.defineProperty(globalThis, 'performance', { value: origPerf, configurable: true });
+        bridge.destroy(h);
+    }
+});
+
+test('document contextmenu normalizes negative active pointerId while keeping sentinel -1 fallback unless -1 is active', () => {
+    const { doc, win, canvas, events, h } = setup();
+    const rawNeg = -1680392814;
+    const normNeg = rawNeg >>> 0;
+    const normMinusOne = (-1) >>> 0;
+    try {
+        // 1. Active positive touch 11: legacy sentinel pointerId -1 or 0 falls back to 11.
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: 11, timeStamp: 100 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: -1, button: -1, preventDefault() {} });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: 0, button: -1, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'touch_hold', id: 11 }, { kind: 'touch_hold', id: 11 }]);
+
+        // 2. When -1 itself is an active second touch, pointerId -1 emits (-1 >>> 0).
+        events.length = 0;
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: -1, timeStamp: 110 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: -1, button: -1, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'touch_hold', id: normMinusOne }]);
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: -1, timeStamp: 120 });
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: 11, timeStamp: 130 });
+
+        // 3. Active negative touch (-1680392814): emits normalized u32 for both matching and sentinel contextmenu, and clears on pointerup.
+        events.length = 0;
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 200 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: rawNeg, button: -1, preventDefault() {} });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: -1, button: -1, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'touch_hold', id: normNeg }, { kind: 'touch_hold', id: normNeg }]);
+
+        events.length = 0;
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'touch', pointerId: rawNeg, timeStamp: 300 });
+        doc.dispatchEvent({ type: 'contextmenu', target: canvas, pointerType: 'touch', pointerId: rawNeg, button: -1, preventDefault() {} });
+        assert.deepEqual(events, []);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('forwardPointerToCanvas preserves src.timeStamp when forwarding touches from a11y links', () => {
+    const { canvas, h } = setup();
+    const origPE = globalThis.PointerEvent;
+    const forwarded = [];
+    canvas.addEventListener('pointerdown', e => forwarded.push(e));
+    canvas.addEventListener('pointerup', e => forwarded.push(e));
+    class StubPointerEvent {
+        constructor(type, init) {
+            Object.assign(this, { type, defaultPrevented: false }, init);
+        }
+        get timeStamp() { return 99999; }
+        preventDefault() { this.defaultPrevented = true; }
+    }
+    Object.defineProperty(globalThis, 'PointerEvent', { value: StubPointerEvent, configurable: true, writable: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([{
+            k: 'text', p: '#0/docs', r: [20, 20, 120, 30], t: 'Docs',
+            u: [{ t: 'Docs', h: 'https://example.com', p: '#0/docs', i: 0 }],
+        }]));
+        const link = h.a11y.querySelectorAll('a[href]')[0];
+        h.a11y.dispatchEvent({
+            type: 'pointerdown',
+            target: link,
+            pointerType: 'touch',
+            pointerId: -1680392814,
+            clientX: 40,
+            clientY: 30,
+            timeStamp: 1234.5,
+            preventDefault() {},
+        });
+        h.a11y.dispatchEvent({
+            type: 'pointerup',
+            target: link,
+            pointerType: 'touch',
+            pointerId: -1680392814,
+            clientX: 40,
+            clientY: 30,
+            timeStamp: 1289.25,
+            preventDefault() {},
+        });
+        assert.equal(forwarded.length, 2);
+        assert.equal(forwarded[0].timeStamp, 1234.5);
+        assert.equal(forwarded[0].pointerId, -1680392814);
+        assert.equal(forwarded[1].timeStamp, 1289.25);
+    } finally {
+        if (origPE === undefined) delete globalThis.PointerEvent;
+        else Object.defineProperty(globalThis, 'PointerEvent', { value: origPE, configurable: true, writable: true });
+        bridge.destroy(h);
+    }
+});
+
+test('sync wires autocapitalize and autocorrect overrides, preserves defaults, and clamps secure fields', () => {
+    const { h } = setup();
+    try {
+        // Empty overrides preserve InputMode::Text defaults on <textarea>.
+        bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.field, h.textarea);
+        assert.equal(h.textarea.getAttribute('autocapitalize'), 'sentences');
+        assert.equal(h.textarea.getAttribute('autocorrect'), 'on');
+        assert.equal(h.textarea.spellcheck, true);
+
+        // Explicit autocapitalize overrides keep autocorrect heuristic intact when empty.
+        for (const mode of ['none', 'words', 'sentences', 'characters']) {
+            bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', mode, '');
+            assert.equal(h.textarea.getAttribute('autocapitalize'), mode);
+            assert.equal(h.textarea.getAttribute('autocorrect'), 'on');
+            assert.equal(h.textarea.spellcheck, true);
+        }
+
+        // Explicit autocorrect="off" disables autocorrect and spellcheck without changing autocapitalize heuristic.
+        bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', '', 'off');
+        assert.equal(h.textarea.getAttribute('autocapitalize'), 'sentences');
+        assert.equal(h.textarea.getAttribute('autocorrect'), 'off');
+        assert.equal(h.textarea.spellcheck, false);
+
+        // Explicit overrides on single-line semantic <input> override email/search heuristics.
+        bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email', '', false, '', '', '', false, '', 'words', 'on');
+        assert.equal(h.field, h.input);
+        assert.equal(h.input.getAttribute('autocapitalize'), 'words');
+        assert.equal(h.input.getAttribute('autocorrect'), 'on');
+        assert.equal(h.input.spellcheck, true);
+
+        // Clearing overrides restores email heuristics.
+        bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.input.getAttribute('autocapitalize'), 'none');
+        assert.equal(h.input.getAttribute('autocorrect'), 'off');
+        assert.equal(h.input.spellcheck, false);
+
+        // Secure password fields stay clamped regardless of explicit overrides.
+        bridge.sync(h, 'pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, '', 'characters', 'on');
+        assert.equal(h.field, h.password);
+        assert.equal(h.password.getAttribute('autocapitalize'), 'off');
+        assert.equal(h.password.getAttribute('autocorrect'), 'off');
+        assert.equal(h.password.spellcheck, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('sync keeps type="url" unless non-secure explicit overrides enable autocapitalize or autocorrect', () => {
+    const { h } = setup();
+    try {
+        // Default URL input keeps type="url" and inputMode="url".
+        bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.field, h.input);
+        assert.equal(h.input.type, 'url');
+        assert.equal(h.input.inputMode, 'url');
+        assert.equal(h.input.getAttribute('autocapitalize'), 'none');
+        assert.equal(h.input.getAttribute('autocorrect'), 'off');
+        assert.equal(h.input.spellcheck, false);
+
+        // Disabling overrides keep type="url".
+        for (const [cap, corr] of [['none', ''], ['off', ''], ['', 'off'], ['none', 'off'], ['off', 'off']]) {
+            bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', cap, corr);
+            assert.equal(h.input.type, 'url', `expected type="url" for cap=${cap}, corr=${corr}`);
+            assert.equal(h.input.inputMode, 'url');
+        }
+
+        // Enabling autocapitalize switches to type="text" while preserving inputMode="url".
+        for (const cap of ['sentences', 'words', 'characters']) {
+            bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', cap, '');
+            assert.equal(h.input.type, 'text', `expected type="text" for cap=${cap}`);
+            assert.equal(h.input.inputMode, 'url');
+            assert.equal(h.input.getAttribute('autocapitalize'), cap);
+            assert.equal(h.input.getAttribute('autocorrect'), 'off');
+            assert.equal(h.input.spellcheck, false);
+        }
+
+        // Enabling autocorrect switches to type="text" while preserving inputMode="url".
+        for (const cap of ['', 'none']) {
+            bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', cap, 'on');
+            assert.equal(h.input.type, 'text', `expected type="text" for cap=${cap}, corr=on`);
+            assert.equal(h.input.inputMode, 'url');
+            assert.equal(h.input.getAttribute('autocapitalize'), 'none');
+            assert.equal(h.input.getAttribute('autocorrect'), 'on');
+            assert.equal(h.input.spellcheck, true);
+        }
+
+        // Autofill-only URL keeps type="url" when unset and preserves inputMode="url" on fallback.
+        bridge.sync(h, 'site-af', '', 0, 0, 0, false, true, 'text', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.input.type, 'url');
+        bridge.sync(h, 'site-af', '', 0, 0, 0, false, true, 'text', 'url', '', false, '', '', '', false, '', 'words', '');
+        assert.equal(h.input.type, 'text');
+        assert.equal(h.input.inputMode, 'url');
+        assert.equal(h.input.getAttribute('autocapitalize'), 'words');
+
+        // Clearing overrides restores type="url".
+        bridge.sync(h, 'site', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(h.input.type, 'url');
+        assert.equal(h.input.inputMode, 'url');
+
+        // Secure URL input remains password-typed and clamped despite enabling overrides.
+        bridge.sync(h, 'pw-url', '', 0, 0, 0, true, true, 'url', 'current-password', '', false, '', '', '', false, '', 'words', 'on');
+        assert.equal(h.field, h.password);
+        assert.equal(h.password.type, 'password');
+        assert.equal(h.password.getAttribute('autocapitalize'), 'off');
+        assert.equal(h.password.getAttribute('autocorrect'), 'off');
+        assert.equal(h.password.spellcheck, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('automation textboxes apply autocapitalize, autocorrect, and secure clamping on sync and a11y handoff', () => {
+    const ctx = setup();
+    const hAuto = bridge.mount(ctx.canvas, () => {}, false, false, false, 'data-testid', true);
+    try {
+        // 1. Direct sync on existing automation mirror textboxes.
+        bridge.syncA11y(hAuto, JSON.stringify([
+            { k: 'textbox', g: 'textarea', p: '#0/note', r: [0, 0, 240, 60], o: 'textbox', t: 'Note', v: '', ml: true },
+            { k: 'textbox', g: 'input', p: '#0/url', r: [0, 70, 240, 32], o: 'textbox', t: 'Website', v: '' },
+            { k: 'textbox', g: 'input', p: '#0/pw', r: [0, 110, 240, 32], o: 'textbox', t: 'Password', sec: true },
+        ]));
+        const noteEl = hAuto.a11yByPath.get('#0/note');
+        const urlEl = hAuto.a11yByPath.get('#0/url');
+        const pwEl = hAuto.a11yByPath.get('#0/pw');
+
+        bridge.sync(hAuto, '#0/note', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, 'send', 'characters', 'off');
+        assert.equal(noteEl.getAttribute('autocapitalize'), 'characters');
+        assert.equal(noteEl.getAttribute('autocorrect'), 'off');
+        assert.equal(noteEl.spellcheck, false);
+        assert.equal(noteEl.getAttribute('enterkeyhint'), 'send');
+
+        bridge.sync(hAuto, '#0/url', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', 'words', 'on');
+        assert.equal(urlEl.type, 'text');
+        assert.equal(urlEl.inputMode, 'url');
+        assert.equal(urlEl.getAttribute('autocapitalize'), 'words');
+        assert.equal(urlEl.getAttribute('autocorrect'), 'on');
+        assert.equal(urlEl.spellcheck, true);
+
+        bridge.sync(hAuto, '#0/url', '', 0, 0, 0, false, true, 'url', 'url', '', false, '', '', '', false, '', '', '');
+        assert.equal(urlEl.type, 'url');
+        assert.equal(urlEl.inputMode, 'url');
+        assert.equal(urlEl.getAttribute('autocapitalize'), 'none');
+        assert.equal(urlEl.getAttribute('autocorrect'), 'off');
+        assert.equal(urlEl.spellcheck, false);
+
+        bridge.sync(hAuto, '#0/pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, 'done', 'characters', 'on');
+        assert.equal(pwEl.type, 'password');
+        assert.equal(pwEl.getAttribute('autocapitalize'), 'off');
+        assert.equal(pwEl.getAttribute('autocorrect'), 'off');
+        assert.equal(pwEl.spellcheck, false);
+        assert.equal(pwEl.getAttribute('enterkeyhint'), 'done');
+
+        // 2. Accessibility handoff when sync runs before the automation textbox mounts.
+        bridge.sync(hAuto, '#0/late-url', '', 0, 0, 0, false, true, 'text', 'url', '', false, '', '', '', false, 'go', 'words', 'on');
+        bridge.syncA11y(hAuto, JSON.stringify([
+            { k: 'textbox', g: 'input', p: '#0/late-url', r: [0, 0, 240, 32], o: 'textbox', t: 'Late URL', v: '' },
+        ]));
+        const lateUrl = hAuto.a11yByPath.get('#0/late-url');
+        assert.equal(lateUrl.type, 'text');
+        assert.equal(lateUrl.inputMode, 'url');
+        assert.equal(lateUrl.getAttribute('autocapitalize'), 'words');
+        assert.equal(lateUrl.getAttribute('autocorrect'), 'on');
+        assert.equal(lateUrl.spellcheck, true);
+        assert.equal(lateUrl.getAttribute('enterkeyhint'), 'go');
+
+        // 3. Incremental a11y patch handoff clamps secure automation textboxes too.
+        bridge.sync(hAuto, '#0/late-pw', '', 0, 0, 0, true, true, 'text', 'new-password', '', false, '', '', '', false, 'done', 'characters', 'on');
+        bridge.syncA11y(hAuto, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', g: 'input', p: '#0/late-pw', r: [0, 40, 240, 32], o: 'textbox', t: 'Late PW', sec: true }],
+        }));
+        const latePw = hAuto.a11yByPath.get('#0/late-pw');
+        assert.equal(latePw.type, 'password');
+        assert.equal(latePw.getAttribute('autocapitalize'), 'off');
+        assert.equal(latePw.getAttribute('autocorrect'), 'off');
+        assert.equal(latePw.spellcheck, false);
+        assert.equal(latePw.getAttribute('enterkeyhint'), 'done');
+    } finally {
+        bridge.destroy(hAuto);
+        bridge.destroy(ctx.h);
+    }
+});
+test('syncA11y applies item.lg (including empty reset) and wraps span_lang runs', () => {
+    const { h } = setup({ page: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'section', p: '0/jp', r: [0, 0, 200, 40], t: 'JP', lg: 'ja' },
+            { k: 'text', p: '0/jp/reset', r: [0, 0, 100, 20], t: 'Reset', a: 0, lg: '' },
+            { k: 'text', p: '0/mixed', r: [0, 40, 200, 20], u: [
+                { t: 'Hi ' },
+                { t: 'monde', lg: 'fr' },
+                { t: 'link', h: 'https://example.com', p: '0/mixed', i: 0, lg: 'ja' },
+            ] },
+        ]));
+        const jp = h.a11yByPath.get('0/jp');
+        const reset = h.a11yByPath.get('0/jp/reset');
+        const mixed = h.a11yByPath.get('0/mixed');
+        assert.equal(jp.getAttribute('lang'), 'ja');
+        assert.equal(reset.getAttribute('lang'), '');
+        assert.equal(mixed.children.length, 3);
+        assert.equal(mixed.children[0].tagName, '#TEXT');
+        assert.equal(mixed.children[0].textContent, 'Hi ');
+        assert.equal(mixed.children[1].tagName, 'SPAN');
+        assert.equal(mixed.children[1].getAttribute('lang'), 'fr');
+        assert.equal(mixed.children[1].textContent, 'monde');
+        assert.equal(mixed.children[2].tagName, 'A');
+        assert.equal(mixed.children[2].getAttribute('lang'), 'ja');
+        assert.equal(mixed.children[2].textContent, 'link');
+
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'text', p: '0/jp/reset', r: [0, 0, 100, 20], t: 'Reset' }],
+        }));
+        assert.equal(reset.getAttribute('lang'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+test('focused Rune fields receive native document/a11y/canvas paste, non-Latin KeyV and Shift+Insert stay un-prevented, and Shift+right-click arms app_field', () => {
+    const makePaste = (target, text, html = '', files = [], items = []) => {
+        let prevented = false;
+        const ev = {
+            type: 'paste',
+            target,
+            defaultPrevented: false,
+            clipboardData: {
+                getData: mime => (mime === 'text/plain' ? text : mime === 'text/html' ? html : ''),
+                items,
+                files,
+            },
+            preventDefault() {
+                prevented = true;
+                this.defaultPrevented = true;
+            },
+        };
+        return { ev, isPrevented: () => prevented };
+    };
+
+    const { doc, win, body, canvas, events, h } = setup();
+    let winitBubbleKeys = [];
+    // Simulate rune-window's bubble-phase canvas keydown listener.
+    canvas.addEventListener('keydown', ev => { winitBubbleKeys.push(ev.key); });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/btn', r: [0, 0, 80, 24], t: 'Btn' },
+        ]));
+        const btn = h.a11yNodes.get('button:#0/btn');
+
+        // 1. Initial sync with editing == false (body active, domFocused === false) skips focusInput
+        //    and receives document paste via clipboardData without window keydown emitting field_blur.
+        doc.activeElement = body;
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        assert.equal(h.domFocused, false);
+        assert.equal(doc.activeElement, body);
+        events.length = 0;
+        dispatchKeydown(win, { target: body, key: 'v', code: 'KeyV', ctrlKey: true });
+        assert.deepEqual(events.filter(e => e.kind === 'field_blur'), []);
+        const pBody = makePaste(body, 'from-body');
+        doc.dispatchEvent(pBody.ev);
+        assert.equal(pBody.isPrevented(), true);
+        assert.deepEqual(events.filter(e => e.kind !== 'mods'), [{ kind: 'paste', text: 'from-body', html: '', image: false, files: [] }]);
+
+        // Canvas active with pendingFieldBlur (domFocused === false) also keeps h.key and delivers canvas paste.
+        canvas.focus();
+        h.pendingFieldBlur = true;
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        assert.equal(h.domFocused, false);
+        assert.equal(doc.activeElement, canvas);
+        events.length = 0;
+        dispatchKeydown(win, { target: canvas, key: 'v', code: 'KeyV', ctrlKey: true });
+        assert.deepEqual(events.filter(e => e.kind === 'field_blur'), []);
+        const pCanvas = makePaste(canvas, 'from-canvas', '<b>from-canvas</b>');
+        doc.dispatchEvent(pCanvas.ev);
+        assert.equal(pCanvas.isPrevented(), true);
+        assert.deepEqual(events.filter(e => e.kind !== 'mods'), [{ kind: 'paste', text: 'from-canvas', html: '<b>from-canvas</b>', image: false, files: [] }]);
+        h.pendingFieldBlur = false;
+
+        // 2. Single-line input and password fields: ownsPaste uses h.field; password strips html/image/files.
+        bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email');
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.input);
+        events.length = 0;
+        const pInputBtn = makePaste(btn, 'a@b.c');
+        h.a11y.dispatchEvent(pInputBtn.ev);
+        doc.dispatchEvent(pInputBtn.ev);
+        assert.equal(pInputBtn.isPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'a@b.c', html: '', image: false, files: [] }]);
+
+        bridge.sync(h, 'secret', '', 0, 0, 0, true);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.password);
+        events.length = 0;
+        const fakeFile = { name: 'a.png', type: 'image/png', size: 4 };
+        const pPw = makePaste(btn, 's3cr3t', '<i>s3cr3t</i>', [fakeFile], [{ kind: 'file', type: 'image/png', getAsFile: () => fakeFile }]);
+        h.a11y.dispatchEvent(pPw.ev);
+        doc.dispatchEvent(pPw.ev);
+        assert.equal(pPw.isPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 's3cr3t', html: '', image: false, files: [] }]);
+
+        // Secure field with image-, file-, or HTML-only clipboard prevents default without sending an empty paste.
+        for (const [label, targetEl, pOnly] of [
+            ['image-item-a11y', h.a11y, makePaste(btn, '', '', [], [{ kind: 'file', type: 'image/png', getAsFile: () => { throw new Error('must not read file on secure paste'); } }])],
+            ['file', h.password, makePaste(h.password, '', '', [fakeFile], [])],
+            ['html', h.password, makePaste(h.password, '', '<b>only-html</b>')],
+        ]) {
+            events.length = 0;
+            targetEl.dispatchEvent(pOnly.ev);
+            assert.equal(pOnly.isPrevented(), true, `secure ${label}-only paste must preventDefault`);
+            assert.deepEqual(events, [], `secure ${label}-only paste must not send empty paste`);
+        }
+
+        // 3. Pasting directly on h.field and bubbling to document delivers exactly once.
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+        const pDirect = makePaste(h.textarea, 'once');
+        h.textarea.dispatchEvent(pDirect.ev);
+        doc.dispatchEvent(pDirect.ev);
+        assert.equal(pDirect.isPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'once', html: '', image: false, files: [] }]);
+
+        // 4. Field paste chords (including Shift+V paste-plain and non-Latin KeyV) stay un-prevented
+        //    on h.textarea; non-macOS canvas capture strictly matches edit_command_on (Ctrl+V & Shift+Insert).
+        const fieldPasteChords = [
+            { key: 'v', code: 'KeyV', ctrlKey: true },
+            { key: 'v', code: 'KeyV', metaKey: true },
+            { key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true },
+            { key: 'V', code: 'KeyV', metaKey: true, shiftKey: true },
+            { key: 'Insert', code: 'Insert', shiftKey: true },
+            { key: 'м', code: 'KeyV', ctrlKey: true },
+            { key: 'ω', code: 'KeyV', ctrlKey: true },
+            { key: 'ر', code: 'KeyV', metaKey: true },
+            { key: 'v', code: 'Period', ctrlKey: true },
+        ];
+        for (const chord of fieldPasteChords) {
+            events.length = 0;
+            bridge.syncAutoscroll(h, true);
+            bridge.syncAutoscroll(h, false);
+            assert.equal(dispatchKeydown(h.textarea, chord), false, `textarea must not prevent ${JSON.stringify(chord)}`);
+            assert.equal(h.suppressMiddlePaste, false, `textarea must clear suppressMiddlePaste for ${JSON.stringify(chord)}`);
+            assert.deepEqual(events, []);
+        }
+        const linuxCanvasPaste = [
+            { key: 'v', code: 'KeyV', ctrlKey: true },
+            { key: 'V', code: 'KeyV', ctrlKey: true }, // CapsLock (shiftKey=false)
+            { key: 'Insert', code: 'Insert', shiftKey: true },
+            { key: 'м', code: 'KeyV', ctrlKey: true },
+            { key: 'ω', code: 'KeyV', ctrlKey: true },
+            { key: 'v', code: 'Period', ctrlKey: true },
+        ];
+        canvas.focus();
+        for (const chord of linuxCanvasPaste) {
+            winitBubbleKeys = [];
+            bridge.syncAutoscroll(h, true);
+            bridge.syncAutoscroll(h, false);
+            assert.equal(dispatchKeydown(canvas, chord), false, `canvas must not prevent ${JSON.stringify(chord)}`);
+            assert.equal(h.suppressMiddlePaste, false, `canvas must clear suppressMiddlePaste for ${JSON.stringify(chord)}`);
+            assert.deepEqual(winitBubbleKeys, [], `canvas paste chord must stop before bubble listener: ${JSON.stringify(chord)}`);
+        }
+        // Non-macOS Meta+V and Ctrl+Shift+V are NOT captured on canvas (reach Rune / app shortcuts).
+        for (const appChord of [
+            { key: 'v', code: 'KeyV', metaKey: true },
+            { key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true },
+            { key: 'V', code: 'KeyV', metaKey: true, shiftKey: true },
+        ]) {
+            winitBubbleKeys = [];
+            assert.equal(dispatchKeydown(canvas, appChord), true, `linux canvas must not swallow ${JSON.stringify(appChord)}`);
+            assert.deepEqual(winitBubbleKeys, [appChord.key]);
+        }
+
+        // 5. Shift+Insert in appIme also stays un-prevented without forwarding Insert.
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.activate(h);
+        events.length = 0;
+        assert.equal(dispatchKeydown(h.textarea, { key: 'Insert', code: 'Insert', shiftKey: true }), false);
+        assert.deepEqual(events, []);
+
+        // 6. Autoscroll active or idle (no field/appIme) still routes Ctrl+V to bubble & prevents default.
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        canvas.focus();
+        bridge.syncAutoscroll(h, true);
+        winitBubbleKeys = [];
+        assert.equal(dispatchKeydown(canvas, { key: 'v', code: 'KeyV', ctrlKey: true }), true);
+        assert.deepEqual(winitBubbleKeys, ['v']);
+        bridge.syncAutoscroll(h, false);
+
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        winitBubbleKeys = [];
+        assert.equal(dispatchKeydown(canvas, { key: 'v', code: 'KeyV', ctrlKey: true }), true);
+        assert.deepEqual(winitBubbleKeys, ['v']);
+
+        // 7. Non-paste chords: Dvorak 'k' on KeyV, Ctrl+Alt+V, Ctrl+Meta+V, Ctrl+Insert, and AltGraph.
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        bridge.activate(h);
+        const nonPaste = [
+            { label: 'Dvorak Ctrl+K (KeyV)', key: 'k', code: 'KeyV', ctrlKey: true },
+            { label: 'Ctrl+Alt+V', key: 'v', code: 'KeyV', ctrlKey: true, altKey: true },
+            { label: 'Ctrl+Meta+V', key: 'v', code: 'KeyV', ctrlKey: true, metaKey: true },
+            { label: 'Ctrl+Insert', key: 'Insert', code: 'Insert', ctrlKey: true },
+        ];
+        for (const { label, ...chord } of nonPaste) {
+            events.length = 0;
+            winitBubbleKeys = [];
+            assert.equal(dispatchKeydown(h.textarea, chord), true, `textarea must prevent ${label}`);
+            assert.equal(events.length, 1, `textarea must forward ${label}`);
+            assert.equal(dispatchKeydown(canvas, chord), true, `canvas must prevent ${label}`);
+            assert.deepEqual(winitBubbleKeys, [chord.key], `canvas must pass ${label} to bubble listener`);
+        }
+        // AltGraph+V lets the browser type the glyph in a focused field and passes through canvas bubble (never paste).
+        const altGr = { key: 'v', code: 'KeyV', ctrlKey: true, altKey: true, getModifierState: m => m === 'AltGraph' };
+        events.length = 0;
+        winitBubbleKeys = [];
+        bridge.syncAutoscroll(h, true);
+        bridge.syncAutoscroll(h, false);
+        assert.equal(dispatchKeydown(h.textarea, altGr), false, 'AltGraph+V stays un-prevented so the character types');
+        assert.equal(h.suppressMiddlePaste, true, 'AltGraph+V must not clear suppressMiddlePaste');
+        assert.equal(dispatchKeydown(canvas, altGr), true, 'canvas AltGraph+V is not treated as paste');
+        assert.deepEqual(winitBubbleKeys, ['v']);
+        assert.equal(h.suppressMiddlePaste, true);
+
+        // 8. Unrelated host editable elements are never stolen even when h.key is active.
+        const hostInput = doc.createElement('input');
+        const hostCe = doc.createElement('div');
+        hostCe.setAttribute('contenteditable', 'true');
+        body.append(hostInput, hostCe);
+        for (const hostEl of [hostInput, hostCe]) {
+            doc.activeElement = hostEl;
+            events.length = 0;
+            const pHost = makePaste(hostEl, 'host');
+            doc.dispatchEvent(pHost.ev);
+            assert.equal(pHost.isPrevented(), false);
+            assert.deepEqual(events, []);
+            const pBtnWhileHost = makePaste(btn, 'host-active');
+            h.a11y.dispatchEvent(pBtnWhileHost.ev);
+            assert.equal(pBtnWhileHost.isPrevented(), false);
+            assert.deepEqual(events, []);
+        }
+
+        // 9. Secondary claim 'app_field': plain right-click stays Rune's; Shift+right-click arms h.field;
+        //    non-field 'app' with Shift+right-click stays browser 'text' without arming h.field.
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        events.length = 0;
+        bridge.syncSecondary(h, 'app_field');
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', button: 2, clientX: 40, clientY: 50, shiftKey: false });
+        assert.equal(h.menu, 'rune');
+        assert.equal(Boolean(h.fieldArmed), false);
+        assert.deepEqual(events.filter(e => e.kind === 'secondary_browser'), []);
+
+        bridge.syncSecondary(h, 'app_field');
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', button: 2, clientX: 40, clientY: 50, shiftKey: true });
+        assert.equal(h.menu, 'browser');
+        assert.equal(h.fieldArmed, true);
+        assert.equal(h.field.style.pointerEvents, 'auto');
+        assert.deepEqual(events.filter(e => e.kind === 'secondary_browser'), [{ kind: 'secondary_browser' }]);
+
+        // Non-field 'app' (or unfocused field B while field A is focused) never arms h.field.
+        events.length = 0;
+        bridge.syncSecondary(h, 'app');
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', button: 2, clientX: 40, clientY: 50, shiftKey: true });
+        assert.equal(h.menu, 'browser');
+        assert.equal(h.fieldArmed, false);
+        assert.equal(h.field.style.pointerEvents, 'none');
+
+        // Even if 'app_field' arrives with no focused field (h.key === ''), fall back to 'text' without arming.
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.syncSecondary(h, 'app_field');
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', button: 2, clientX: 40, clientY: 50, shiftKey: true });
+        assert.equal(h.menu, 'browser');
+        assert.equal(h.fieldArmed, false);
+        assert.equal(h.field.style.pointerEvents, 'none');
+    } finally {
+        bridge.destroy(h);
+    }
+
+    // 9b. macOS canvas capture: only Cmd+V (and non-Latin Cmd+KeyV) is captured; Ctrl+V,
+    //     Shift+Insert, and Cmd+Shift+V pass through to rune-window / Rune.
+    const macCtx = setup({ platform: 'MacIntel' });
+    let macBubble = [];
+    macCtx.canvas.addEventListener('keydown', ev => { macBubble.push(ev.key); });
+    try {
+        macCtx.doc.activeElement = macCtx.body;
+        bridge.sync(macCtx.h, 'prompt', 'hi', 0, 2, 2, false);
+        for (const chord of [
+            { key: 'v', code: 'KeyV', metaKey: true },
+            { key: 'ر', code: 'KeyV', metaKey: true },
+            { key: 'v', code: 'Period', metaKey: true },
+        ]) {
+            macBubble = [];
+            assert.equal(dispatchKeydown(macCtx.canvas, chord), false, `mac canvas must capture ${JSON.stringify(chord)}`);
+            assert.deepEqual(macBubble, []);
+        }
+        for (const appChord of [
+            { key: 'v', code: 'KeyV', ctrlKey: true },
+            { key: 'Insert', code: 'Insert', shiftKey: true },
+            { key: 'V', code: 'KeyV', metaKey: true, shiftKey: true },
+            { key: 'v', code: 'KeyV', metaKey: true, altKey: true },
+        ]) {
+            macBubble = [];
+            assert.equal(dispatchKeydown(macCtx.canvas, appChord), true, `mac canvas must not swallow ${JSON.stringify(appChord)}`);
+            assert.deepEqual(macBubble, [appChord.key]);
+        }
+    } finally {
+        bridge.destroy(macCtx.h);
+    }
+
+    // 9c. preserveHostFocus: body paste stays host's; canvas paste delivers when canvas holds focus.
+    const phf = setup();
+    const phfCanvas = phf.doc.createElement('canvas');
+    phf.body.append(phfCanvas);
+    const phfEvents = [];
+    const phfH = bridge.mount(phfCanvas, msg => phfEvents.push(JSON.parse(msg)), true, false, false, 'data-testid', false, false, true);
+    try {
+        phf.doc.activeElement = phf.body;
+        bridge.sync(phfH, 'prompt', 'hi', 0, 2, 2, false);
+        phfEvents.length = 0;
+        const pHostBody = makePaste(phf.body, 'host-body');
+        phf.doc.dispatchEvent(pHostBody.ev);
+        assert.equal(pHostBody.isPrevented(), false);
+        assert.deepEqual(phfEvents, []);
+
+        phfCanvas.focus();
+        phfEvents.length = 0;
+        const pPhfCanvas = makePaste(phfCanvas, 'rune-canvas');
+        phf.doc.dispatchEvent(pPhfCanvas.ev);
+        assert.equal(pPhfCanvas.isPrevented(), true);
+        assert.deepEqual(phfEvents, [{ kind: 'paste', text: 'rune-canvas', html: '', image: false, files: [] }]);
+    } finally {
+        bridge.destroy(phfH);
+        bridge.destroy(phf.h);
+    }
+
+    // 10. Automation mode: mirror button respects h.key paste chords (including Cyrillic KeyV) and
+    //     mirror textbox is never hijacked by document/a11y paste while accepting non-Latin KeyV.
+    const prevAuto = globalThis.RUNE_AUTOMATION;
+    globalThis.RUNE_AUTOMATION = true;
+    const auto = setup();
+    try {
+        bridge.sync(auto.h, '#0/tb', '', 0, 0, 0, false);
+        bridge.syncA11y(auto.h, JSON.stringify([
+            { k: 'button', p: '#0/ab', r: [0, 0, 80, 24], t: 'B' },
+            { k: 'textbox', g: 'input', p: '#0/tb', r: [0, 30, 120, 24], o: 'textbox', t: 'Field', v: '' },
+        ]));
+        const ab = auto.h.a11yNodes.get('button:#0/ab');
+        const tb = auto.h.a11yNodes.get('input:#0/tb');
+        auto.events.length = 0;
+
+        assert.equal(dispatchKeydown(auto.h.a11y, { target: ab, key: 'v', code: 'KeyV', ctrlKey: true }), false);
+        assert.equal(dispatchKeydown(auto.h.a11y, { target: ab, key: 'м', code: 'KeyV', ctrlKey: true }), false);
+        assert.deepEqual(auto.events, []);
+        assert.equal(dispatchKeydown(auto.h.a11y, { target: ab, key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true }), true);
+        assert.equal(auto.events.length, 1);
+        auto.events.length = 0;
+
+        assert.equal(dispatchKeydown(tb, { key: 'м', code: 'KeyV', ctrlKey: true }), false);
+        assert.equal(dispatchKeydown(tb, { key: 'k', code: 'KeyV', ctrlKey: true }), true);
+        assert.equal(auto.events.length, 1);
+        assert.equal(auto.events[0].key, 'k');
+
+        auto.events.length = 0;
+        const pTb = makePaste(tb, 'native-mirror');
+        auto.h.a11y.dispatchEvent(pTb.ev);
+        auto.doc.dispatchEvent(pTb.ev);
+        assert.equal(pTb.isPrevented(), false);
+        assert.deepEqual(auto.events, []);
+    } finally {
+        bridge.destroy(auto.h);
+        if (prevAuto === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prevAuto;
+    }
+
+    // 10b. macOS automation mirror button forwards Shift+Insert to Rune when not in app-IME mode (Cmd+V stays un-prevented).
+    globalThis.RUNE_AUTOMATION = true;
+    const macAuto = setup({ platform: 'MacIntel' });
+    try {
+        bridge.sync(macAuto.h, '#0/tb', '', 0, 0, 0, false);
+        bridge.syncA11y(macAuto.h, JSON.stringify([{ k: 'button', p: '#0/ab', r: [0, 0, 80, 24], t: 'B' }]));
+        const macBtn = macAuto.h.a11yNodes.get('button:#0/ab');
+        macAuto.events.length = 0;
+        assert.equal(dispatchKeydown(macAuto.h.a11y, { target: macBtn, key: 'v', code: 'KeyV', metaKey: true }), false);
+        assert.deepEqual(macAuto.events, []);
+        assert.equal(dispatchKeydown(macAuto.h.a11y, { target: macBtn, key: 'Insert', code: 'Insert', shiftKey: true }), true);
+        assert.deepEqual(macAuto.events.map(e => e.key), ['Insert']);
+    } finally {
+        bridge.destroy(macAuto.h);
+        if (prevAuto === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prevAuto;
+    }
+});
+test('IME sync hardening: collapsed reselect ignores direction, unchanged semantics skip DOM writes, compositionend dedups sync, and SwiftKey replacement stays clean', () => {
+    // 1. Collapsed caret reselect with Chromium's selectionDirection === 'none' does not call setSelectionRange.
+    const { events, h } = setup();
+    try {
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        let selCalls = 0;
+        const origSetSel = h.textarea.setSelectionRange.bind(h.textarea);
+        h.textarea.setSelectionRange = (...args) => { selCalls += 1; return origSetSel(...args); };
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        h.textarea.selectionDirection = 'none';
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        assert.equal(selCalls, 0, 'collapsed caret with selectionDirection="none" must not call setSelectionRange');
+
+        // Non-collapsed selection direction mismatch still calls setSelectionRange.
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 4;
+        h.textarea.selectionDirection = 'forward';
+        bridge.sync(h, 'prompt', 'hello', 0, 4, 1, false);
+        assert.equal(selCalls, 1);
+
+        // 2. Unchanged applyInputSemantics / sync does not call setAttribute, removeAttribute, inputMode, or spellcheck setters.
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        let attrWrites = 0;
+        let attrRemoves = 0;
+        let inputModeWrites = 0;
+        let spellcheckWrites = 0;
+        const origSetAttr = h.textarea.setAttribute.bind(h.textarea);
+        const origRemAttr = h.textarea.removeAttribute.bind(h.textarea);
+        h.textarea.setAttribute = (...args) => { attrWrites += 1; return origSetAttr(...args); };
+        h.textarea.removeAttribute = (...args) => { attrRemoves += 1; return origRemAttr(...args); };
+        let curInputMode = h.textarea.inputMode;
+        Object.defineProperty(h.textarea, 'inputMode', {
+            configurable: true,
+            get: () => curInputMode,
+            set: v => { inputModeWrites += 1; curInputMode = v; },
+        });
+        let curSpellcheck = h.textarea.spellcheck;
+        Object.defineProperty(h.textarea, 'spellcheck', {
+            configurable: true,
+            get: () => curSpellcheck,
+            set: v => { spellcheckWrites += 1; curSpellcheck = v; },
+        });
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        assert.equal(attrWrites, 0, 'unchanged sync must not call setAttribute');
+        assert.equal(attrRemoves, 0, 'unchanged sync must not call removeAttribute');
+        assert.equal(inputModeWrites, 0, 'unchanged sync must not write inputMode');
+        assert.equal(spellcheckWrites, 0, 'unchanged sync must not write spellcheck');
+
+        // Changed semantics still write.
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false, false, 'search', '', '', false, '', '', '', false, 'send', 'none', 'off');
+        assert.ok(attrWrites >= 3);
+        assert.equal(inputModeWrites, 1);
+        assert.equal(spellcheckWrites, 1);
+
+        // 3. compositionend still sends { kind: 'sync' } when changed() did not trigger an applied sync.
+        bridge.sync(h, 'prompt', '', 0, 0, 0, false);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'hi';
+        h.textarea.setSelectionRange(2, 2, 'none');
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hi' });
+        assert.deepEqual(events.map(e => e.kind), ['edit', 'sync']);
+    } finally {
+        bridge.destroy(h);
+    }
+
+    // 4. compositionend skips duplicate { kind: 'sync' } when edit already ran cancelIme + sync(),
+    //    and simulated SwiftKey "Anyt" -> "" (empty preedit + soft cancelIme) -> "Anything " ends cleanly.
+    const ctx = setup();
+    const seen = [];
+    let model = '';
+    let hLive;
+    let liveSyncCalls = 0;
+    try {
+        hLive = bridge.mount(ctx.canvas, msg => {
+            const ev = JSON.parse(msg);
+            seen.push(ev);
+            if (ev.kind === 'preedit' && ev.text === '' && ev.start === ev.end) {
+                // Simulate runtime soft-reset flushing cancelIme + sync on empty no-op preedit.
+                liveSyncCalls += 1;
+                bridge.cancelIme(hLive);
+                bridge.sync(hLive, 'prompt', model, 0, model.length, model.length, false);
+            } else if (ev.kind === 'edit') {
+                model = model.slice(0, ev.start) + ev.text + model.slice(ev.end);
+                liveSyncCalls += 1;
+                bridge.cancelIme(hLive);
+                bridge.sync(hLive, 'prompt', model, 0, ev.anchor, ev.focus, false);
+            }
+        }, false, false, false);
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        bridge.activate(hLive);
+        seen.length = 0;
+
+        let midAttrWrites = 0;
+        let midSelWrites = 0;
+        const origSetAttr = hLive.textarea.setAttribute.bind(hLive.textarea);
+        const origSetSel = hLive.textarea.setSelectionRange.bind(hLive.textarea);
+        hLive.textarea.setAttribute = (...args) => { midAttrWrites += 1; return origSetAttr(...args); };
+        hLive.textarea.setSelectionRange = (...args) => { midSelWrites += 1; return origSetSel(...args); };
+        hLive.textarea.selectionDirection = 'none';
+
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.value = 'Anyt';
+        hLive.textarea.selectionStart = 4;
+        hLive.textarea.selectionEnd = 4;
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'Anyt' });
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'Anyt', isComposing: true });
+
+        // SwiftKey clears composing span before inserting completion "Anything ".
+        hLive.textarea.value = '';
+        hLive.textarea.selectionStart = 0;
+        hLive.textarea.selectionEnd = 0;
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: '' });
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        assert.equal(midAttrWrites, 0, 'empty-preedit resync must not mutate unchanged attributes');
+        assert.equal(midSelWrites, 0, 'empty-preedit resync must not call setSelectionRange on collapsed caret');
+
+        // Subsequent non-empty compositionupdate re-arms h.composing before commit.
+        hLive.textarea.value = 'Anything ';
+        hLive.textarea.selectionStart = 9;
+        hLive.textarea.selectionEnd = 9;
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'Anything ' });
+        assert.equal(hLive.composing, true, 'non-empty compositionupdate must restore h.composing after soft cancelIme');
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'Anything ', isComposing: true });
+
+        const syncsBeforeEnd = liveSyncCalls;
+        hLive.textarea.dispatchEvent({ type: 'compositionend', data: 'Anything ' });
+        assert.equal(model, 'Anything ');
+        assert.equal(hLive.textarea.value, 'Anything ');
+        assert.equal(hLive.composing, false);
+        assert.equal(liveSyncCalls, syncsBeforeEnd + 1, 'compositionend must not trigger duplicate sync');
+        assert.equal(seen.some(e => e.kind === 'sync'), false, 'compositionend skips redundant sync message when edit already synced');
+        assert.equal(midAttrWrites, 0);
+        assert.equal(midSelWrites, 0);
+
+        // 5. Stray isComposing input or compositionupdate after a completed compositionend
+        //    must NOT re-arm h.composing (prevents resurrecting stuck composing from #8470).
+        hLive.textarea.value = 'Anything !';
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '!', isComposing: true });
+        assert.equal(hLive.composing, false, 'stray isComposing input after compositionend must not re-arm');
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: '!' });
+        assert.equal(hLive.composing, false, 'stray compositionupdate after compositionend must not re-arm');
+
+        // Also stays disarmed after compositioncancel, non-composing input, blur, or programmatic text change.
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        model = '';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositioncancel' });
+        hLive.textarea.value = 'x';
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'x', isComposing: true });
+        assert.equal(hLive.composing, false, 'must not re-arm after compositioncancel');
+
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertText', data: 'a', isComposing: false });
+        hLive.textarea.value = 'ab';
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'b', isComposing: true });
+        assert.equal(hLive.composing, false, 'non-composing input clears imeSoftReset');
+
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        model = '';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        hLive.textarea.dispatchEvent({ type: 'blur' });
+        hLive.textarea.value = 'z';
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'z' });
+        assert.equal(hLive.composing, false, 'blur clears imeSoftReset');
+
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        model = '';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        bridge.sync(hLive, 'prompt', 'reset', 0, 5, 5, false);
+        hLive.textarea.value = 'reset!';
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '!', isComposing: true });
+        assert.equal(hLive.composing, false, 'sync with changed text clears imeSoftReset');
+
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false, false, 'numeric');
+        assert.equal(hLive.imeSoftReset, false, 'same-field inputMode change clears imeSoftReset');
+
+        // Soft reset followed by direct isComposing input (no compositionupdate) re-arms once and ends cleanly.
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        model = '';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        hLive.textarea.value = 'ok';
+        hLive.textarea.selectionStart = 2;
+        hLive.textarea.selectionEnd = 2;
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'ok', isComposing: true });
+        assert.equal(hLive.composing, true, 'isComposing input after soft cancelIme re-arms h.composing');
+        assert.equal(hLive.imeSoftReset, false, 're-arm consumes imeSoftReset');
+        hLive.textarea.dispatchEvent({ type: 'compositionend', data: 'ok' });
+        assert.equal(hLive.composing, false);
+        assert.equal(model, 'ok');
+    } finally {
+        if (hLive) bridge.destroy(hLive);
+        bridge.destroy(ctx.h);
     }
 });

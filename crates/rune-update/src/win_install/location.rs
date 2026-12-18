@@ -198,7 +198,7 @@ pub fn checked_path(raw: &Path) -> Result<PathBuf, String> {
         return Err(bad());
     }
     if std::fs::symlink_metadata(&path).is_ok_and(|m| {
-        m.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+        m.file_attributes() & rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
             != 0
     }) {
         return Err(bad());
@@ -295,18 +295,19 @@ mod tests {
         let dir = sb.join("InstallDir");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("legacy-myapp.exe"), b"MZ").unwrap();
+        let expected_dir = super::physical(&dir).expect("physical InstallDir");
         assert_eq!(
             InstallLocation::resolve(&spec, Some(&dir)).unwrap().root(),
-            dir.as_path()
+            expected_dir.as_path()
         );
-        let json = serde_json::json!({
+        let json = rune_json::json!({
             "app": "myapp",
             "artifact": "desktop",
             "channel": "stable",
             "method": "direct",
-            "root": dir.to_string_lossy(),
+            "root": dir.to_string_lossy().into_owned(),
         });
-        std::fs::write(dir.join(RECEIPT), json.to_string()).unwrap();
+        std::fs::write(dir.join(RECEIPT), rune_json::to_vec(&json).unwrap()).unwrap();
         assert!(has_receipt(&spec, &dir));
         std::fs::remove_dir_all(&sb).ok();
     }

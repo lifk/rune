@@ -364,9 +364,9 @@ fn headless_frames_delivers_in_process_without_ffmpeg_or_out_dir() {
     assert_eq!(px(2), [true, false, false, true], "step 4 should be red");
     assert_eq!(px(3), [false, true, false, true], "step 5 should be green");
 
-    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&clip).unwrap()).unwrap();
+    let meta = rune_json::parse_owned(&std::fs::read_to_string(&clip).unwrap()).unwrap();
     assert_eq!(meta["framesWritten"], 4);
-    assert_eq!(meta["pixelSize"], serde_json::json!([40, 24]));
+    assert_eq!(meta["pixelSize"], rune_json::json!([40, 24]));
 }
 
 #[test]
@@ -382,7 +382,7 @@ fn headless_snap_only_and_zero_frames_leave_sink_untouched() {
         .args(["--snap", snap.to_str().unwrap(), "--scale", "1", "--size", "32x20"].map(String::from))
         .try_run()
         .expect("--snap with attached sink must succeed");
-    assert_eq!(::image::open(&snap).unwrap().into_rgba8().dimensions(), (32, 20));
+    assert_eq!(crate::tooling::test_png::open(&snap).unwrap().dimensions(), (32, 20));
     {
         let log = log_snap.lock().unwrap();
         assert!(log.frames.is_empty(), "--snap alone must not deliver frames to sink");
@@ -437,9 +437,9 @@ fn headless_on_captured_frame_and_crop_key_match_out_pngs() {
     for (i, frame) in frames.iter().enumerate() {
         assert_eq!(frame.index, i);
         assert_eq!(frame.size(), (22, 14), "keyed clip crop is padded to even dimensions");
-        let disk = ::image::open(out.join(format!("frame_{i:04}.png"))).unwrap().into_rgba8();
+        let disk = crate::tooling::test_png::open(out.join(format!("frame_{i:04}.png"))).unwrap();
         assert_eq!(disk.dimensions(), (22, 14));
-        assert_eq!(frame.rgba(), disk.as_raw().as_slice());
+        assert_eq!(frame.rgba(), disk.as_raw());
     }
 }
 

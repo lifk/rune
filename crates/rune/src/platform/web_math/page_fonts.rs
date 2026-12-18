@@ -265,10 +265,10 @@ enum NameLookup {
     Found(String),
 }
 
-/// Picks the best English (or index-0 fallback) string for `target_id` from an OpenType `name`
-/// table, mirroring `scan::english_or_first` 1:1 (enumerating all records before
-/// filtering by `name_id`, skipping non-English records after index 0, and reporting matched
-/// empty/undecodable records distinctly from absence).
+/// Picks the best English (`0x0409`), language-0, or first matching record string for `target_id`
+/// from an OpenType `name` table, mirroring `scan::pick_english_or_first` 1:1 (filtering by
+/// `name_id` before enumerating so the first matching non-English record still counts as index 0,
+/// and reporting matched empty/undecodable records distinctly from absence).
 fn pick_name(name: &[u8], target_id: u16) -> NameLookup {
     let Some(count) = read_u16(name, 2).map(usize::from) else {
         return NameLookup::Absent;
@@ -290,11 +290,11 @@ fn pick_name(name: &[u8], target_id: u16) -> NameLookup {
     let mut best_rank: i8 = -1;
     let mut best: Option<&[u8]> = None;
 
-    for (i, rec) in name[6..records_end].chunks_exact(12).enumerate() {
-        let name_id = u16::from_be_bytes([rec[6], rec[7]]);
-        if name_id != target_id {
-            continue;
-        }
+    for (i, rec) in name[6..records_end]
+        .chunks_exact(12)
+        .filter(|rec| u16::from_be_bytes([rec[6], rec[7]]) == target_id)
+        .enumerate()
+    {
         let language_id = u16::from_be_bytes([rec[4], rec[5]]);
         let rank = match (i, language_id) {
             (_, 0x0409) => {
@@ -372,9 +372,14 @@ fn read_weight_and_style(os2: Option<&[u8]>, head: Option<&[u8]>) -> (f32, PageF
         };
         return (f32::from(weight_class), style);
     }
+    // Match `rune_font::Head::parse` (used by `FontCollection`): require non-zero `unitsPerEm`
+    // and `indexToLocFormat` in `0..=1` before reading `head.macStyle`.
     if let Some(head) = head
         && head.len() >= HEAD_MIN_SIZE
-        && let Some(mac_style) = read_u16(head, 44)
+        && let (Some(upem), Some(mac_style), Some(loc_fmt)) =
+            (read_u16(head, 18), read_u16(head, 44), read_u16(head, 50))
+        && upem != 0
+        && loc_fmt <= 1
     {
         let weight = if (mac_style & HEAD_MAC_STYLE_BOLD) != 0 {
             700.0

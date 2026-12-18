@@ -10,7 +10,9 @@ pub(crate) mod shapes;
 pub(crate) mod style;
 pub(crate) mod walk;
 
-use zeno::{Cap, Join, Transform};
+use rune_core::HashSet as FxHashSet;
+
+use crate::geom::{Cap, Join, Transform};
 
 use crate::aaa::Rule;
 use crate::blit::pixmap::{BlendMode, Pixmap};
@@ -395,14 +397,23 @@ impl CompiledSvg {
                 FilterInput::SourceGraphic | FilterInput::SourceAlpha | FilterInput::Previous => 0,
             }
         }
-        fn paint_bytes<'a>(paint: &'a Paint, cmd_stack: &mut Vec<&'a [DrawCmd]>) -> usize {
+        fn paint_bytes<'a>(
+            paint: &'a Paint,
+            cmd_stack: &mut Vec<&'a [DrawCmd]>,
+            seen_stops: &mut FxHashSet<usize>,
+        ) -> usize {
             match paint {
                 Paint::CurrentColor | Paint::Solid(_) => 0,
-                Paint::Gradient(defs::GradientDef::Linear(g)) => {
-                    g.stops.capacity().saturating_mul(std::mem::size_of::<defs::GradientStop>())
-                }
-                Paint::Gradient(defs::GradientDef::Radial(g)) => {
-                    g.stops.capacity().saturating_mul(std::mem::size_of::<defs::GradientStop>())
+                Paint::Gradient(grad) => {
+                    let stops: &[defs::GradientStop] = match grad {
+                        defs::GradientDef::Linear(g) => &g.stops,
+                        defs::GradientDef::Radial(g) => &g.stops,
+                    };
+                    if seen_stops.insert(stops.as_ptr().addr()) {
+                        stops.len().saturating_mul(std::mem::size_of::<defs::GradientStop>())
+                    } else {
+                        0
+                    }
                 }
                 Paint::Pattern(pat) => {
                     cmd_stack.push(&pat.cmds);
@@ -490,18 +501,19 @@ impl CompiledSvg {
         let mut total = std::mem::size_of::<Self>()
             .saturating_add(self.cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()));
         let mut cmd_stack: Vec<&[DrawCmd]> = vec![&self.cmds];
+        let mut seen_stops: FxHashSet<usize> = FxHashSet::default();
         while let Some(slice) = cmd_stack.pop() {
             for cmd in slice {
                 match cmd {
                     DrawCmd::DrawPath { path, fill, stroke, .. } => {
                         total = total.saturating_add(path_bytes(path));
                         if let Some(f) = fill {
-                            total = total.saturating_add(paint_bytes(&f.paint, &mut cmd_stack));
+                            total = total.saturating_add(paint_bytes(&f.paint, &mut cmd_stack, &mut seen_stops));
                         }
                         if let Some(s) = stroke {
                             total = total
                                 .saturating_add(s.dasharray.capacity().saturating_mul(std::mem::size_of::<f32>()))
-                                .saturating_add(paint_bytes(&s.paint, &mut cmd_stack));
+                                .saturating_add(paint_bytes(&s.paint, &mut cmd_stack, &mut seen_stops));
                         }
                     }
                     DrawCmd::DrawImage { pixmap, .. } => {
@@ -586,13 +598,8 @@ impl CompiledSvg {
         let [iw, ih] = self.intrinsic;
         let (w, h) = match render_opts.target_px {
             [0, 0] => {
-                let longest = iw.max(ih);
-                let px = (longest * 2.0).ceil().clamp(1.0, MAX_SVG_SIDE as f32) as u32;
-                let k = px as f32 / longest;
-                (
-                    ((iw * k).round() as u32).clamp(1, px),
-                    ((ih * k).round() as u32).clamp(1, px),
-                )
+                let (w, h, _) = crate::fitted_svg_dimensions(iw, ih, 0)?;
+                (w, h)
             }
             [tw, th] => {
                 if tw == 0 || th == 0 || tw > MAX_SVG_SIDE || th > MAX_SVG_SIDE {
@@ -616,8 +623,14 @@ impl CompiledSvg {
         } else if let Some(vb) = self.root_view_box {
             view_box_transform(vb, 0.0, 0.0, w as f32, h as f32, self.root_par)
         } else {
-            let sx = w as f32 / iw.max(1e-6);
-            let sy = h as f32 / ih.max(1e-6);
+            if !iw.is_finite() || !ih.is_finite() || iw <= 0.0 || ih <= 0.0 {
+                return Err(SvgError::new("SVG has invalid or zero dimensions"));
+            }
+            let sx = (f64::from(w) / f64::from(iw)) as f32;
+            let sy = (f64::from(h) / f64::from(ih)) as f32;
+            if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+                return Err(SvgError::new("SVG has invalid or zero dimensions"));
+            }
             Transform::new(sx, 0.0, 0.0, sy, 0.0, 0.0)
         };
         Ok((w, h, vb_tf))
@@ -657,6 +670,9 @@ impl IconPlan {
     }
 
     /// Exports this icon plan as flat Canvas 2D draw operations for browser `Path2D` rendering.
+    ///
+    /// Returns `None` when the icon produces no visible draw ops, uses an unsupported feature, or
+    /// exceeds the cumulative expanded gradient-stop export cap.
     pub fn to_canvas_ops(&self) -> Option<canvas::CanvasIconPlan> {
         canvas::build_canvas_icon_plan(self)
     }

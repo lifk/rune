@@ -667,3 +667,235 @@ fn text_attribute_value_reports_invalid_spelling_for_misspelled_and_clean_runs()
         assert!(matches!(field.text_attribute_value(99, "invalid"), Err(Error::IndexOutOfRange)));
     }
 }
+#[test]
+fn locale_and_language_text_attribute_reflect_node_and_runs() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_author_id("lang_field");
+    field.set_language("en");
+    field.set_value("Hi monde");
+    field.set_children(vec![NodeId(10), NodeId(11)]);
+    field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(10), character_index: 0 },
+        focus: TextPosition { node: NodeId(10), character_index: 0 },
+    });
+
+    let mut r0 = Node::new(Role::TextRun);
+    r0.set_value("Hi ");
+    r0.set_character_lengths(vec![1; 3]);
+    r0.set_character_positions(vec![0.0, 8.0, 16.0]);
+    r0.set_character_widths(vec![8.0; 3]);
+    r0.set_bounds(Rect::new(0.0, 0.0, 24.0, 16.0));
+    r0.set_next_on_line(NodeId(11));
+
+    let mut r1 = Node::new(Role::TextRun);
+    r1.set_value("monde");
+    r1.set_language("fr");
+    r1.set_character_lengths(vec![1; 5]);
+    r1.set_character_positions(vec![0.0, 8.0, 16.0, 24.0, 32.0]);
+    r1.set_character_widths(vec![8.0; 5]);
+    r1.set_bounds(Rect::new(24.0, 0.0, 64.0, 16.0));
+    r1.set_previous_on_line(NodeId(10));
+
+    let adapter = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), field),
+        (NodeId(10), r0),
+        (NodeId(11), r1),
+    ]);
+    let node = node_by_key(&adapter, "lang_field");
+    assert_eq!(node.locale().unwrap(), "en");
+    assert_eq!(node.default_text_attributes().unwrap().get("language").map(String::as_str), Some("en"));
+    assert_eq!(node.text_attribute_value(0, "language").unwrap(), "en");
+    assert_eq!(node.text_attribute_value(3, "language").unwrap(), "fr");
+    let (attrs, start, end) = node.text_attributes(3).unwrap();
+    assert_eq!(attrs.get("language").map(String::as_str), Some("fr"));
+    assert_eq!((start, end), (3, 8));
+}
+
+#[test]
+fn locale_and_language_attribute_respect_empty_reset_under_ancestor() {
+    let mut root = Node::new(Role::Window);
+    root.set_language("fr");
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+
+    let mut inh = Node::new(Role::Label);
+    inh.set_author_id("inh");
+
+    let mut clr = Node::new(Role::Label);
+    clr.set_author_id("clr");
+    clr.set_language("");
+
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_author_id("fld");
+    field.set_value("Hi ok");
+    field.set_children(vec![NodeId(10), NodeId(11)]);
+    field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(10), character_index: 0 },
+        focus: TextPosition { node: NodeId(10), character_index: 0 },
+    });
+
+    let mut r0 = Node::new(Role::TextRun);
+    r0.set_value("Hi ");
+    r0.set_character_lengths(vec![1; 3]);
+    r0.set_character_positions(vec![0.0, 8.0, 16.0]);
+    r0.set_character_widths(vec![8.0; 3]);
+    r0.set_bounds(Rect::new(0.0, 0.0, 24.0, 16.0));
+    r0.set_next_on_line(NodeId(11));
+
+    let mut r1 = Node::new(Role::TextRun);
+    r1.set_value("ok");
+    r1.set_language("");
+    r1.set_character_lengths(vec![1; 2]);
+    r1.set_character_positions(vec![0.0, 8.0]);
+    r1.set_character_widths(vec![8.0; 2]);
+    r1.set_bounds(Rect::new(24.0, 0.0, 40.0, 16.0));
+    r1.set_previous_on_line(NodeId(10));
+
+    let adapter = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), inh),
+        (NodeId(2), clr),
+        (NodeId(3), field),
+        (NodeId(10), r0),
+        (NodeId(11), r1),
+    ]);
+    assert_eq!(node_by_key(&adapter, "inh").locale().unwrap(), "fr");
+    assert_eq!(node_by_key(&adapter, "clr").locale().unwrap(), "");
+    let fld = node_by_key(&adapter, "fld");
+    assert_eq!(fld.text_attribute_value(0, "language").unwrap(), "fr");
+    assert_eq!(fld.text_attribute_value(3, "language").unwrap(), "");
+    assert!(!fld.text_attributes(3).unwrap().0.contains_key("language"));
+}
+
+#[test]
+fn overflow_non_finite_value_and_readonly_or_disabled_guards() {
+    let mk = |role, f: fn(&mut Node)| {
+        let mut n = Node::new(role);
+        f(&mut n);
+        n
+    };
+    let mut root = Node::new(Role::Window);
+    root.set_children((1..=14).map(NodeId).collect::<Vec<_>>());
+    let (adapter, actions) = build_adapter_with_actions(vec![
+        (NodeId(0), root),
+        (NodeId(1), mk(Role::ListItem, |n| n.set_position_in_set(usize::MAX))),
+        (NodeId(2), mk(Role::ListItem, |n| n.set_position_in_set(0))),
+        (NodeId(3), mk(Role::Heading, |n| n.set_level(usize::MAX))),
+        (NodeId(4), Node::new(Role::Heading)),
+        (NodeId(5), mk(Role::Slider, |n| {
+            n.set_numeric_value(f64::NAN);
+            n.set_min_numeric_value(f64::NEG_INFINITY);
+            n.set_max_numeric_value(f64::INFINITY);
+            n.set_numeric_value_step(f64::NAN);
+        })),
+        (NodeId(6), mk(Role::Slider, |n| n.set_numeric_value(f64::INFINITY))),
+        (NodeId(7), Node::new(Role::Button)),
+        (NodeId(8), mk(Role::Slider, |n| {
+            n.set_numeric_value(5.0);
+            n.set_min_numeric_value(0.0);
+            n.set_max_numeric_value(10.0);
+            n.set_numeric_value_step(0.5);
+        })),
+        (NodeId(9), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_read_only(); })),
+        (NodeId(10), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_disabled(); })),
+        (NodeId(11), mk(Role::ProgressIndicator, |n| n.set_numeric_value(0.5))),
+        (NodeId(12), Node::new(Role::TextInput)),
+        (NodeId(13), mk(Role::TextInput, Node::set_read_only)),
+        (NodeId(14), mk(Role::TextInput, Node::set_disabled)),
+    ]);
+    let pn = |id| adapter.platform_node(NodeId(id));
+
+    assert!(!pn(1).attributes().unwrap().contains_key("posinset"));
+    assert_eq!(pn(2).attributes().unwrap().get("posinset").map(String::as_str), Some("1"));
+    assert_eq!(pn(3).attributes().unwrap().get("level").map(String::as_str), Some("9"));
+    assert_eq!(pn(4).attributes().unwrap().get("level").map(String::as_str), Some("2"));
+
+    assert!(!pn(5).interfaces().unwrap().contains(Interface::Value));
+    assert_eq!(pn(5).current_value(), Ok(0.0));
+    assert_eq!(pn(5).minimum_value(), Ok(f64::MIN));
+    assert_eq!(pn(5).maximum_value(), Ok(f64::MAX));
+    assert_eq!(pn(5).minimum_increment(), Ok(0.0));
+    assert_eq!(pn(5).set_current_value(5.0), Err(Error::UnsupportedInterface));
+
+    assert!(!pn(6).interfaces().unwrap().contains(Interface::Value));
+    assert_eq!(pn(6).set_current_value(5.0), Err(Error::UnsupportedInterface));
+    assert_eq!(pn(7).set_current_value(5.0), Err(Error::UnsupportedInterface));
+    assert_eq!(pn(7).set_current_value(f64::NAN), Err(Error::UnsupportedInterface));
+
+    assert!(pn(8).interfaces().unwrap().contains(Interface::Value));
+    assert_eq!(pn(8).current_value(), Ok(5.0));
+    assert_eq!(pn(8).minimum_value(), Ok(0.0));
+    assert_eq!(pn(8).maximum_value(), Ok(10.0));
+    assert_eq!(pn(8).minimum_increment(), Ok(0.5));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(pn(8).set_current_value(bad), Ok(()));
+    }
+    assert_eq!(pn(9).set_current_value(7.5), Ok(()));
+    assert_eq!(pn(10).set_current_value(7.5), Ok(()));
+    assert_eq!(pn(11).set_current_value(0.8), Ok(()));
+    assert_eq!(pn(13).set_text_contents("x"), Ok(false));
+    assert_eq!(pn(14).set_text_contents("x"), Ok(false));
+    assert!(actions.lock().unwrap().is_empty());
+
+    assert_eq!(pn(8).set_current_value(7.5), Ok(()));
+    assert_eq!(pn(12).set_text_contents("ok"), Ok(true));
+    let recorded = actions.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].action, Action::SetValue);
+    assert_eq!(recorded[0].data, Some(ActionData::NumericValue(7.5)));
+    assert_eq!(recorded[1].action, Action::SetValue);
+    assert_eq!(recorded[1].data, Some(ActionData::Value("ok".into())));
+}
+
+#[test]
+fn selection_out_of_range_returns_false_on_live_container() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2)]);
+    let mut list = Node::new(Role::ListBox);
+    list.set_children(vec![NodeId(10), NodeId(11)]);
+    let mut opt0 = Node::new(Role::ListBoxOption);
+    opt0.set_selected(true);
+    opt0.add_action(Action::Click);
+    let mut opt1 = Node::new(Role::ListBoxOption);
+    opt1.set_selected(false);
+    opt1.add_action(Action::Click);
+
+    let (adapter, actions) = build_adapter_with_actions(vec![
+        (NodeId(0), root),
+        (NodeId(1), list),
+        (NodeId(2), Node::new(Role::Button)),
+        (NodeId(10), opt0),
+        (NodeId(11), opt1),
+    ]);
+    let list_node = adapter.platform_node(NodeId(1));
+    let plain_node = adapter.platform_node(NodeId(2));
+
+    assert_eq!(list_node.select_child(0), Ok(true));
+    assert_eq!(list_node.select_child(1), Ok(true));
+    assert_eq!(list_node.select_child(5), Ok(false));
+    assert_eq!(list_node.select_child(usize::MAX), Ok(false));
+    assert_eq!(list_node.is_child_selected(0), Ok(true));
+    assert_eq!(list_node.is_child_selected(1), Ok(false));
+    assert_eq!(list_node.is_child_selected(5), Ok(false));
+    assert_eq!(list_node.deselect_child(1), Ok(true));
+    assert_eq!(list_node.deselect_child(0), Ok(true));
+    assert_eq!(list_node.deselect_child(5), Ok(false));
+    assert_eq!(list_node.deselect_selected_child(0), Ok(true));
+    assert_eq!(list_node.deselect_selected_child(1), Ok(false));
+    assert_eq!(list_node.deselect_selected_child(5), Ok(false));
+    assert_eq!(actions.lock().unwrap().len(), 3);
+
+    assert_eq!(plain_node.select_child(0), Err(Error::UnsupportedInterface));
+    assert_eq!(plain_node.deselect_selected_child(0), Err(Error::UnsupportedInterface));
+    assert_eq!(plain_node.is_child_selected(0), Err(Error::UnsupportedInterface));
+    assert_eq!(plain_node.deselect_child(0), Err(Error::UnsupportedInterface));
+
+    drop(adapter);
+    assert_eq!(list_node.select_child(5), Err(Error::Defunct));
+    assert_eq!(list_node.deselect_selected_child(5), Err(Error::Defunct));
+    assert_eq!(list_node.is_child_selected(5), Err(Error::Defunct));
+    assert_eq!(list_node.deselect_child(5), Err(Error::Defunct));
+}

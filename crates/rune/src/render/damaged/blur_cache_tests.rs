@@ -142,6 +142,7 @@ fn blur_hits_rects_reuses_cached_pyramid_only_when_after_blur_and_cached() {
 #[test]
 fn gpu_partial_damage_reuses_cached_backdrop_blur_on_foreground_updates_with_zero_blur_passes() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (240, 180);
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
     rt.frame(0.0);
@@ -195,7 +196,7 @@ fn gpu_partial_damage_reuses_cached_backdrop_blur_on_foreground_updates_with_zer
         let (p2, d2) = render_armed(&gpu, &mut renderer, atlas, &f1, Some(&caret_dirty), clear, size);
         assert_eq!(d2, Ok(KeptDraw::Whole));
         assert_eq!(p2, render_fresh(&gpu, atlas, &f1, clear, size));
-        assert_eq!(renderer.backdrop_blur.as_ref().unwrap().batch_count(), 1);
+        assert_eq!(renderer.backdrop_blur_fx().unwrap().batch_count(), 1);
         let passes_after_seed = renderer.backdrop_blur_encoded_passes();
         assert!(passes_after_seed > 0, "seed frame must encode blur pyramid");
 
@@ -221,6 +222,7 @@ fn gpu_partial_damage_reuses_cached_backdrop_blur_on_foreground_updates_with_zer
 #[test]
 fn gpu_partial_damage_backdrop_blur_falls_back_on_background_mutation_eviction_and_multi_batch() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (240, 160);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -255,7 +257,7 @@ fn gpu_partial_damage_backdrop_blur_falls_back_on_background_mutation_eviction_a
     for _ in 0..2 {
         assert_eq!(render_armed(&gpu, &mut r_evict, atlas, &s1, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
     }
-    r_evict.backdrop_blur.as_mut().unwrap().drop_pyramid();
+    r_evict.backdrop_blur_fx_mut().unwrap().drop_pyramid();
     let passes_evict = r_evict.backdrop_blur_encoded_passes();
     let s_caret = build([0.9, 0.2, 0.2, 1.0], [0.2, 0.2, 0.9, 1.0], [0.1, 0.1, 0.1, 1.0]);
     let (px_ev, d_ev) = render_armed(&gpu, &mut r_evict, atlas, &s_caret, Some(&caret_dirty), clear, size);
@@ -291,7 +293,7 @@ fn gpu_partial_damage_backdrop_blur_falls_back_on_background_mutation_eviction_a
     for _ in 0..2 {
         assert_eq!(render_armed(&gpu, &mut r_multi, atlas, &m1, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole));
     }
-    assert_eq!(r_multi.backdrop_blur.as_ref().unwrap().batch_count(), 2);
+    assert_eq!(r_multi.backdrop_blur_fx().unwrap().batch_count(), 2);
     let m2 = build_multi([0.1, 0.9, 0.9, 1.0]);
     let (px_m, d_m) = render_armed(&gpu, &mut r_multi, atlas, &m2, Some(&[[46, 28, 6, 20]]), clear, size);
     assert_eq!(d_m, Err("backdrop blur"));
@@ -305,7 +307,7 @@ fn render_whole_owned(
     instances: &[Instance],
     clear: [f32; 4],
     size: (u32, u32),
-) -> (Vec<u8>, rune_render::FrameDrawStats) {
+) -> (Vec<u8>, rune_render_core::FrameDrawStats) {
     let target = Offscreen::with_format(&gpu.device, size.0, size.1, OFFSCREEN_FORMAT);
     renderer.prepare_ui(&gpu.device, &gpu.queue, atlas, instances, size);
     renderer.reset_frame_draw_stats();
@@ -339,6 +341,7 @@ fn cached_layer_begin(rect: [f32; 4], clip: [f32; 4], node_id: u64, sig: u64) ->
 #[test]
 fn gpu_owned_pass_reuses_backdrop_blur_during_nested_sheet_scroll_filter_and_mobile_tbdr() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
     rt.frame(0.0);
     let atlas = &mut rt.core_mut().text.atlas;
@@ -478,6 +481,7 @@ fn gpu_owned_pass_reuses_backdrop_blur_during_nested_sheet_scroll_filter_and_mob
 #[test]
 fn gpu_owned_pass_backdrop_blur_invalidates_on_bg_rect_images_page64_shader_and_cache() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (240u32, 160u32);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -655,6 +659,7 @@ fn gpu_owned_pass_backdrop_blur_invalidates_on_bg_rect_images_page64_shader_and_
 #[test]
 fn gpu_owned_pass_backdrop_blur_fails_closed_on_clear_draw_over_dropped_encoder_evict_and_detached() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (200u32, 120u32);
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
     rt.frame(0.0);
@@ -724,7 +729,7 @@ fn gpu_owned_pass_backdrop_blur_fails_closed_on_clear_draw_over_dropped_encoder_
 
     // 4. drop_pyramid() invalidates cached reuse on the next whole-frame draw.
     let passes_before_evict = r_drop.backdrop_blur_encoded_passes();
-    r_drop.backdrop_blur.as_mut().unwrap().drop_pyramid();
+    r_drop.backdrop_blur_fx_mut().unwrap().drop_pyramid();
     let (px_ev, _) = render_whole_owned(&gpu, &mut r_drop, atlas, &scene, clear_a, size);
     assert!(r_drop.backdrop_blur_encoded_passes() > passes_before_evict, "drop_pyramid() must recompute");
     assert_eq!(px_ev, render_fresh(&gpu, atlas, &scene, clear_a, size));

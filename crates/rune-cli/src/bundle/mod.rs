@@ -27,10 +27,11 @@ mod windows_tests;
 use std::fmt;
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use rune_json::Value;
 
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
+use crate::json::json;
 
 pub use cli::{BUNDLE_HELP, BundleArgs};
 pub(crate) use cli::parse_bundle;
@@ -242,7 +243,7 @@ impl BundleFormat {
             Self::Msix => format!("windows-{canon}-msix"),
             Self::AppZip => format!("darwin-{canon}"),
             Self::Dmg => format!("darwin-{canon}-dmg"),
-            Self::AppImage => format!("linux-{canon}"),
+            Self::AppImage => format!("linux-{short}-appimage"),
             Self::TarGz => format!("linux-{canon}-tar-gz"),
             Self::Deb => format!("linux-{canon}-deb"),
         };
@@ -329,7 +330,7 @@ impl BundleReceipt {
     }
 
     pub fn to_json_pretty(&self) -> Result<String, CliError> {
-        serde_json::to_string_pretty(&self.to_json())
+        rune_json::to_string_pretty(&self.to_json())
             .map_err(|err| error_fmt(format_args!("failed to serialize bundle receipt: {err}")))
     }
 }

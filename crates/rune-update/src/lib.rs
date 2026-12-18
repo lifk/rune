@@ -9,7 +9,7 @@
 //! - [`handoff`]: pure cross-OS `--apply-update` supervisor state machines parameterized over linear resources.
 //! - [`feed`]: built-in update feed adapters (`StaticJsonFeed`, `GitHubReleasesFeed`, `ElectronYamlFeed`, `AnomalyFeed`).
 //! - [`trust`]: canonical domain-separated Ed25519 signature verification, key rotation, and monotonic `sequence` checks.
-//! - [`transport`]: HTTP transport abstraction, streaming [`transport::VerifiedBodyReader`], and optional `ureq`/`rustls` backend.
+//! - [`transport`]: HTTP transport abstraction, streaming [`transport::VerifiedBodyReader`], and optional `rune-http` + OS-native TLS backend.
 //! - [`store`], [`hooks`], [`config`], [`service`]: persistence, host hooks, configuration, and off-UI service runner.
 //! - [`fault`]: zero-cost deterministic fault-injection plan/ledger under `test-hooks`.
 //! - [`tx`]: persistent install locking and transactional bundle swap skeleton.
@@ -19,6 +19,11 @@
 
 #[cfg(feature = "runtime")]
 pub mod config;
+#[cfg(all(
+    feature = "ed25519",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod ed25519;
 #[cfg(feature = "runtime")]
 pub mod fault;
 #[cfg(feature = "runtime")]
@@ -29,6 +34,8 @@ pub use feed::ChannelSwitch;
 pub mod handoff;
 #[cfg(feature = "runtime")]
 pub mod hooks;
+#[cfg(any(feature = "runtime", feature = "win-install"))]
+pub(crate) mod json;
 #[cfg(feature = "runtime")]
 pub mod machine;
 #[cfg(feature = "runtime")]
@@ -107,6 +114,14 @@ pub mod authenticode;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub mod win_install;
+
+#[cfg(any(
+    feature = "ed25519-sign",
+    feature = "manifest-sign",
+    feature = "packaging",
+    test
+))]
+pub mod zeroize;
 
 /// Returns `true` on desktop targets where native in-app staging and binary patching are supported.
 pub const fn is_desktop_target() -> bool {

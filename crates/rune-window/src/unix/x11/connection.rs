@@ -4,15 +4,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
-use x11rb::connection::{Connection, RequestConnection};
-use x11rb::protocol::randr::ConnectionExt as _;
-use x11rb::protocol::shape::{self, ConnectionExt as _};
-use x11rb::protocol::sync::{self, ConnectionExt as _};
-use x11rb::protocol::xinput::{self, ConnectionExt as _};
-use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, ClientMessageData, ClientMessageEvent, ConnectionExt as _};
-use x11rb::resource_manager;
-use x11rb::xcb_ffi::XCBConnection;
+use rune_x11::{
+    self as x11, XcbConn, randr, resource_manager, shape, sync, xinput, xkb,
+    xproto::{self, ClientMessageData, ClientMessageEvent},
+};
 
 use crate::event_loop::OsError;
 use crate::monitor::MonitorHandle;
@@ -20,9 +15,30 @@ use crate::monitor::MonitorHandle;
 use super::atoms::Atoms;
 use super::xsettings;
 
-/// Shared X11 connection state built directly over `x11rb::xcb_ffi::XCBConnection`.
+/// Maximum `_XSETTINGS_SETTINGS` property length in 32-bit units (`256 KiB`), matching `ops.rs`.
+const XSETTINGS_MAX_LONGS: u32 = 1 << 16;
+
+/// Computes the X11 `GetProperty` `long_length` (in 32-bit units) needed to read up to
+/// `max_bytes` plus one extra 32-bit word so payloads larger than `max_bytes` are detected.
+pub(crate) fn bounded_property_long_length(max_bytes: usize) -> Option<u32> {
+    Some(u32::try_from(max_bytes.div_ceil(4)).ok()?.saturating_add(1))
+}
+
+/// Returns `Some(reply.value)` only when `reply` is complete (`bytes_after == 0`) and within
+/// `max_bytes`.
+pub(crate) fn take_bounded_property_bytes(
+    reply: xproto::GetPropertyReply,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if reply.bytes_after != 0 || reply.value.len() > max_bytes {
+        return None;
+    }
+    Some(reply.value)
+}
+
+/// Shared X11 connection state built directly over `rune_x11::XcbConn`.
 pub(crate) struct XConnection {
-    xcb: XCBConnection,
+    xcb: XcbConn,
     atoms: Box<Atoms>,
     default_screen: usize,
     timestamp: AtomicU32,
@@ -39,8 +55,8 @@ pub(crate) struct XConnection {
 
 impl XConnection {
     pub(crate) fn connect() -> Result<Self, OsError> {
-        let (xcb, default_screen) = XCBConnection::connect(None)
-            .map_err(|e| OsError::new(format!("X11 XCBConnection::connect failed: {e}")))?;
+        let (xcb, default_screen) = XcbConn::connect(None)
+            .map_err(|e| OsError::new(format!("X11 XcbConn::connect failed: {e}")))?;
 
         let atoms = Atoms::new(&xcb)
             .map_err(|e| OsError::new(format!("X11 intern atoms failed: {e}")))?
@@ -51,7 +67,7 @@ impl XConnection {
             .unwrap_or_else(|_| resource_manager::Database::new_from_data(b""));
 
         let randr_ext = xcb
-            .extension_information(x11rb::protocol::randr::X11_EXTENSION_NAME)
+            .extension_information(randr::X11_EXTENSION_NAME)
             .ok()
             .flatten();
 
@@ -131,7 +147,7 @@ impl XConnection {
         Ok(conn)
     }
 
-    fn init_xsettings_screen(xcb: &XCBConnection, default_screen: usize) -> Option<xproto::Atom> {
+    fn init_xsettings_screen(xcb: &XcbConn, default_screen: usize) -> Option<xproto::Atom> {
         let atom = xcb
             .intern_atom(false, format!("_XSETTINGS_S{default_screen}").as_bytes())
             .ok()?
@@ -139,7 +155,7 @@ impl XConnection {
             .ok()?
             .atom;
         let owner = xcb.get_selection_owner(atom).ok()?.reply().ok()?.owner;
-        if owner != x11rb::NONE {
+        if owner != x11::NONE {
             xcb.change_window_attributes(
                 owner,
                 &xproto::ChangeWindowAttributesAux::new()
@@ -150,7 +166,7 @@ impl XConnection {
     }
 
     #[inline]
-    pub(crate) fn xcb(&self) -> &XCBConnection {
+    pub(crate) fn xcb(&self) -> &XcbConn {
         &self.xcb
     }
 
@@ -224,7 +240,7 @@ impl XConnection {
     pub(crate) fn xsettings_dpi(&self) -> Option<f64> {
         let screen_atom = self.xsettings_screen?;
         let owner = self.xcb.get_selection_owner(screen_atom).ok()?.reply().ok()?.owner;
-        if owner == x11rb::NONE {
+        if owner == x11::NONE {
             return None;
         }
         let reply = self
@@ -235,11 +251,14 @@ impl XConnection {
                 self.atoms._XSETTINGS_SETTINGS,
                 self.atoms._XSETTINGS_SETTINGS,
                 0,
-                u32::MAX,
+                XSETTINGS_MAX_LONGS,
             )
             .ok()?
             .reply()
             .ok()?;
+        if reply.bytes_after != 0 {
+            return None;
+        }
         xsettings::parse_xft_dpi(&reply.value).ok().flatten()
     }
 
@@ -279,15 +298,26 @@ impl XConnection {
         Some(reply.value32()?.collect())
     }
 
-    pub(crate) fn get_property_bytes(
+    pub(crate) fn get_property_bytes_bounded(
         &self,
         window: xproto::Window,
         property: xproto::Atom,
         ty: xproto::Atom,
+        delete: bool,
+        max_bytes: usize,
     ) -> Option<Vec<u8>> {
+        let long_len = bounded_property_long_length(max_bytes)?;
         let reply =
-            self.xcb.get_property(false, window, property, ty, 0, u32::MAX).ok()?.reply().ok()?;
-        Some(reply.value)
+            self.xcb.get_property(delete, window, property, ty, 0, long_len).ok()?.reply().ok()?;
+        let bytes_after = reply.bytes_after;
+        let value = take_bounded_property_bytes(reply, max_bytes);
+        if value.is_none() && delete && bytes_after != 0 {
+            // X11 `GetProperty(delete = true)` only deletes when `bytes_after == 0`.
+            if let Ok(c) = self.xcb.delete_property(window, property) {
+                c.ignore_error();
+            }
+        }
+        value
     }
 
     pub(crate) fn send_client_msg(

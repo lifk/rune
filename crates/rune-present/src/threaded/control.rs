@@ -48,7 +48,11 @@ impl ThreadedPresenter {
                     now_s: tail_t,
                 }) => {
                     if tail.try_coalesce_property_only(patch).is_ok() {
-                        *tail_t = now_s;
+                        *tail_t = match (tail_t.is_finite(), now_s.is_finite()) {
+                            (true, true) => (*tail_t).max(now_s),
+                            (false, true) => now_s,
+                            _ => *tail_t,
+                        };
                         true
                     } else {
                         false
@@ -83,10 +87,11 @@ impl ThreadedPresenter {
         if guard.shutdown {
             return Err(SubmitError::Disconnected);
         }
+        if !now_s.is_finite() {
+            return Ok(());
+        }
         if let Some(Command::AdvanceTo { now_s: prev }) = guard.queue.back_mut() {
-            if now_s.is_finite() {
-                *prev = prev.max(now_s);
-            }
+            *prev = prev.max(now_s);
             self.inbox.wake.notify_one();
             return Ok(());
         }
@@ -176,6 +181,11 @@ impl ThreadedPresenter {
 
     pub fn mark_discarded(&self, frame_id: FrameId) -> Result<(), SubmitError> {
         self.push_control(Command::MarkDiscarded { frame_id })
+    }
+
+    /// Resizes the hit-test history ring (clamped to `1..=MAX_HISTORY_CAPACITY`).
+    pub fn set_history_capacity(&self, capacity: usize) -> Result<(), SubmitError> {
+        self.push_control(Command::SetHistoryCapacity { capacity })
     }
 
     /// Explicitly retires GPU in-flight resource fences for all frames `<= frame_id`.

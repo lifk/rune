@@ -19,16 +19,20 @@ use super::{PLATFORM_FAMILY, clear_vec, into_owned_family};
 pub(crate) struct ResolvedSpanStyles {
     /// Per-`SpanStyle` family overrides `(clamped_range, stack)`.
     pub(crate) families: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
+    pub(crate) family_primary_lens: Vec<usize>,
     /// Per-`SpanStyle` OpenType feature overrides `(clamped_range, features)`.
     pub(crate) features: Vec<(Range<usize>, Vec<FontFeature>)>,
     /// Per-`SpanStyle` non-zero baseline offsets `(clamped_range, offset_pt, expand_line_height)`.
     pub(crate) baselines: Vec<(Range<usize>, f32, bool)>,
     /// Per-`SpanStyle` letter-spacing overrides `(clamped_range, spacing_pt)`.
     pub(crate) letter_spacings: Vec<(Range<usize>, f32)>,
+    /// Per-`SpanStyle` content language overrides `(clamped_range, language)`.
+    pub(crate) locales: Vec<(Range<usize>, crate::Language)>,
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
     /// followed by the app's registered script fallbacks, followed by mono-script, symbol,
     /// math, and platform fallbacks.
     pub(crate) scripts: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
+    pub(crate) script_primary_lens: Vec<usize>,
     /// App-registered `Zmth` (math) fallback families, tried ahead of system `MATH_FAMILIES`
     /// on `Route::Math` ranges.
     pub(crate) math_script: Vec<FontFamilyName<'static>>,
@@ -37,20 +41,26 @@ pub(crate) struct ResolvedSpanStyles {
 impl ResolvedSpanStyles {
     pub(crate) fn clear(&mut self) {
         clear_vec(&mut self.families);
+        clear_vec(&mut self.family_primary_lens);
         clear_vec(&mut self.features);
         clear_vec(&mut self.baselines);
         clear_vec(&mut self.letter_spacings);
+        clear_vec(&mut self.locales);
         clear_vec(&mut self.scripts);
+        clear_vec(&mut self.script_primary_lens);
         clear_vec(&mut self.math_script);
     }
 
     #[cfg(test)]
     pub(super) fn total_capacity(&self) -> usize {
         self.families.capacity()
+            + self.family_primary_lens.capacity()
             + self.features.capacity()
             + self.baselines.capacity()
             + self.letter_spacings.capacity()
+            + self.locales.capacity()
             + self.scripts.capacity()
+            + self.script_primary_lens.capacity()
             + self.math_script.capacity()
     }
 }
@@ -68,10 +78,10 @@ impl TextSystem {
         for s in flat_styles {
             match s.span_family() {
                 Some(SpanFamily::SystemMono) => needs_sys_mono = true,
-                Some(SpanFamily::Mono) if self.slot_system_mono[1] => needs_sys_mono = true,
-                Some(SpanFamily::Sans) if self.slot_system_mono[0] => needs_sys_mono = true,
+                Some(SpanFamily::Mono) if self.font_state.slot_system_mono[1] => needs_sys_mono = true,
+                Some(SpanFamily::Sans) if self.font_state.slot_system_mono[0] => needs_sys_mono = true,
                 Some(SpanFamily::Named(list)) => {
-                    if self.slot_system_mono[0] || named_list_uses_system_mono(list) {
+                    if self.font_state.slot_system_mono[0] || named_list_uses_system_mono(list) {
                         needs_sys_mono = true;
                     }
                     if !named_lists.contains(list) {
@@ -95,7 +105,7 @@ impl TextSystem {
                     continue;
                 }
                 seen_scripts.push(tag);
-                if let Some(names) = self.script_fallbacks.get(&tag) {
+                if let Some(names) = self.font_state.script_fallbacks.get(&tag) {
                     for name in names {
                         if !script_names.contains(name) {
                             script_names.push(name.clone());
@@ -112,9 +122,9 @@ impl TextSystem {
     /// Builds the own-family prefix (without `mono_scripts`, `symbol_families`, `math`, or
     /// `PLATFORM_FAMILY`) for an element `Family` or a `SpanFamily`.
     fn own_family_names(&mut self, family: SpanFamilyRef<'_>) -> (Vec<FontFamilyName<'static>>, bool) {
-        let system = self.system_mono.as_deref().unwrap_or_default();
+        let system = self.font_state.system_mono.as_deref().unwrap_or_default();
         let resolve = |collection: &crate::fonts::collection::FontCollection, list: Vec<FontFamilyName<'_>>| -> Vec<FontFamilyName<'static>> {
-            self.family_aliases
+            self.font_state.family_aliases
                 .resolve_family_names(collection, list)
                 .into_iter()
                 .map(into_owned_family)
@@ -122,11 +132,11 @@ impl TextSystem {
         };
         match family {
             SpanFamilyRef::Sans => (
-                resolve(&self.fonts, family_list(self.sans.as_str(), system, self.sans.as_str())),
+                resolve(&self.font_state.fonts, family_list(self.sans.as_str(), system, self.sans.as_str())),
                 false,
             ),
             SpanFamilyRef::Mono => (
-                resolve(&self.fonts, family_list(self.mono.as_str(), system, self.sans.as_str())),
+                resolve(&self.font_state.fonts, family_list(self.mono.as_str(), system, self.sans.as_str())),
                 true,
             ),
             SpanFamilyRef::SystemMono => {
@@ -135,15 +145,15 @@ impl TextSystem {
                     .map(|name| FontFamilyName::Named(Cow::Owned(name.clone())))
                     .collect();
                 out.extend(resolve(
-                    &self.fonts,
+                    &self.font_state.fonts,
                     family_list(self.mono.as_str(), system, self.sans.as_str()),
                 ));
                 (out, true)
             }
             SpanFamilyRef::Named(list) => {
-                let mut out = resolve(&self.fonts, named_list(list, system));
+                let mut out = resolve(&self.font_state.fonts, named_list(list, system));
                 out.extend(resolve(
-                    &self.fonts,
+                    &self.font_state.fonts,
                     family_list(self.sans.as_str(), system, self.sans.as_str()),
                 ));
                 (out, false)
@@ -158,45 +168,34 @@ impl TextSystem {
         mut own: Vec<FontFamilyName<'static>>,
         script_tag: Option<[u8; 4]>,
         is_mono: bool,
-    ) -> Vec<FontFamilyName<'static>> {
+    ) -> (Vec<FontFamilyName<'static>>, usize) {
         if let Some(tag) = script_tag
-            && let Some(names) = self.script_fallbacks.get(&tag).cloned()
+            && let Some(names) = self.font_state.script_fallbacks.get(&tag).cloned()
         {
             let parsed: Vec<FontFamilyName<'_>> = names.iter().map(|n| FontFamilyName::named(n.as_str())).collect();
             let resolved = self
-                .family_aliases
-                .resolve_family_names(&self.fonts, parsed)
+                .font_state.family_aliases
+                .resolve_family_names(&self.font_state.fonts, parsed)
                 .into_iter()
                 .map(into_owned_family);
             own.extend(resolved);
         }
-        let extra: &[&'static str] = if is_mono { self.mono_scripts.as_deref().unwrap_or(&[]) } else { &[] };
+        let extra: &[&'static str] = if is_mono { self.font_state.mono_scripts.as_deref().unwrap_or(&[]) } else { &[] };
         let lazy_pua = self.active_lazy_pua_families();
-        let math = self.math.as_deref().unwrap_or(&[]);
+        let math = self.font_state.math.as_deref().unwrap_or(&[]);
         let on_demand = self.on_demand_fallback_families();
+        own.extend(extra.iter().map(|&name| FontFamilyName::Named(Cow::Borrowed(name))));
+        own.extend(lazy_pua.iter().map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))));
+        let primary_len = own.len();
         own.extend(
-            extra
+            self.font_state.symbol_families
                 .iter()
+                .chain(math)
                 .map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))
-                .chain(
-                    lazy_pua
-                        .iter()
-                        .map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))),
-                )
-                .chain(
-                    self.symbol_families
-                        .iter()
-                        .chain(math)
-                        .map(|&name| FontFamilyName::Named(Cow::Borrowed(name))),
-                )
-                .chain(
-                    on_demand
-                        .iter()
-                        .map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))),
-                )
+                .chain(on_demand.iter().map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))))
                 .chain(PLATFORM_FAMILY.iter().map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))),
         );
-        own
+        (own, primary_len)
     }
 
     /// Resolves per-span families, layered OpenType features, and per-script fallback stacks into
@@ -231,8 +230,9 @@ impl TextSystem {
             let range = start..end;
             if let Some(fam) = s.span_family() {
                 let (own, is_mono) = self.own_family_names(SpanFamilyRef::from_span(fam));
-                let stack = self.finish_family_stack(own, None, is_mono);
+                let (stack, primary_len) = self.finish_family_stack(own, None, is_mono);
                 resolved.families.push((range.clone(), stack));
+                resolved.family_primary_lens.push(primary_len);
             }
             let prose_base = ligated_base.unwrap_or(base_features);
             if let Some(fam) = s.span_family() {
@@ -259,16 +259,19 @@ impl TextSystem {
                 resolved.baselines.push((range.clone(), offset, s.expands_line_height()));
             }
             if let Some(ls) = s.span_letter_spacing() {
-                resolved.letter_spacings.push((range, ls));
+                resolved.letter_spacings.push((range.clone(), ls));
+            }
+            if let Some(slang) = s.span_lang() {
+                resolved.locales.push((range, slang));
             }
         }
 
         // 2. App-registered Zmth (math) fallback families for Route::Math.
-        if let Some(names) = self.script_fallbacks.get(b"Zmth").cloned() {
+        if let Some(names) = self.font_state.script_fallbacks.get(b"Zmth").cloned() {
             let parsed: Vec<FontFamilyName<'_>> = names.iter().map(|n| FontFamilyName::named(n.as_str())).collect();
             resolved.math_script.extend(
-                self.family_aliases
-                    .resolve_family_names(&self.fonts, parsed)
+                self.font_state.family_aliases
+                    .resolve_family_names(&self.font_state.fonts, parsed)
                     .into_iter()
                     .map(into_owned_family),
             );
@@ -287,7 +290,7 @@ impl TextSystem {
                     .map(|s| (s.start as usize).min(len)..(s.end as usize).min(len))
                     .filter(|r| !r.is_empty()),
             );
-            mono_ranges.sort_unstable_by_key(|r| r.start);
+            rune_core::sort::small_sort_unstable_by(mono_ranges, |a, b| a.start < b.start);
 
             for (script_range, tag) in script_runs {
                 cuts.clear();
@@ -310,7 +313,7 @@ impl TextSystem {
                         cuts.push(re.min(script_range.end));
                     }
                 }
-                cuts.sort_unstable();
+                rune_core::sort::sort_usize(cuts);
                 cuts.dedup();
                 for w in cuts.windows(2) {
                     let (a, b) = (w[0], w[1]);
@@ -330,8 +333,9 @@ impl TextSystem {
                         SpanFamilyRef::from_tok(style.family)
                     };
                     let (own, is_mono) = self.own_family_names(family_ref);
-                    let stack = self.finish_family_stack(own, Some(*tag), is_mono);
+                    let (stack, primary_len) = self.finish_family_stack(own, Some(*tag), is_mono);
                     resolved.scripts.push((a..b, stack));
+                    resolved.script_primary_lens.push(primary_len);
                 }
             }
         }

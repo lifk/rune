@@ -3,7 +3,9 @@ use super::*;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn a_fresh_module_keeps_nothing_above_its_first_page() {
-    assert!(Wasm::new().mem[INPUT..].iter().all(|&b| b == 0));
+    let w = Wasm::new_patched();
+    assert_eq!(w.input_ptr() as u32 as usize, INPUT);
+    assert!(w.mem[INPUT..].iter().all(|&b| b == 0));
 }
 
 #[test]
@@ -144,33 +146,39 @@ fn auto_tables_are_strictly_sorted() {
 fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
     assert_eq!(Lang::AUTO.name(), "auto");
     assert_ne!(Lang::AUTO, Lang::PLAIN);
-    assert!(!Lang::all().any(|l| l == Lang::AUTO), "Lang::all() lists only the 80 Highlights lexers");
+    assert_eq!(Lang::all().count(), 186, "Lang::all() lists only the 186 active Highlights lexers");
+    assert!(!Lang::all().any(|l| l == Lang::AUTO), "Lang::all() lists only the 186 active Highlights lexers");
     assert!(!Lang::aliases().any(|(_, l)| l == Lang::AUTO));
     assert_eq!(Lang::from_name("blood"), None);
     assert_eq!(Lang::from_name("auto"), None);
 
     // Dedicated Pierre wasm lexers take priority over Lang::AUTO.
-    for dedicated in ["rust", "RS", "typescript", "ts", "python", "c++", "wgsl", "jl", "sol"] {
+    for dedicated in [
+        "rust", "RS", "typescript", "ts", "python", "c++", "wgsl", "jl", "sol",
+        "twig", "bsl", "1c", "jinja", "liquid", "blade", "hbs", "haml", "pug",
+        "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "kdl", "ron", "wit",
+        "luau", "move", "raku", "templ", "log", "csv", "tsv", "org",
+    ] {
         let expected = Lang::from_name(dedicated).unwrap();
         assert_ne!(expected, Lang::PLAIN);
         assert_ne!(expected, Lang::AUTO);
         assert_eq!(Lang::from_name_or_auto(dedicated), expected, "{dedicated}");
     }
 
-    // Empty and explicit non-code/plain/math/terminal/prose tags stay Lang::PLAIN.
+    // Empty and explicit non-code/plain/math/terminal tags without a dedicated lexer stay Lang::PLAIN.
     for plain in [
-        "", "   ", "plain", "PLAIN", "plaintext", "text", "txt", "TEXT", "log", "logs", "csv",
-        "tsv", "raw", "none", "output", "ansi", "ascii", "stdout", "stderr", "nohighlight",
-        "no-highlight", "off", "math", "MATH", "console", "CONSOLE", "terminal", "TERMINAL",
-        "adoc", "asciidoc", "org", "rst",
+        "", "   ", "plain", "PLAIN", "plaintext", "text", "txt", "TEXT", "logs",
+        "raw", "none", "output", "ansi", "ascii", "stdout", "stderr", "nohighlight",
+        "no-highlight", "off", "math", "MATH", "terminal", "TERMINAL", "rst", "RST",
+        "restructuredtext", "RESTRUCTUREDTEXT", "asciidoc", "ASCIIDOC", "adoc", "ADOC", "imba",
+        "IMBA", "marko", "MARKO",
     ] {
         assert_eq!(Lang::from_name_or_auto(plain), Lang::PLAIN, "{plain:?} must resolve to PLAIN");
     }
 
     // Any other non-empty code tag resolves to Lang::AUTO.
     for code_tag in [
-        "blood", "BLOOD", " blood ", "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "kdl",
-        "ron", "wit", "capnp", "luau", "move", "purs", "raku", "templ", "auto", "AUTO",
+        "blood", "BLOOD", " blood ", "capnp", "purs", "jison", "soy", "wy", "auto", "AUTO",
     ] {
         assert_eq!(Lang::from_name_or_auto(code_tag), Lang::AUTO, "{code_tag:?} must resolve to AUTO");
     }
@@ -648,4 +656,358 @@ fn standalone_highlight_session_tracks_heap_gauge_and_ungauged_skips_it() {
     );
     assert!(ungauged.memory_bytes() > 0);
     assert_eq!(ungauged.leased_bytes(), 0);
+}
+
+#[test]
+fn twig_and_bsl_highlight_with_dedicated_lexers() {
+    let twig = Lang::from_name("twig").expect("twig lexer");
+    let bsl = Lang::from_name("bsl").expect("bsl lexer");
+    assert_eq!(Lang::from_name("1c"), Some(bsl));
+
+    let twig_src = "{% for item in items %}{{ item.name }}{% endfor %}\n";
+    let bsl_src = "Процедура Тест()\n    Сообщить(\"Привет\");\nКонецПроцедуры\n";
+
+    let mut h = Highlighter::new();
+    let twig_runs = h.highlight(twig, twig_src);
+    let bsl_runs = h.highlight(bsl, bsl_src);
+    // RECORDS coalesces trailing whitespace into the preceding token run.
+    assert!(twig_runs.iter().any(|(r, t)| twig_src[r.clone()].trim() == "for" && t.name().starts_with("keyword")));
+    assert!(bsl_runs.iter().any(|(r, t)| bsl_src[r.clone()].trim() == "Процедура" && t.name().starts_with("keyword")));
+
+    let mut twig_session = HighlightSession::new(twig, twig_src);
+    twig_session.flush();
+    assert_eq!(twig_session.doc_tokens_in_lines(0..twig_session.line_count()), twig_runs);
+
+    let mut bsl_session = HighlightSession::new(bsl, bsl_src);
+    bsl_session.flush();
+    assert_eq!(bsl_session.doc_tokens_in_lines(0..bsl_session.line_count()), bsl_runs);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn generated_highlights_matches_vendored_wasm_and_translator() {
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+
+    const EXPECTED_GENERATED_INC_SHA256: &str = "76f21adf789099d771373ed1d09c3bac7d73d61f119a7ba5300c90ffaa1a702e";
+    const EXPECTED_CODEGEN_TREE_SHA256: &str = "31a18be655cef79e7a46e2e5ca53a4cb8c7f92cbc8c1c89e724028828d705ebe";
+
+    fn sha256_hex(data: &[u8]) -> String {
+        #[rustfmt::skip]
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+        msg.extend_from_slice(data);
+        msg.push(0x80);
+        msg.resize((msg.len() + 8).next_multiple_of(64) - 8, 0);
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                (hh, g, f, e, d, c, b, a) =
+                    (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(delta);
+            }
+        }
+        let mut out = String::with_capacity(64);
+        for b in h.iter().flat_map(|word| word.to_be_bytes()) {
+            write!(out, "{b:02x}").ok();
+        }
+        out
+    }
+
+    fn read_lf(path: &Path) -> Vec<u8> {
+        let mut bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        bytes.retain(|&b| b != b'\r');
+        bytes
+    }
+
+    fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+        for entry in entries {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let ft = entry.file_type().expect("file_type");
+            if ft.is_dir() {
+                collect_files(base, &path, out);
+            } else if ft.is_file() {
+                let rel = path.strip_prefix(base).expect("strip prefix").to_string_lossy().replace('\\', "/");
+                out.push(rel);
+            }
+        }
+    }
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wasm = std::fs::read(root.join("vendor/highlights.wasm")).expect("read highlights.wasm");
+    assert_eq!(
+        wasm.len(),
+        GENERATED_WASM_LEN,
+        "vendor/highlights.wasm length changed; regenerate src/generated_highlights.rs.inc (see header comment)"
+    );
+    assert_eq!(
+        sha256_hex(&wasm),
+        GENERATED_WASM_SHA256,
+        "vendor/highlights.wasm digest changed; regenerate src/generated_highlights.rs.inc (see header comment)"
+    );
+
+    let codegen_dir = root.join("codegen");
+    let translator = read_lf(&codegen_dir.join("translate.rs"));
+    assert_eq!(
+        sha256_hex(&translator),
+        GENERATED_TRANSLATE_SHA256,
+        "codegen/translate.rs digest changed; regenerate src/generated_highlights.rs.inc (see header comment)"
+    );
+
+    let mut codegen_files = Vec::new();
+    collect_files(&codegen_dir, &codegen_dir, &mut codegen_files);
+    codegen_files.sort_unstable();
+    let mut tree_buf = Vec::new();
+    for rel in &codegen_files {
+        tree_buf.extend_from_slice(rel.as_bytes());
+        tree_buf.push(0);
+        tree_buf.extend_from_slice(&read_lf(&codegen_dir.join(rel)));
+        tree_buf.push(0);
+    }
+    assert_eq!(
+        sha256_hex(&tree_buf),
+        EXPECTED_CODEGEN_TREE_SHA256,
+        "codegen/ tree changed ({codegen_files:?}); regenerate src/generated_highlights.rs.inc and update EXPECTED_CODEGEN_TREE_SHA256"
+    );
+
+    let generated_inc = read_lf(&root.join("src/generated_highlights.rs.inc"));
+    assert_eq!(
+        sha256_hex(&generated_inc),
+        EXPECTED_GENERATED_INC_SHA256,
+        "src/generated_highlights.rs.inc digest changed; regenerate from vendor/highlights.wasm (see header comment) and update EXPECTED_GENERATED_INC_SHA256"
+    );
+}
+
+#[test]
+fn disabled_lexers_are_plain_and_do_not_stall() {
+    for tag in [
+        "rst", "RST", "restructuredtext", "RESTRUCTUREDTEXT", "asciidoc", "ASCIIDOC", "adoc", "ADOC", "imba", "IMBA",
+        "marko", "MARKO",
+    ] {
+        assert_eq!(Lang::from_name(tag), None, "from_name({tag:?})");
+        assert_eq!(Lang::from_name_or_auto(tag), Lang::PLAIN, "from_name_or_auto({tag:?})");
+    }
+    assert!(!Lang::all().any(|l| l.is_disabled()));
+    assert!(!Lang::aliases().any(|(_, l)| l.is_disabled()));
+
+    // Direct session/highlighter calls with disabled IDs normalize to PLAIN without allocating Wasm.
+    let mut h = Highlighter::new();
+    for id in DISABLED_LANG_IDS {
+        let disabled = Lang(id);
+        assert!(h.highlight(disabled, "\x0c\n\x0b\n").is_empty());
+        assert_eq!(h.highlight_checked(disabled, "title\n=====\n"), (Vec::new(), false));
+        assert!(h.highlight(disabled, "<[----").is_empty());
+        assert!(h.highlight(disabled, "<a ==\x0c").is_empty());
+        let mut s = HighlightSession::new(disabled, "\x0c\n");
+        assert_eq!(s.lang(), Lang::PLAIN);
+        s.flush();
+        let mut s2 = HighlightSession::with_config_ungauged(disabled, "\x0b\n", SessionConfig::default());
+        assert_eq!(s2.lang(), Lang::PLAIN);
+        s2.set_lang(disabled);
+        assert_eq!(s2.lang(), Lang::PLAIN);
+        s2.reset_with_lang(disabled, "\x0c\n");
+        assert_eq!(s2.lang(), Lang::PLAIN);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        assert_eq!(h.heap_bytes(), 0);
+        assert!(!rt::disable_embedded_aliases(&mut []));
+        // Intentionally construct a raw unpatched Wasm instance to test alias-table patching.
+        let mut raw = Wasm::new();
+        let baseline = raw.mem[rt::ALIAS_TABLE_OFFSET..rt::ALIAS_TABLE_OFFSET + rt::ALIAS_TABLE_LEN].to_vec();
+        // Tampering with a tag, adding an extra disabled entry, or corrupting a bucket header must
+        // fail closed without mutating any byte.
+        let tampers: [fn(&mut [u8]); 4] = [
+            |m| m[7307] = b'x',       // "rst" -> "rsx"
+            |m| m[7016] = 9,          // extra disabled ID in len-1 bucket
+            |m| m[6976 + 38] ^= 0xff, // corrupt trailing header offset
+            |m| m[6976 + 4] = 57,     // unaligned len-1 bucket end
+        ];
+        for tamper in tampers {
+            let mut bad = raw.mem.clone();
+            tamper(&mut bad);
+            let before = bad.clone();
+            assert!(!rt::disable_embedded_aliases(&mut bad));
+            assert_eq!(bad, before, "failed alias-table patch must not mutate memory");
+        }
+        assert_eq!(&raw.mem[rt::ALIAS_TABLE_OFFSET..rt::ALIAS_TABLE_OFFSET + rt::ALIAS_TABLE_LEN], baseline.as_slice());
+        assert!(rt::disable_embedded_aliases(&mut raw.mem));
+        assert!(!rt::disable_embedded_aliases(&mut raw.mem));
+        let patched = Wasm::new_patched();
+        for addr in [7304, 7755, 7890, 8140, 8788, 9620] {
+            assert_eq!(patched.mem[addr], 0, "alias slot {addr} must be zeroed");
+        }
+    }
+
+    // Nested fences inside markdown, mdx, and org finish cleanly without stalling.
+    let md = Lang::from_name("markdown").unwrap();
+    let mdx = Lang::from_name("mdx").unwrap();
+    let org = Lang::from_name("org").unwrap();
+    for (lang, src) in [
+        (md, "```rst\n\x0c\n```\n"),
+        (md, "```rst\n\x0b\n```\n"),
+        (md, "```asciidoc\n\x0c\n```\n"),
+        (md, "```adoc\n\x0b\n```\n"),
+        (md, "```restructuredtext\n\x0c\n```\n"),
+        (mdx, "```rst\n\x0c\n```\n"),
+        (md, "```imba\n<[----\n```\n"),
+        (md, "```imba\n<[----"),
+        (md, "```marko\n<a ==\x0c\n```\n"),
+        (md, "```marko\n<a ==\x0c"),
+        (mdx, "```imba\n<[----\n```\n"),
+        (mdx, "```marko\n<a ==\x0c\n```\n"),
+        (org, "#+BEGIN_SRC imba\n<[----\n#+END_SRC\n"),
+        (org, "#+BEGIN_SRC marko\n<a ==\x0c\n#+END_SRC\n"),
+        (org, "#+BEGIN_SRC rst\n\x0c\n#+END_SRC\n"),
+        (org, "#+BEGIN_SRC asciidoc\n\x0b\n#+END_SRC\n"),
+    ] {
+        let _ = h.highlight(lang, src);
+        let mut s = HighlightSession::new(lang, src);
+        s.flush();
+    }
+
+    // Unrelated nested fences in markdown still highlight normally.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let md_rust = "```rust\nfn x(){}\n```\n";
+        let runs = h.highlight(md, md_rust);
+        assert!(
+            runs.iter().any(|(r, t)| md_rust[r.clone()].trim() == "fn" && t.name() == "keyword.declaration"),
+            "expected nested Rust keyword token in markdown, got {runs:?}"
+        );
+    }
+
+    // Every remaining active lexer finishes cleanly on VT/FF inputs and the known hang inputs.
+    for lang in Lang::all() {
+        for src in ["\x0c", "\x0b", "\x0ca\n", "\x0ba\n", "<[----", "<a ==\x0c", "<[", "<a =="] {
+            let _ = h.highlight(lang, src);
+        }
+    }
+}
+
+/// Runs `id`'s lexer on `src` without the disabled-language guard (so tests can reach the lexers
+/// that never return), returning whether it trapped and whether it ran out of fuel.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn run_raw_lexer(wasm: &mut Wasm, id: u8, src: &str) -> (bool, bool) {
+    let input = wasm.input_ptr() as u32 as usize;
+    let need = (input + src.len() + SLACK).div_ceil(PAGE) * PAGE;
+    if wasm.mem.len() < need {
+        wasm.mem.resize(need, 0);
+    }
+    wasm.mem[input..input + src.len()].copy_from_slice(src.as_bytes());
+    wasm.mem[input + src.len()] = 0;
+    wasm.mem[0] = id;
+    wasm.mem[1] = RECORDS;
+    wasm.mem[2..6].copy_from_slice(&(src.len() as u32).to_le_bytes());
+    let trapped = catch_unwind(AssertUnwindSafe(|| wasm.highlight())).is_err();
+    (trapped, trapped && wasm.out_of_fuel())
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn fuel_budget_stops_lexers_that_never_return() {
+    // A 1 MB file gets a budget far above what real lexing spends (at most ~8 units per byte
+    // across this repository and opencode's), while a small input stops within ~8.4M units.
+    assert!(rt::fuel_budget(1 << 20) >= 30 << 20);
+    assert!(rt::fuel_budget(2 * PAGE) <= 9_000_000);
+
+    // imba and marko, on raw instances where they are not disabled.
+    for (id, src) in [(80u8, "<[----"), (105u8, "<a ==\x0c"), (80u8, "x\n<[----\n"), (105u8, "<a ==\x0c\n")] {
+        let mut raw = Wasm::new();
+        assert_eq!(run_raw_lexer(&mut raw, id, src), (true, true), "lang {id} on {src:?} must run out of fuel");
+    }
+
+    // Running out of fuel settles plain, and the highlighter recovers with fresh memory.
+    let rust = Lang::from_name("rust").unwrap();
+    let src = "fn main() { let x = 1; }\n".repeat(64);
+    let mut h = Highlighter::new();
+    rt::FUEL_OVERRIDE_FOR_TEST.set(Some(200));
+    assert_eq!(h.highlight_checked(rust, &src), (Vec::new(), false), "out of fuel is settled plain");
+    assert_eq!(h.heap_bytes(), 0, "the faulted instance is dropped");
+    let mut s = HighlightSession::new(rust, &src);
+    s.flush();
+    assert!(s.is_faulted(), "a session that runs out of fuel faults instead of hanging");
+    rt::FUEL_OVERRIDE_FOR_TEST.set(None);
+    let (runs, provisional) = h.highlight_checked(rust, &src);
+    assert!(!provisional);
+    assert!(!runs.is_empty());
+    s.reset(&src);
+    s.flush();
+    assert!(!s.is_faulted());
+}
+
+/// Short inputs that made upstream lexers loop forever (`<[----` for imba, `<a ==` + FF for marko,
+/// VT/FF-led lines for rst and asciidoc) and their neighbours. Every active lexer must finish
+/// each one well within its fuel budget, so a new hanging lexer fails CI here.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn no_active_lexer_runs_out_of_fuel_on_adversarial_inputs() {
+    let base = [
+        "<[----", "<a ==\x0c", "<", "<[", "<a", "<a =", "<a ==", "\x0c", "\x0b", "\x0ca\n", "\x0ba\n",
+        "<!", "<!-", "<!--", "<?", "</", "<%", "{{", "{%", "{#", "\"", "'", "`", "/*", "(*", "#|", "[[",
+        "\\", "${", "@", "<<", "<<<EOF\n", "#", "--", "{-", "%{", "[", "(", "{", "]]", ")", "=", "==",
+        "= =", "- -", "----", "<[--", "\r", "\r\n", "\t", "\0", "\x7f", "\u{a0}", "\u{2028}", "é", "😀",
+    ];
+    let joiners = ["\x0c", "\x0b", "\n", "\r", " ", "\0", "-", "=", "<", "[", "\""];
+    let mut inputs: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+    for a in base {
+        for b in joiners {
+            inputs.push(format!("{a}{b}"));
+            inputs.push(format!("{b}{a}"));
+        }
+    }
+    let mut wasm = Wasm::new_patched();
+    let mut hung = Vec::new();
+    for lang in Lang::all() {
+        for src in &inputs {
+            let (trapped, out_of_fuel) = run_raw_lexer(&mut wasm, lang.0, src);
+            if trapped {
+                if out_of_fuel {
+                    hung.push(format!("{} on {src:?}", lang.name()));
+                }
+                wasm = Wasm::new_patched();
+            }
+        }
+    }
+    assert!(hung.is_empty(), "lexers that never return (disable them like imba/marko): {hung:?}");
 }

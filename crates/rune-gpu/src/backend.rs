@@ -1,20 +1,24 @@
-//! Which backend an Apple app draws with: Rune's native Metal backend (`metal-backend`, on by
-//! default, and the default on macOS), or wgpu's.
+//! Which backend an Apple app draws with: Rune's direct native Metal backend (`metal-backend`,
+//! on by default), plus the legacy `GpuBackend::Wgpu` compatibility variant.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// The GPU backend an app draws with on macOS (`App::gpu_backend`) and iOS (`prewarm_gpu_on`, before
-/// the first `embed::LayerHost`). Elsewhere wgpu picks one.
+/// the first `embed::LayerHost`). Elsewhere Rune uses its direct platform backend.
 ///
-/// A Mac app that chooses neither draws with `Metal` when Rune's `metal-backend` feature is on (it
-/// is by default), and with `Wgpu` when it's off; an iOS app draws with `Wgpu`. `Default` stays `Wgpu`; passing it to
-/// `App::gpu_backend` opts out of the native backend.
+/// `default` enables `metal-backend`; `default-features = false` leaves it off so library crates
+/// stay backend-neutral, so Apple GPU apps must enable `metal-backend`. With `metal-backend` on
+/// and without the deprecated no-op `wgpu-metal-fallback` alias, both macOS and iOS default to
+/// `Metal` (there is no `wgpu` Metal fallback after retiring `wgpu`, `wgpu-hal`, and `naga`).
+/// `Default` stays `Wgpu` for compatibility; selecting `GpuBackend::Wgpu` without
+/// `wgpu-metal-fallback` is rejected because no fallback backend is compiled in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuBackend {
-    /// wgpu's Metal backend.
+    /// Legacy `wgpu` Metal backend variant (retained for compatibility after retiring `wgpu`;
+    /// rejected on Apple targets unless the deprecated no-op `wgpu-metal-fallback` alias is set).
     #[default]
     Wgpu,
-    /// Rune's native Metal backend, with Rune's `metal-backend` feature; without it, wgpu.
+    /// Rune's direct native Metal backend (requires `metal-backend`, enabled by `default`).
     Metal,
 }
 
@@ -86,7 +90,10 @@ pub fn active_wgpu_backends_for(
 /// fallback is created lazily only when no usable hardware Vulkan adapter exists), and uses
 /// [`default_wgpu_backends`] elsewhere.
 pub fn active_wgpu_backends() -> crate::Backends {
-    if cfg!(direct_vulkan) {
+    if cfg!(feature = "gles-tizen") {
+        return crate::Backends::GL;
+    }
+    if cfg!(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))) {
         return crate::Backends::VULKAN;
     }
     active_wgpu_backends_for(
@@ -105,7 +112,7 @@ pub fn linux_lazy_gl_enabled_for(linux: bool, env: Option<&str>) -> bool {
 /// Whether Linux lazy GL/GLES fallback should probe a `Backends::GL` instance when the
 /// Vulkan-only pass finds no usable hardware Vulkan adapter.
 pub fn linux_lazy_gl_enabled() -> bool {
-    if cfg!(direct_vulkan) {
+    if cfg!(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))) {
         return false;
     }
     linux_lazy_gl_enabled_for(cfg!(all(target_os = "linux", feature = "gles")), env().as_deref())
@@ -270,8 +277,10 @@ pub fn free_features(adapter: &crate::Adapter) -> crate::Features {
     let _ = adapter;
     // Dmabuf frames from other processes (`native_surface::linux`): extensions the device enables
     // whenever the driver has them; the feature only lets wgpu import with them.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "gles-tizen")))]
     return crate::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    #[cfg(all(target_os = "linux", feature = "gles-tizen"))]
+    return crate::Features::empty();
     #[cfg(not(target_os = "linux"))]
     crate::Features::empty()
 }
@@ -281,10 +290,7 @@ pub fn free_features(adapter: &crate::Adapter) -> crate::Features {
 static MISSING: std::sync::Mutex<crate::Features> = std::sync::Mutex::new(crate::Features::empty());
 
 /// Requested features absent from `native`, ignoring experimental bits unless opted in.
-#[cfg_attr(
-    not(any(test, all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn missing_for_native(
     wanted: crate::Features,
     native: crate::Features,
@@ -297,23 +303,7 @@ fn missing_for_native(
 /// backend: only when the native backend is the default, neither the app nor the environment
 /// asked for it, and it lacks one of `wanted`'s effective (experimental-filtered) features.
 /// Says so once.
-#[cfg_attr(
-    not(all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback")),
-    allow(unused_variables)
-)]
-pub fn wgpu_for(wanted: crate::Features) -> bool {
-    #[cfg(all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback"))]
-    {
-        let missing = missing_for_native(wanted, crate::Features::empty(), crate::experimental::current());
-        if !missing.is_empty() && defaulted(env().as_deref(), chosen()) {
-            *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                report_metal_feature_fallback(missing);
-            }
-            return true;
-        }
-    }
+pub fn wgpu_for(_wanted: crate::Features) -> bool {
     false
 }
 
@@ -454,7 +444,7 @@ fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &
 fn report_metal_feature_missing() {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureMissing,
-        "GpuBackend::Metal needs Rune's `metal-backend` feature; drawing with wgpu",
+        "GpuBackend::Metal needs Rune's `metal-backend` feature; no fallback GPU backend available",
     );
 }
 
@@ -463,7 +453,7 @@ fn report_metal_feature_missing() {
 fn report_metal_unavailable(reason: &str) {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendUnavailable,
-        &format!("Rune's Metal backend could not initialize ({reason}); drawing with wgpu"),
+        &format!("Rune's Metal backend could not initialize ({reason}); no fallback GPU backend available"),
     );
 }
 
@@ -473,20 +463,17 @@ fn report_metal_unavailable(reason: &str) {
 fn report_metal_os_unsupported() {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendOsUnsupported,
-        &format!("Rune's Metal backend needs macOS {MACOS_FLOOR} or iOS {IOS_FLOOR}; drawing with wgpu"),
+        &format!("Rune's Metal backend needs macOS {MACOS_FLOOR} or iOS {IOS_FLOOR}; no fallback GPU backend available"),
     );
 }
 
-#[cfg_attr(
-    not(any(test, all(wgpu_backend, target_vendor = "apple", feature = "wgpu-metal-fallback"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[cold]
 #[inline(never)]
 fn report_metal_feature_fallback(missing: crate::Features) {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureFallback,
-        &format!("the compositor wants {missing}, which Rune's Metal backend lacks; drawing with wgpu"),
+        &format!("the compositor wants {missing}, which Rune's Metal backend lacks; no fallback GPU backend available"),
     );
 }
 

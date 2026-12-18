@@ -1,8 +1,21 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{
     Color, Cx, Easing, El, Env, Key, KeyEvent, LoopSpec, Mods, Runtime, TextEdit, TextStyle, col,
     el, text, text_input,
 };
+
+const INTER: &[u8] = include_bytes!("../../../../assets/Inter-Regular.ttf");
+const PLEX: &[u8] = include_bytes!("../../../../assets/IBMPlexMono-Regular.ttf");
+
+/// Builds a `TextSystem` pinned to bundled static `Inter` and `IBM Plex Mono` so macOS
+/// `ui-monospace` cannot resolve to variable `SFNSMono.ttf` and disable certified X-culling.
+fn pinned_text() -> crate::text::TextSystem {
+    let mut text = crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    text.set_respect_user_font_smoothing(false);
+    text
+}
 
 fn instance_bytes<S>(rt: &Runtime<S>) -> Vec<u8> {
     bytemuck::cast_slice::<Instance, u8>(&rt.instances).to_vec()
@@ -77,11 +90,12 @@ fn make_editor_pair(content: &str, caret: usize, width: f32, scale: f32) -> (Run
         let mut edit = TextEdit::new(content);
         edit.set_caret(caret);
         edit.focused = true;
-        let mut rt = Runtime::new(
+        let mut rt = Runtime::with_text(
             EditorState { edit, width },
             editor_view,
             (760.0, 900.0),
             Env::new(true, scale),
+            pinned_text(),
         );
         rt.window_focus(true);
         rt.set_paint_keep_strict(true);
@@ -89,7 +103,7 @@ fn make_editor_pair(content: &str, caret: usize, width: f32, scale: f32) -> (Run
     };
     let cached = make();
     let mut uncached = make();
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
     (cached, uncached)
 }
 
@@ -97,6 +111,7 @@ fn make_editor_pair(content: &str, caret: usize, width: f32, scale: f32) -> (Run
 /// misses stay horizontally culled (`glyph_scratch.len() < 256`) with zero staged scratch.
 #[test]
 fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let hex_88k = "0123456789abcdef".repeat(88 * 64);
     let (mut cached, mut uncached) = make_editor_pair(&hex_88k, 1, 744.0, 2.0);
     cached.frame(0.0);
@@ -104,8 +119,8 @@ fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
 
     assert!(cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256);
     assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
-    assert_eq!(cached.paint.text_quads.len(), 1);
-    assert!(cached.paint.text_quads.bytes() < 16 * 1024);
+    assert_eq!(cached.paint.text_quads.or_init().len(), 1);
+    assert!(cached.paint.text_quads.or_init().bytes() < 16 * 1024);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
     for step in 0..12 {
@@ -120,8 +135,8 @@ fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
 
         assert_eq!(cached.paint.quads_copied(), copies_before + 1, "88 KiB step {step}: must hit TextQuads");
         assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
-        assert_eq!(cached.paint.text_quads.len(), 1);
-        assert!(cached.paint.text_quads.bytes() < 16 * 1024);
+        assert_eq!(cached.paint.text_quads.or_init().len(), 1);
+        assert!(cached.paint.text_quads.or_init().bytes() < 16 * 1024);
         assert_eq!(cached.paint_keep_mismatches(), 0);
         assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
     }
@@ -149,8 +164,8 @@ fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
             cached_t.paint.glyph_scratch.len()
         );
         assert_eq!(cached_t.paint.quad_inst_scratch.len(), 0);
-        assert_eq!(cached_t.paint.text_quads.len(), 1);
-        assert!(cached_t.paint.text_quads.bytes() < 16 * 1024);
+        assert_eq!(cached_t.paint.text_quads.or_init().len(), 1);
+        assert!(cached_t.paint.text_quads.or_init().bytes() < 16 * 1024);
         assert_eq!(cached_t.paint_keep_mismatches(), 0);
         assert_eq!(instance_bytes(&cached_t), instance_bytes(&uncached_t));
     }
@@ -160,6 +175,7 @@ fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
 /// donor/displaced checks, unwindowed `by_layout` preservation, and `band_pen_metrics_in_x`.
 #[test]
 fn windowed_entry_unit_matrix_rejects_unsafe_and_preserves_unwindowed_donor() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let mut tq = TextQuads::new();
     let gens = [1u64; crate::text::MAX_OVERFLOW_PAGES];
     let stale_gens = [2u64; crate::text::MAX_OVERFLOW_PAGES];
@@ -219,7 +235,7 @@ fn windowed_entry_unit_matrix_rejects_unsafe_and_preserves_unwindowed_donor() {
 
     // `band_pen_metrics_in_x` matches `band_pen_metrics` when `None` and stays finite/usable on
     // an 88 KiB line when bounded to a visible x window.
-    let mut ts = crate::text::TextSystem::default();
+    let mut ts = pinned_text();
     let short_layout = ts.layout_rich(&"0123456789abcdef".repeat(16), &[], TextStyle::new(14.0, 400.0), 1.0, None);
     let m_full = band_pen_metrics(&short_layout, (0, 1), [12.0, 24.0], 1.0, 1.0, Some(true));
     let m_none = band_pen_metrics_in_x(&short_layout, (0, 1), [12.0, 24.0], 1.0, 1.0, Some(true), None);
@@ -265,11 +281,12 @@ fn windowed_entry_unit_matrix_rejects_unsafe_and_preserves_unwindowed_donor() {
 /// Runtime checks for widening `clip[2]`, horizontal `single_line_scroll`, and `LoopSpec::slide`.
 #[test]
 fn windowed_runtime_widening_clip_horizontal_scroll_and_loop_slide() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let hex_88k = "0123456789abcdef".repeat(88 * 64);
     let (mut cached, mut uncached) = make_editor_pair(&hex_88k, 1, 200.0, 1.0);
     cached.frame(0.0);
     uncached.frame(0.0);
-    assert_eq!(cached.paint.text_quads.len(), 1);
+    assert_eq!(cached.paint.text_quads.or_init().len(), 1);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
     // 1. Widening clip[2] must miss and expose newly visible right-side glyphs.
@@ -320,9 +337,12 @@ fn windowed_runtime_widening_clip_horizontal_scroll_and_loop_slide() {
         sliding: bool,
     }
     fn slide_view(s: &SlideState, _: &mut Cx<SlideState>) -> El {
+        // Keep the unwrapped text box width within `MAX_MARQUEE_PX` so `LoopSpec::slide` opens
+        // a marquee cycle while the 6,144-glyph line still overflows and triggers X-culling at rest.
         let mut inner = text(s.text.clone())
             .font(TextStyle::new(14.0, 400.0))
             .color(Color::WHITE)
+            .w(220.0)
             .key("slide_text");
         if s.sliding {
             inner = inner.looping(
@@ -338,11 +358,12 @@ fn windowed_runtime_widening_clip_horizontal_scroll_and_loop_slide() {
     }
     let long_6k = "0123456789abcdef".repeat(384); // 6,144 glyphs (> 4,096)
     let make_slide = || {
-        let mut rt = Runtime::new(
+        let mut rt = Runtime::with_text(
             SlideState { text: long_6k.clone(), sliding: false },
             slide_view,
             (280.0, 60.0),
             Env::new(true, 1.0),
+            pinned_text(),
         );
         rt.set_system_reduced_motion(false);
         rt.set_paint_keep_strict(true);
@@ -350,12 +371,12 @@ fn windowed_runtime_widening_clip_horizontal_scroll_and_loop_slide() {
     };
     let mut s_cached = make_slide();
     let mut s_uncached = make_slide();
-    s_uncached.paint.text_quads.set_limits(0, 0);
+    s_uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
     s_cached.frame(0.0);
     s_uncached.frame(0.0);
     assert!(s_cached.paint.glyph_scratch.len() < 256);
-    assert_eq!(s_cached.paint.text_quads.len(), 1);
+    assert_eq!(s_cached.paint.text_quads.or_init().len(), 1);
     assert_instances_draw_bits_eq(&s_cached, &s_uncached, "slide rest");
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -392,6 +413,7 @@ fn windowed_runtime_widening_clip_horizontal_scroll_and_loop_slide() {
 /// `1.0x`, `1.25x`, `1.5x`, and `2.0x` scales with zero `PaintKeep` mismatches and bit-exact parity.
 #[test]
 fn windowed_narrowing_clip_and_rigid_translation_across_scales() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     struct BoxState {
         text: String,
         ox: f32,
@@ -415,31 +437,32 @@ fn windowed_narrowing_clip_and_rigid_translation_across_scales() {
     let hex_88k = "0123456789abcdef".repeat(88 * 64);
     for scale in [1.0f32, 1.25, 1.5, 2.0] {
         let make = || {
-            let mut rt = Runtime::new(
+            let mut rt = Runtime::with_text(
                 BoxState { text: hex_88k.clone(), ox: 16.0, oy: 16.0, w: 320.0 },
                 box_view,
                 (640.0, 240.0),
                 Env::new(true, scale),
+                pinned_text(),
             );
             rt.set_paint_keep_strict(true);
             rt
         };
         let mut cached = make();
         let mut uncached = make();
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         cached.frame(0.0);
         uncached.frame(0.0);
         assert!(cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256, "scale={scale}: initial cull");
         assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
-        assert_eq!(cached.paint.text_quads.len(), 1);
-        assert!(cached.paint.text_quads.bytes() < 16 * 1024);
+        assert_eq!(cached.paint.text_quads.or_init().len(), 1);
+        assert!(cached.paint.text_quads.or_init().bytes() < 16 * 1024);
         assert_eq!(instance_bytes(&cached), instance_bytes(&uncached), "scale={scale}: initial parity");
 
         // 1. Narrowing clip width inside cached window: must hit `TextQuads`.
         let before = cached.paint.quads_copied();
         for rt in [&mut cached, &mut uncached] {
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.update(|s, tx| {
                 s.w = 240.0;
                 tx.instant();
@@ -453,7 +476,7 @@ fn windowed_narrowing_clip_and_rigid_translation_across_scales() {
         // 2. Rigid translation by exact integer device pixels (16*scale, 24*scale): must hit.
         let before = cached.paint.quads_copied();
         for rt in [&mut cached, &mut uncached] {
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.update(|s, tx| {
                 s.ox = 32.0;
                 s.oy = 40.0;

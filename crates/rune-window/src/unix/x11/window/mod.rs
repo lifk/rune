@@ -14,13 +14,12 @@ use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WindowHandle, XcbDisplayHandle,
     XcbWindowHandle,
 };
-use x11rb::connection::Connection;
-use x11rb::properties::WmHints;
-use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-use x11rb::protocol::xproto::{
-    self, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, EventMask, PropMode, Rectangle,
+use rune_x11::{
+    self as x11,
+    properties::WmHints,
+    shape::{SK, SO},
+    xproto::{self, ClipOrdering, ConfigureWindowAux, EventMask, PropMode},
 };
-use x11rb::wrapper::ConnectionExt as _;
 
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
@@ -51,8 +50,12 @@ impl Drop for X11Window {
         if let Some(c) = self.inner.state.lock().unwrap().transient_cursor.take() {
             free_cursor(self.inner.xconn.xcb(), c);
         }
-        self.inner.xconn.xcb().destroy_window(self.inner.xwindow).ok();
-        self.inner.xconn.xcb().flush().ok();
+        let xcb = self.inner.xconn.xcb();
+        xcb.destroy_window(self.inner.xwindow).ok();
+        if let Ok(c) = xcb.free_colormap(self.inner.colormap) {
+            c.ignore_error();
+        }
+        xcb.flush().ok();
         self.destroyed_tx.send(self.inner.xwindow).ok();
         self.inner.wake_pipe.wake();
     }
@@ -113,12 +116,7 @@ impl WindowBackend for X11Window {
             atoms._NET_FRAME_EXTENTS,
             xproto::AtomEnum::CARDINAL.into(),
         ) {
-            if ext.len() >= 4 {
-                return Ok(PhysicalPosition::new(
-                    pos.x.saturating_sub(ext[0] as i32),
-                    pos.y.saturating_sub(ext[2] as i32),
-                ));
-            }
+            return Ok(outer_pos_from_extents(pos, &ext));
         }
         Ok(pos)
     }
@@ -128,7 +126,9 @@ impl WindowBackend for X11Window {
         let phys = position.to_physical::<i32>(scale);
         self.inner.xconn.xcb().configure_window(
             self.inner.xwindow,
-            &ConfigureWindowAux::new().x(phys.x).y(phys.y),
+            &ConfigureWindowAux::new()
+                .x(i32::from(clamp_x11_coord_i16(phys.x)))
+                .y(i32::from(clamp_x11_coord_i16(phys.y))),
         ).ok();
         self.inner.xconn.xcb().flush().ok();
     }
@@ -140,8 +140,8 @@ impl WindowBackend for X11Window {
     fn request_inner_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
         let scale = self.scale_factor();
         let phys = size.to_physical::<u32>(scale);
-        let w = phys.width.max(1);
-        let h = phys.height.max(1);
+        let w = clamp_x11_dim_u16(phys.width);
+        let h = clamp_x11_dim_u16(phys.height);
         self.inner.xconn.xcb().configure_window(
             self.inner.xwindow,
             &ConfigureWindowAux::new().width(w).height(h),
@@ -357,8 +357,7 @@ impl WindowBackend for X11Window {
         let scale = self.scale_factor();
         let pos = position.to_physical::<i32>(scale);
         let sz = size.to_physical::<i32>(scale);
-        let x = pos.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let y = (pos.y + sz.height).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let (x, y) = ime_spot_coords(pos, sz);
         self.inner.ime_tx.send(ImeRequest::Position(self.inner.xwindow, x, y)).ok();
         self.inner.wake_pipe.wake();
     }
@@ -469,7 +468,7 @@ impl WindowBackend for X11Window {
             .xconn
             .xcb()
             .warp_pointer(
-                x11rb::NONE,
+                x11::NONE,
                 self.inner.xwindow,
                 0,
                 0,
@@ -488,7 +487,7 @@ impl WindowBackend for X11Window {
         let xcb = self.inner.xconn.xcb();
         match mode {
             CursorGrabMode::None => {
-                xcb.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+                xcb.ungrab_pointer(x11::CURRENT_TIME).ok();
             }
             CursorGrabMode::Confined | CursorGrabMode::Locked => {
                 let mask = EventMask::BUTTON_PRESS
@@ -501,8 +500,8 @@ impl WindowBackend for X11Window {
                     xproto::GrabMode::ASYNC,
                     xproto::GrabMode::ASYNC,
                     self.inner.xwindow,
-                    x11rb::NONE,
-                    x11rb::CURRENT_TIME,
+                    x11::NONE,
+                    x11::CURRENT_TIME,
                 )
                 .map_err(|e| ExternalError::Os(OsError::new(format!("X11 grab_pointer failed: {e}"))))?
                 .reply()
@@ -536,14 +535,14 @@ impl WindowBackend for X11Window {
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer failed: {e}"))))?
             .reply()
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer reply failed: {e}"))))?;
-        self.inner.xconn.xcb().ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.inner.xconn.xcb().ungrab_pointer(x11::CURRENT_TIME).ok();
         let atoms = self.inner.xconn.atoms();
         self.inner.xconn.send_client_msg(
             self.inner.xwindow,
             root,
             atoms._NET_WM_MOVERESIZE,
             EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            [u32::from(ptr.root_x as u16), u32::from(ptr.root_y as u16), 8 /* MOVE */, 1, 1],
+            pack_net_wm_moveresize(ptr.root_x, ptr.root_y, 8 /* MOVE */),
         );
         self.inner.xconn.xcb().flush().ok();
         Ok(())
@@ -569,14 +568,14 @@ impl WindowBackend for X11Window {
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer failed: {e}"))))?
             .reply()
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer reply failed: {e}"))))?;
-        self.inner.xconn.xcb().ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.inner.xconn.xcb().ungrab_pointer(x11::CURRENT_TIME).ok();
         let atoms = self.inner.xconn.atoms();
         self.inner.xconn.send_client_msg(
             self.inner.xwindow,
             root,
             atoms._NET_WM_MOVERESIZE,
             EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            [u32::from(ptr.root_x as u16), u32::from(ptr.root_y as u16), dir, 1, 1],
+            pack_net_wm_moveresize(ptr.root_x, ptr.root_y, dir),
         );
         self.inner.xconn.xcb().flush().ok();
         Ok(())
@@ -593,31 +592,46 @@ impl WindowBackend for X11Window {
             root,
             atoms._GTK_SHOW_WINDOW_MENU,
             EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            [2, (origin.x + pos.x) as u32, (origin.y + pos.y) as u32, 0, 0],
+            [2, origin.x.saturating_add(pos.x) as u32, origin.y.saturating_add(pos.y) as u32, 0, 0],
         );
         self.inner.xconn.xcb().flush().ok();
     }
 
     fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
-        let rects: &[Rectangle] = if hittest {
-            &[Rectangle { x: 0, y: 0, width: u16::MAX, height: u16::MAX }]
+        if !self.inner.xconn.shape_supported() {
+            return Err(ExternalError::NotSupported(NotSupportedError::with_reason(
+                "X11 SHAPE >= 1.1 is not supported",
+            )));
+        }
+        let xcb = self.inner.xconn.xcb();
+        if hittest {
+            xcb.shape_mask(SO::SET, SK::INPUT, self.inner.xwindow, 0, 0, x11::NONE)
+                .map_err(|e| ExternalError::Os(OsError::new(format!("X11 shape_mask failed: {e}"))))?
+                .ignore_error();
         } else {
-            &[]
-        };
-        self.inner
-            .xconn
-            .xcb()
-            .shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.inner.xwindow, 0, 0, rects)
-            .map_err(|e| ExternalError::Os(OsError::new(format!("X11 shape_rectangles failed: {e}"))))?
+            xcb.shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                self.inner.xwindow,
+                0,
+                0,
+                &[],
+            )
+            .map_err(|e| {
+                ExternalError::Os(OsError::new(format!("X11 shape_rectangles failed: {e}")))
+            })?
             .ignore_error();
-        self.inner.xconn.xcb().flush().ok();
+        }
+        xcb.flush().ok();
         Ok(())
     }
 
     fn current_monitor(&self) -> Option<MonitorHandle> {
         let pos = self.inner_position().unwrap_or_default();
         let sz = self.inner_size();
-        self.inner.xconn.monitor_at_point(pos.x + (sz.width / 2) as i32, pos.y + (sz.height / 2) as i32)
+        let (cx, cy) = window_center_point(pos, sz);
+        self.inner.xconn.monitor_at_point(cx, cy)
     }
 
     fn available_monitors(&self) -> Vec<MonitorHandle> {
@@ -627,4 +641,49 @@ impl WindowBackend for X11Window {
     fn primary_monitor(&self) -> Option<MonitorHandle> {
         self.inner.xconn.primary_monitor()
     }
+}
+
+/// Packs a `_NET_WM_MOVERESIZE` client-message payload, sign-extending negative root coordinates
+/// into 32-bit two's-complement words instead of zero-extending through `u16`.
+pub(crate) fn pack_net_wm_moveresize(root_x: i16, root_y: i16, direction: u32) -> [u32; 5] {
+    [i32::from(root_x) as u32, i32::from(root_y) as u32, direction, 1, 1]
+}
+
+/// Clamps a 32-bit coordinate into the signed 16-bit X11 `INT16` range.
+pub(crate) fn clamp_x11_coord_i16(v: i32) -> i16 {
+    v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+/// Clamps a window dimension into the valid X11 `CARD16` range (`1..=u16::MAX`).
+pub(crate) fn clamp_x11_dim_u16(v: u32) -> u32 {
+    v.clamp(1, u32::from(u16::MAX))
+}
+
+/// Subtracts `_NET_FRAME_EXTENTS` (`[left, right, top, bottom]`) from an inner position without
+/// wrapping large `CARDINAL` values into negative `i32` offsets.
+pub(crate) fn outer_pos_from_extents(
+    pos: PhysicalPosition<i32>,
+    ext: &[u32],
+) -> PhysicalPosition<i32> {
+    if ext.len() < 4 {
+        return pos;
+    }
+    let left = i32::try_from(ext[0]).unwrap_or(i32::MAX);
+    let top = i32::try_from(ext[2]).unwrap_or(i32::MAX);
+    PhysicalPosition::new(pos.x.saturating_sub(left), pos.y.saturating_sub(top))
+}
+
+/// Computes the clamped XIM spot location `(x, y)` from a physical cursor-area origin and size.
+pub(crate) fn ime_spot_coords(pos: PhysicalPosition<i32>, sz: PhysicalSize<i32>) -> (i16, i16) {
+    let x = clamp_x11_coord_i16(pos.x);
+    let y = clamp_x11_coord_i16(pos.y.saturating_add(sz.height.max(0)));
+    (x, y)
+}
+
+/// Returns the saturating center point of a window for monitor lookup.
+pub(crate) fn window_center_point(pos: PhysicalPosition<i32>, sz: PhysicalSize<u32>) -> (i32, i32) {
+    (
+        pos.x.saturating_add((sz.width / 2) as i32),
+        pos.y.saturating_add((sz.height / 2) as i32),
+    )
 }

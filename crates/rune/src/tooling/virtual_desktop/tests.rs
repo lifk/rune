@@ -8,7 +8,7 @@ fn backdrop_is_cropped_to_the_output_aspect_then_scaled() {
     std::fs::create_dir_all(&dir).unwrap();
     // Red, green and blue thirds side by side: a square output keeps the green middle.
     let wide = dir.join("wide.png");
-    ::image::RgbaImage::from_fn(300, 100, |x, _| ::image::Rgba([if x < 100 { 255 } else { 0 }, if (100..200).contains(&x) { 255 } else { 0 }, if x >= 200 { 255 } else { 0 }, 255]))
+    crate::tooling::test_png::RgbaImage::from_fn(300, 100, |x, _| [if x < 100 { 255 } else { 0 }, if (100..200).contains(&x) { 255 } else { 0 }, if x >= 200 { 255 } else { 0 }, 255])
         .save(&wide).unwrap();
     let px = fit_backdrop(&wide, (50, 50)).unwrap();
     assert_eq!(px.len(), 50 * 50 * 4);
@@ -16,7 +16,7 @@ fn backdrop_is_cropped_to_the_output_aspect_then_scaled() {
     assert_eq!(fit_backdrop(&wide, (300, 100)).unwrap()[..4], [255, 0, 0, 255], "same size: pixels as they are");
 
     let huge = dir.join("huge.png");
-    ::image::GrayImage::new(MAX_BACKDROP + 1, 1).save(&huge).unwrap();
+    crate::tooling::test_png::save_gray8(&huge, MAX_BACKDROP + 1, 1, &vec![0u8; (MAX_BACKDROP + 1) as usize]).unwrap();
     let error = fit_backdrop(&huge, (10, 10)).unwrap_err();
     assert!(error.contains("16385x1"), "refused before decoding: {error}");
     std::fs::remove_dir_all(&dir).unwrap();
@@ -33,7 +33,7 @@ fn translucent_backdrop_premultiplies_in_linear_light() {
         [12, 34, 56, 255],      // opaque: unchanged
         [255, 0, 0, 0],         // transparent: black
     ];
-    ::image::RgbaImage::from_fn(4, 1, |x, _| ::image::Rgba(pixels_in[x as usize]))
+    crate::tooling::test_png::RgbaImage::from_fn(4, 1, |x, _| pixels_in[x as usize])
         .save(&path).unwrap();
     let px = fit_backdrop(&path, (4, 1)).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -56,7 +56,7 @@ fn each_window_takes_its_tab_opt_in_and_titlebar_inset() {
     }
     let window = |tab: bool, borderless: bool| {
         let spec = WindowSpec::new("w", AppSpec::new("W", (300.0, 100.0), || (), view)).tab_visits_controls(tab);
-        let spec = WindowSpec { options: crate::WindowOptions { borderless, ..Default::default() }, ..spec };
+        let spec = WindowSpec { options: { let mut __o: crate::WindowOptions = Default::default(); __o.borderless = borderless; __o }, ..spec };
         let mut w = Window::new(spec, None, &Args::default(), true, true, 1.0);
         let rt = w.rt_mut::<()>();
         rt.frame(0.0);
@@ -113,7 +113,7 @@ impl Member for Fake {
     fn render(&mut self, _: &Gpu, _: &Slot, _: (u32, u32), _: f64, _: f64, _: Instant) -> Result<(), String> { Ok(()) }
     fn flush_interaction(&mut self) {}
     fn backdrop_dark(&self) -> Option<bool> { None }
-    fn tree(&self, _: f64) -> serde_json::Value { serde_json::Value::Null }
+    fn tree(&self, _: f64) -> rune_json::Value { rune_json::Value::Null }
     fn trace(&mut self, _: &mut Trace, _: f64, _: f64) {}
     fn summary(&mut self, _: &rune_gpu::Device) -> Option<String> { None }
 }
@@ -257,7 +257,7 @@ fn virtual_desktop_window_scales_input_by_zoom_and_releases_keys_on_hide() {
 #[test]
 fn uniform_layout_matches_wgsl() {
     use std::mem::{offset_of, size_of};
-    use rune_gpu::wgsl::{parse_and_validate, struct_layout};
+    use rune_wgsl::{parse_and_validate, struct_layout};
     use super::composite::{SHADER, Uniform};
 
     let module = parse_and_validate(SHADER).unwrap_or_else(|e| panic!("virtual_desktop: {e}"));
@@ -280,6 +280,74 @@ fn uniform_layout_matches_wgsl() {
     for (member, &(field, offset)) in layout.fields.iter().zip(expected) {
         assert_eq!(member.name.as_str(), field, "W.{field} name");
         assert_eq!(member.offset as usize, offset, "W.{field} offset");
+    }
+}
+
+/// Guards against #8972 / #8770 regressing untyped `vec2` literals in `composite::SHADER`
+/// from `int2` back to `float2` when lowering WGSL to MSL.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn composite_shader_lowers_to_msl_with_integer_vectors() {
+    use rune_wgsl::{MslOptions, msl::emit_msl, parse_and_validate};
+    use super::composite::SHADER;
+
+    let module = parse_and_validate(SHADER).unwrap_or_else(|e| panic!("virtual_desktop: {e}"));
+    let msl = emit_msl(&module, &MslOptions::default())
+        .unwrap_or_else(|e| panic!("virtual_desktop: emit_msl failed: {e}"));
+    for expected in [
+        "(q >= int2(0))",
+        "blur(p.xy, int2(1, 0),",
+        "blur(p.xy, int2(0, 1),",
+    ] {
+        assert!(msl.source.contains(expected), "missing `{expected}` in MSL:\n{}", msl.source);
+    }
+    assert!(!msl.source.contains("q >= float2(0)"), "MSL:\n{}", msl.source);
+    assert!(!msl.source.contains("blur(p.xy, float2("), "MSL:\n{}", msl.source);
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let has_metal = Command::new("xcrun")
+            .args(["-sdk", "macosx", "metal", "--version"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if has_metal {
+            let out_air = std::env::temp_dir()
+                .join(format!("rune_virtual_desktop_composite_{}.air", std::process::id()));
+            let mut child = Command::new("xcrun")
+                .args([
+                    "-sdk",
+                    "macosx",
+                    "metal",
+                    "-x",
+                    "metal",
+                    "-std=metal3.0",
+                    "-Wno-unused-variable",
+                    "-c",
+                    "-",
+                    "-o",
+                ])
+                .arg(&out_air)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn xcrun metal");
+            child.stdin.take().unwrap().write_all(msl.source.as_bytes()).unwrap();
+            let out = child.wait_with_output().expect("wait xcrun metal");
+            drop(std::fs::remove_file(&out_air));
+            assert!(
+                out.status.success(),
+                "virtual_desktop: xcrun metal failed:\n{}{}\n--- MSL ---\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout),
+                msl.source,
+            );
+        }
     }
 }
 
@@ -321,7 +389,7 @@ fn bottom_anchored_fit_content_height_keeps_bottom_edge_fixed_across_spring_and_
             .child(el().key("query").size(100.0, 50.0))
     }
     let app = App::new(AppSpec::new("launcher", (400.0, 300.0), || 1usize, view))
-        .window_options(WindowOptions { position: Some((200, 700)), ..Default::default() })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((200, 700)); __o })
         .fit_content_height()
         .resize_anchor(ResizeAnchor::Bottom);
     let mut w = Window::new(WindowSpec::from_app("launcher", app), None, &Args::default(), true, true, 1.0);
@@ -370,7 +438,7 @@ fn virtual_desktop_window_applies_size_limits_before_resize_and_persists_across_
     spec.min_size = Some((420.0, 560.0));
     let app = App::new(spec)
         .keep_running()
-        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() });
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((100, 100)); __o });
     let mut w = Window::new(WindowSpec::from_app("device", app), Some(handle.clone()), &Args::default(), true, true, 1.0);
     let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
     w.start(&desktop);
@@ -512,7 +580,7 @@ fn virtual_desktop_reports_frames_to_on_frame_encoded() {
     let dir = std::env::temp_dir().join(format!("rune-desktop-encoded-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(64, 64, ::image::Rgba([64, 64, 64, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(64, 64, [64, 64, 64, 255]).save(&backdrop).unwrap();
     let snap = dir.join("out.png");
     let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = seen.clone();
@@ -541,7 +609,7 @@ fn virtual_desktop_validates_crops_and_runs_dynamic_window_on_ready() {
     let dir = std::env::temp_dir().join(format!("rune-desktop-parity-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(64, 64, ::image::Rgba([40, 40, 40, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(64, 64, [40, 40, 40, 255]).save(&backdrop).unwrap();
 
     // 1. Out-of-bounds `--crop` in `--desktop` returns a clear validation error instead of empty tiles.
     let strip_out = dir.join("strip.png");
@@ -699,7 +767,7 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
     let render_case = |name: &str, size: (u32, u32), bg: [u8; 3], wins: Vec<crate::WindowSpec<crate::Color>>| {
         let backdrop = dir.join(format!("{name}-bg.png"));
         let snap = dir.join(format!("{name}-out.png"));
-        ::image::RgbaImage::from_pixel(size.0, size.1, ::image::Rgba([bg[0], bg[1], bg[2], 255]))
+        crate::tooling::test_png::RgbaImage::from_pixel(size.0, size.1, [bg[0], bg[1], bg[2], 255])
             .save(&backdrop)
             .unwrap();
         let args = [
@@ -714,7 +782,7 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
         )
         .unwrap()
         .expect("desktop run returns headless report");
-        ::image::open(&snap).unwrap().into_rgba8()
+        crate::tooling::test_png::open(&snap).unwrap()
     };
     let assert_close = |actual: [u8; 4], expected: [u8; 4], tol: i32, label: &str| {
         for ch in 0..4 {
@@ -812,7 +880,7 @@ fn virtual_desktop_window_opacity_spring_binding_and_zero_hit_passthrough() {
             crate::AppSpec::new(key, (200.0, 200.0), || (), |_, _| crate::el()),
         );
         let spec = crate::WindowSpec {
-            options: crate::WindowOptions { position: Some((0, 0)), ..Default::default() },
+            options: { let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((0, 0)); __o },
             ..spec
         };
         let mut w = Window::new(spec, Some(handle.clone()), &args, false, false, 1.0);

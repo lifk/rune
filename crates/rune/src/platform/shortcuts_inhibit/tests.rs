@@ -441,6 +441,7 @@ fn cx_shortcuts_inhibit_status_invalidates_only_reading_views_memos_and_regions(
                 ShortcutsInhibitStatus::Active => "active",
                 ShortcutsInhibitStatus::PermissionRequired => "permission",
                 ShortcutsInhibitStatus::Unsupported => "unsupported",
+                _ => "other",
             };
             text(label)
         });
@@ -455,6 +456,7 @@ fn cx_shortcuts_inhibit_status_invalidates_only_reading_views_memos_and_regions(
                 ShortcutsInhibitStatus::PermissionRequired => "r-permission",
                 ShortcutsInhibitStatus::Unsupported => "r-unsupported",
                 ShortcutsInhibitStatus::Inactive => "r-inactive",
+                _ => "r-other",
             };
             col().child(el().key(key).size(20.0, 20.0))
         });
@@ -509,19 +511,19 @@ fn web_platform_event_parses_and_applies_shortcuts_inhibit_status() {
     };
 
     assert_eq!(
-        parse_shortcuts_inhibit_status(&serde_json::json!({ "status": "active" })),
+        parse_shortcuts_inhibit_status(&rune_json::json!({ "status": "active" })),
         ShortcutsInhibitStatus::Active
     );
     assert_eq!(
-        parse_shortcuts_inhibit_status(&serde_json::json!({ "status": "permission_required" })),
+        parse_shortcuts_inhibit_status(&rune_json::json!({ "status": "permission_required" })),
         ShortcutsInhibitStatus::PermissionRequired
     );
     assert_eq!(
-        parse_shortcuts_inhibit_status(&serde_json::json!({ "status": "unsupported" })),
+        parse_shortcuts_inhibit_status(&rune_json::json!({ "status": "unsupported" })),
         ShortcutsInhibitStatus::Unsupported
     );
     assert_eq!(
-        parse_shortcuts_inhibit_status(&serde_json::json!({ "status": "inactive" })),
+        parse_shortcuts_inhibit_status(&rune_json::json!({ "status": "inactive" })),
         ShortcutsInhibitStatus::Inactive
     );
 
@@ -530,10 +532,10 @@ fn web_platform_event_parses_and_applies_shortcuts_inhibit_status() {
         el()
     }, (100.0, 100.0), Env::default());
     rt.frame(0.0);
-    assert!(apply_shortcuts_inhibit(rt.core_mut(), &serde_json::json!({ "status": "active" })));
+    assert!(apply_shortcuts_inhibit(rt.core_mut(), &rune_json::json!({ "status": "active" })));
     assert_eq!(rt.shortcuts_inhibit_status(), ShortcutsInhibitStatus::Active);
-    assert!(!apply_shortcuts_inhibit(rt.core_mut(), &serde_json::json!({ "status": "active" })));
-    assert!(apply_shortcuts_inhibit(rt.core_mut(), &serde_json::json!({ "status": "unsupported" })));
+    assert!(!apply_shortcuts_inhibit(rt.core_mut(), &rune_json::json!({ "status": "active" })));
+    assert!(apply_shortcuts_inhibit(rt.core_mut(), &rune_json::json!({ "status": "unsupported" })));
     assert_eq!(rt.shortcuts_inhibit_status(), ShortcutsInhibitStatus::Unsupported);
 }
 
@@ -588,12 +590,12 @@ fn terminal_gpu_loss_and_disconnect_release_held_inhibition_immediately() {
     assert_eq!(s.status(), ShortcutsInhibitStatus::Inactive);
 
     // Verify Host::enter_terminal_loss and events/window/mod.rs both release shortcuts_inhibit.
-    let gpu_loss_src = include_str!("../../window/host/gpu_loss.rs");
+    let gpu_loss_src = include_str!("../../../../rune-host/src/window/host/gpu_loss.rs");
     assert!(
         gpu_loss_src.contains("self.release_shortcuts_inhibit();"),
         "enter_terminal_loss must release shortcut inhibition immediately"
     );
-    let win_events_src = include_str!("../../window/host/events/window/mod.rs");
+    let win_events_src = include_str!("../../../../rune-host/src/window/host/events/window/mod.rs");
     assert!(
         win_events_src.contains("self.release_shortcuts_inhibit();"),
         "latched GPU-loss window events must defensively release shortcut inhibition on blur/hide/0x0"

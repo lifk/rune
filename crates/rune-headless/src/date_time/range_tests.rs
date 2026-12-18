@@ -21,14 +21,14 @@ fn find_el<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
         .unwrap_or_else(|| panic!("missing element keyed {key:?}"))
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if node["key"] == key {
         return Some(node);
     }
     node["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -99,6 +99,51 @@ fn date_range_normalizes_order_and_classifies_roles() {
     assert!(RangeRole::Single.is_start());
     assert!(RangeRole::Single.is_end());
     assert_eq!(single.role(d(2026, 4, 14)), RangeRole::None);
+}
+
+#[test]
+fn set_selected_clears_hovered_preview() {
+    let mut range = CalendarRangeState::default();
+    range.start_anchor(d(2026, 4, 10));
+    range.set_hovered(Some(d(2026, 4, 15)));
+    assert_eq!(range.hovered(), Some(d(2026, 4, 15)));
+    assert_eq!(range.preview_range(), Some(DateRange::new(d(2026, 4, 10), d(2026, 4, 15))));
+
+    let replaced = DateRange::new(d(2026, 4, 18), d(2026, 4, 22));
+    range.set_selected(Some(replaced));
+    assert_eq!(range.selected(), Some(replaced));
+    assert_eq!(range.anchor(), None);
+    assert_eq!(range.preview_focus(), None);
+    assert_eq!(range.hovered(), None);
+    assert_eq!(range.preview_range(), None);
+
+    // Clearing selection also drops a stray hover target when no anchor is active.
+    range.set_hovered(Some(d(2026, 4, 19)));
+    range.set_selected(None);
+    assert_eq!(range.selected(), None);
+    assert_eq!(range.anchor(), None);
+    assert_eq!(range.preview_focus(), None);
+    assert_eq!(range.hovered(), None);
+    assert_eq!(range.preview_range(), None);
+
+    let mut st = DatePickerState::for_month_range(2026, 4);
+    let anchor: Vec<_> = st
+        .step(DatePickerEvent::Select(d(2026, 4, 10)), Weekday::Sunday, None, None)
+        .into_iter()
+        .collect();
+    assert_eq!(anchor, vec![DatePickerEffect::RangeAnchor(d(2026, 4, 10))]);
+    assert!(
+        st.step(DatePickerEvent::CellHovered(d(2026, 4, 15)), Weekday::Sunday, None, None)
+            .is_empty()
+    );
+    assert_eq!(st.range_state().hovered(), Some(d(2026, 4, 15)));
+
+    st.set_selected_range(Some(replaced));
+    assert_eq!(st.selected_range(), Some(replaced));
+    assert_eq!(st.range_anchor(), None);
+    assert_eq!(st.range_state().hovered(), None);
+    assert_eq!(st.range_state().preview_focus(), None);
+    assert_eq!(st.preview_range(), None);
 }
 
 #[test]

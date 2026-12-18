@@ -145,9 +145,20 @@ fn write_mock_signer(dir: &Path, log_path: &Path) -> String {
         "set \"LOG=%~1\"\r\n",
         "set \"TARGET=%~2\"\r\n",
         ">>\"%LOG%\" echo %TARGET%^|%RUNE_SIGN_TARGET%\r\n",
-        "if /I not \"%TARGET:~-10%\"==\"-setup.exe\" (\r\n",
-        "  <nul set /p \"=SIGNED-INNER-STAGE1\">>\"%TARGET%\"\r\n",
-        ")\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        "if /I \"%TARGET:~-10%\"==\"-setup.exe\" exit /b 0\r\n",
+        "set \"BEFORE=\"\r\n",
+        "for %%I in (\"%TARGET%\") do set \"BEFORE=%%~zI\"\r\n",
+        "if not defined BEFORE exit /b 1\r\n",
+        "<nul set /p \"=SIGNED-INNER-STAGE1\">>\"%TARGET%\"\r\n",
+        "set \"AFTER=\"\r\n",
+        "for %%I in (\"%TARGET%\") do set \"AFTER=%%~zI\"\r\n",
+        "if not defined AFTER exit /b 1\r\n",
+        "set /a \"DELTA=AFTER-BEFORE\"\r\n",
+        // `set /p` reading from `nul` leaves `ERRORLEVEL=1` at EOF even after writing its prompt,
+        // so verify the exact 19-byte append instead of masking write failures unconditionally.
+        "if not \"%DELTA%\"==\"19\" exit /b 1\r\n",
+        "exit /b 0\r\n",
     );
     fs::write(&script, body).expect("write windows mock signer");
     format!("\"{}\" \"{}\" {{file}}", script.display(), log_path.display())
@@ -214,7 +225,11 @@ fn cli_parses_win_setup_format_shortcut_basename_and_target_keys() {
     );
     assert_eq!(
         BundleFormat::AppImage.target_key(BundleArch::X86_64).as_deref(),
-        Some("linux-x86_64")
+        Some("linux-x64-appimage")
+    );
+    assert_eq!(
+        BundleFormat::AppImage.target_key(BundleArch::Aarch64).as_deref(),
+        Some("linux-arm64-appimage")
     );
     assert_eq!(BundleFormat::WinDir.target_key(BundleArch::X86_64), None);
     assert_eq!(BundleFormat::App.target_key(BundleArch::Aarch64), None);
@@ -316,10 +331,10 @@ shortcut_basename = "Orbit From Cargo"
             ingested.targets[0].checksum.to_hex(),
             art.sha256.as_deref().unwrap()
         );
-        let receipt_json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&rpath).unwrap()).unwrap();
-        let art_obj = receipt_json["artifacts"][0].as_object().expect("artifact object");
-        assert!(!art_obj.contains_key("update_target"));
+        let receipt_json =
+            rune_json::parse_owned(&fs::read_to_string(&rpath).unwrap()).unwrap();
+        let art_obj = receipt_json.get("artifacts").and_then(|v| v.index(0)).expect("artifact object");
+        assert!(art_obj.is_object() && art_obj.get("update_target").is_none());
 
         // Verify unsigned overlay layout, 8-byte alignment, footer magic, SetupMeta, and ZIP contents.
         let setup_bytes = fs::read(&art.path).unwrap();
@@ -341,25 +356,21 @@ shortcut_basename = "Orbit From Cargo"
             (unsigned_launcher_len + 7) & !7,
             "pre-existing WIN_CERTIFICATE must be stripped from launcher base before overlay"
         );
-        assert_eq!(parsed.meta["name"].as_str(), Some("Orbit Studio"));
-        assert_eq!(parsed.meta["shortcut_basename"].as_str(), Some("Orbit Studio"));
-        assert_eq!(parsed.meta["app_id"].as_str(), Some("com.acme.orbit"));
-        assert_eq!(parsed.meta["version"].as_str(), Some("2.4.0"));
-        assert_eq!(parsed.meta["exe"].as_str(), Some("orbit.exe"));
-        assert_eq!(parsed.meta["publisher"].as_str(), Some("Acme Corp"));
-        assert_eq!(parsed.meta["scheme"].as_str(), Some("orbit"));
-        assert_eq!(parsed.meta["extra_schemes"], serde_json::json!(["orbit-beta"]));
-        assert_eq!(parsed.meta["payload_format"].as_str(), Some("zip"));
-        assert_eq!(parsed.meta["file_types"][0]["ext"].as_str(), Some("orb"));
-        assert_eq!(
-            parsed.meta["file_types"][0]["mime"].as_str(),
-            Some("application/x-orbit")
-        );
-        assert_eq!(
-            parsed.meta["file_types"][0]["prog_id"].as_str(),
-            Some("com.acme.orbit.doc")
-        );
-        assert_eq!(parsed.meta["file_types"][0]["role"].as_str(), Some("Editor"));
+        let meta_str = |k: &str| parsed.meta.get(k).and_then(rune_json::Value::as_str);
+        assert_eq!(meta_str("name"), Some("Orbit Studio"));
+        assert_eq!(meta_str("shortcut_basename"), Some("Orbit Studio"));
+        assert_eq!(meta_str("app_id"), Some("com.acme.orbit"));
+        assert_eq!(meta_str("version"), Some("2.4.0"));
+        assert_eq!(meta_str("exe"), Some("orbit.exe"));
+        assert_eq!(meta_str("publisher"), Some("Acme Corp"));
+        assert_eq!(meta_str("scheme"), Some("orbit"));
+        assert_eq!(parsed.meta.get("extra_schemes"), Some(&crate::json::json!(["orbit-beta"])));
+        assert_eq!(meta_str("payload_format"), Some("zip"));
+        let ft0 = parsed.meta.get("file_types").and_then(|v| v.index(0)).expect("file_types[0]");
+        assert_eq!(ft0.get("ext").and_then(rune_json::Value::as_str), Some("orb"));
+        assert_eq!(ft0.get("mime").and_then(rune_json::Value::as_str), Some("application/x-orbit"));
+        assert_eq!(ft0.get("prog_id").and_then(rune_json::Value::as_str), Some("com.acme.orbit.doc"));
+        assert_eq!(ft0.get("role").and_then(rune_json::Value::as_str), Some("Editor"));
 
         let payload_slice = &setup_bytes[parsed.footer.payload_offset as usize
             ..(parsed.footer.payload_offset + parsed.footer.payload_len) as usize];
@@ -733,8 +744,11 @@ fn mock_signer_executes_two_stage_signing_order_on_simulated_linux_host() {
 #[test]
 fn win_setup_enforces_updater_zip_entry_and_byte_limits() {
     // Boundary pass: exact entry count, exact 1 GiB single entry, and exact 2 GiB total.
-    let at_entry_limit: Vec<(&str, u64)> = vec![("a.bin", 1); MAX_SETUP_ZIP_ENTRIES];
-    assert!(validate_setup_archive_limits(at_entry_limit).is_ok());
+    let names: Vec<String> = (0..=MAX_SETUP_ZIP_ENTRIES).map(|i| format!("f{i}.bin")).collect();
+    assert!(
+        validate_setup_archive_limits(names[..MAX_SETUP_ZIP_ENTRIES].iter().map(|s| (s.as_str(), 1)))
+            .is_ok()
+    );
     assert!(
         validate_setup_archive_limits([
             ("part1.bin", MAX_SETUP_ZIP_ENTRY_BYTES),
@@ -744,8 +758,7 @@ fn win_setup_enforces_updater_zip_entry_and_byte_limits() {
     );
 
     // Over 32,768 entries fails clearly.
-    let over_entries: Vec<(&str, u64)> = vec![("a.bin", 1); MAX_SETUP_ZIP_ENTRIES + 1];
-    let err = validate_setup_archive_limits(over_entries).unwrap_err();
+    let err = validate_setup_archive_limits(names.iter().map(|s| (s.as_str(), 1))).unwrap_err();
     assert!(err.message.contains("32768"), "unexpected error: {}", err.message);
 
     // Over 1 GiB single entry fails clearly.
@@ -874,4 +887,85 @@ sign_identity = "Developer ID Application: Acme (TEAM123)"
     )
     .unwrap();
     assert!(resolve_windows_sign_method(&require_sign_cfg).is_err());
+}
+
+#[test]
+fn pe_layout_counts_section_headers_and_rejects_overlap_and_truncation() {
+    let section_count: usize = 3;
+    let section_bytes = section_count * 40;
+    for pe32_plus in [false, true] {
+        let opt_end = (0x80 + 24 + if pe32_plus { 240 } else { 224 }) as u64;
+        let mut pe = make_minimal_pe(pe32_plus, section_bytes + 64, true);
+        pe[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+
+        let (layout, file_len) =
+            parse_pe_layout_reader(&mut Cursor::new(pe.as_slice())).expect("parse PE with sections");
+        assert_eq!(layout.headers_end, opt_end + section_bytes as u64);
+        assert_eq!(file_len, pe.len() as u64);
+
+        let mut bad_cert = pe.clone();
+        let sec_off = layout.security_dir_offset.expect("security dir slot") as usize;
+        bad_cert[sec_off..sec_off + 4].copy_from_slice(&((opt_end + 40) as u32).to_le_bytes());
+        bad_cert[sec_off + 4..sec_off + 8].copy_from_slice(&16u32.to_le_bytes());
+        let cert_err = strip_pe_cert_table(&mut bad_cert).unwrap_err();
+        assert!(cert_err.message.contains("overlaps PE headers"), "got: {}", cert_err.message);
+
+        let mut bad_overlay = pe.clone();
+        let mut footer = append_setup_overlay(&mut bad_overlay, b"PK\x05\x06", b"{}").unwrap();
+        footer.payload_offset = opt_end;
+        let fstart = bad_overlay.len() - OVERLAY_FOOTER_SIZE;
+        bad_overlay[fstart..].copy_from_slice(&footer.to_bytes());
+        let overlay_err = read_setup_overlay(&bad_overlay).unwrap_err();
+        assert!(overlay_err.message.contains("overlap PE headers"), "got: {}", overlay_err.message);
+
+        let mut exact = make_minimal_pe(pe32_plus, section_bytes, false);
+        exact[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+        let (exact_layout, exact_len) =
+            parse_pe_layout_reader(&mut Cursor::new(exact.as_slice())).expect("exact EOF sections");
+        assert_eq!(exact_layout.headers_end, exact_len);
+
+        let mut truncated = make_minimal_pe(pe32_plus, section_bytes - 1, false);
+        truncated[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+        let trunc_err = parse_pe_layout_reader(&mut Cursor::new(truncated.as_slice())).unwrap_err();
+        assert_eq!(trunc_err.message, "PE section table extends past EOF");
+    }
+}
+
+#[test]
+fn win_setup_rejects_invalid_windows_paths_and_case_folded_collisions() {
+    let valid = [
+        "app.exe", "Sub/a.txt", "SUB/b.txt", "sub2/a.txt", ".hidden", "com10.bin", "console.txt",
+        "caf\u{00e9}.txt", "\u{0130}.txt", "i\u{0307}.txt", "\u{00df}.txt", "ss.txt",
+    ];
+    assert!(validate_setup_archive_limits(valid.into_iter().map(|p| (p, 1))).is_ok());
+
+    let bad = [
+        "", "/", "/a", "a/", "a//b", ".", "..", "a/./b", "a/../b", "a\0b", "a\nb", "a\x1fb",
+        "a\x7fb", "a\u{0085}b", "a\\b", "C:/a", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b",
+        "a|b", "a.", "a ", "dir./a", "dir /a", "CON", "prn.txt", "AUX", "nul.dat", "conin$",
+        "ConOut$.log", "con .txt", "nul   .tar.gz", "COM0", "com9.dll", "lpt0", "LPT9",
+        "com\u{00b9}", "LPT\u{00b2}.txt", "lpt\u{00b3} .bin", "dir/con .txt",
+    ];
+    for p in bad {
+        assert!(validate_setup_archive_limits([(p, 1)]).is_err(), "expected rejection for {p:?}");
+    }
+
+    let collisions = [
+        ("a.txt", "a.txt"),
+        ("Assets/Logo.png", "assets/logo.png"),
+        ("Caf\u{00e9}.dll", "CAF\u{00c9}.dll"),
+        ("dir/\u{00e4}.bin", "DIR/\u{00c4}.bin"),
+        ("\u{03a9}.dat", "\u{03c9}.dat"),
+        ("sub", "sub/a.txt"),
+        ("sub/a.txt", "sub"),
+        ("Sub", "SUB/a.txt"),
+        ("CAF\u{00c9}", "caf\u{00e9}/a.txt"),
+        ("a/b/c.txt", "A/B"),
+    ];
+    for (a, b) in collisions {
+        assert!(
+            validate_setup_archive_limits([(a, 1), (b, 1)]).is_err(),
+            "expected collision for {a:?} vs {b:?}"
+        );
+    }
 }

@@ -1,5 +1,5 @@
 //! Authenticode-safe `RNWINSETUP_V1` PE overlay format, reader/writer, PE certificate-table
-//! stripper, and strict archive extractor (`.zip` via `miniz_oxide`, plus `.tar.zst` when
+//! stripper, and strict archive extractor (`.zip` via `rune_deflate`, plus `.tar.zst` when
 //! `feature = "tar-zst"` is enabled).
 //!
 //! Compiles cross-OS on all desktop targets so bundlers (`rune bundle --format win-setup`) and
@@ -27,8 +27,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 use super::product::{ProductSpec, WinFileAssoc};
 
@@ -54,6 +53,7 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const PE32_MAGIC: u16 = 0x010B;
 const PE32_PLUS_MAGIC: u16 = 0x020B;
 const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
+const IMAGE_SIZEOF_SECTION_HEADER: u64 = 40;
 
 /// Parsed PE32/PE32+ security directory and checksum header locations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,16 +133,26 @@ pub fn parse_pe_layout_reader<R: Read + Seek>(reader: &mut R) -> Result<(PeLayou
     if &pe_coff[0..4] != b"PE\0\0" {
         return Err("missing PE signature".to_owned());
     }
+    let num_sections = u64::from(u16::from_le_bytes([pe_coff[6], pe_coff[7]]));
     let opt_size = u64::from(u16::from_le_bytes([pe_coff[20], pe_coff[21]]));
     if opt_size < 96 {
         return Err(format!("PE optional header too small ({opt_size} bytes)"));
     }
     let opt_start = coff_end;
-    let headers_end = opt_start
+    let opt_end = opt_start
         .checked_add(opt_size)
         .ok_or_else(|| "PE optional header size overflow".to_owned())?;
-    if headers_end > file_len {
+    if opt_end > file_len {
         return Err("PE optional header extends past EOF".to_owned());
+    }
+    let section_table_bytes = num_sections
+        .checked_mul(IMAGE_SIZEOF_SECTION_HEADER)
+        .ok_or_else(|| "PE section table size overflow".to_owned())?;
+    let headers_end = opt_end
+        .checked_add(section_table_bytes)
+        .ok_or_else(|| "PE section table offset overflow".to_owned())?;
+    if headers_end > file_len {
+        return Err("PE section table extends past EOF".to_owned());
     }
     // Cap optional header read at 4 KiB (standard PE32+ is 240 bytes).
     let read_len = usize::try_from(opt_size.min(4096)).unwrap_or(4096);
@@ -287,52 +297,44 @@ impl OverlayFooter {
 
 /// JSON metadata embedded inside an `RNWINSETUP_V1` PE overlay carrying product identity,
 /// URL protocol schemes, and file-type associations.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SetupMeta {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcut_basename: Option<String>,
-    #[serde(default)]
     pub folder: String,
     pub app_id: String,
-    #[serde(default)]
     pub family_prefix: String,
-    #[serde(default)]
     pub family_ids: Vec<String>,
-    #[serde(default)]
     pub scheme: String,
-    #[serde(default)]
     pub extra_schemes: Vec<String>,
-    #[serde(default)]
     pub file_types: Vec<WinFileAssoc>,
     pub version: String,
     pub exe: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_dll: Option<String>,
-    #[serde(default)]
     pub app: String,
-    #[serde(default)]
     pub artifact: String,
-    #[serde(default)]
     pub feed_channel: String,
-    #[serde(default)]
     pub build_channel: String,
-    #[serde(default)]
     pub publisher: String,
-    #[serde(default)]
     pub homepage: String,
-    #[serde(default)]
     pub notification_icon: String,
-    #[serde(default)]
     pub accepted_artifacts: Vec<String>,
-    #[serde(default)]
     pub allowed_existing_exes: Vec<String>,
     /// Optional payload archive format hint (`"zip"` or `"tar.zst"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_format: Option<String>,
 }
 
 impl SetupMeta {
+    /// Serializes this metadata record to compact UTF-8 JSON.
+    pub fn to_json_string(&self) -> Result<String, String> {
+        crate::json::to_string(self)
+    }
+
+    /// Parses a [`SetupMeta`] record from a UTF-8 JSON string.
+    pub fn from_json_str(json: &str) -> Result<Self, String> {
+        crate::json::from_str(json)
+    }
+
     /// Captures all serializable fields from a [`ProductSpec`].
     pub fn from_product(spec: &ProductSpec) -> Self {
         Self {
@@ -477,7 +479,7 @@ pub fn append_overlay(
     }
     strip_pe_cert_table(pe_bytes)?;
     let meta_bytes =
-        serde_json::to_vec(meta).map_err(|e| format!("serializing SetupMeta JSON: {e}"))?;
+        crate::json::to_vec(meta).map_err(|e| format!("serializing SetupMeta JSON: {e}"))?;
     if meta_bytes.is_empty() || meta_bytes.len() as u64 > MAX_SETUP_META_BYTES {
         return Err(format!(
             "SetupMeta JSON length {} out of bounds (1..={MAX_SETUP_META_BYTES})",
@@ -490,7 +492,7 @@ pub fn append_overlay(
     let payload_len = payload.len() as u64;
     let mut hasher = Sha256::new();
     hasher.update(payload);
-    let payload_sha256: [u8; 32] = hasher.finalize().into();
+    let payload_sha256: [u8; 32] = hasher.finalize();
     pe_bytes.extend_from_slice(payload);
 
     pad_to_8(pe_bytes);
@@ -562,7 +564,7 @@ pub fn read_overlay<R: Read + Seek>(reader: &mut R) -> Result<Option<OverlayInfo
         .read_exact(&mut meta_buf)
         .map_err(|e| format!("reading SetupMeta: {e}"))?;
     let meta: SetupMeta =
-        serde_json::from_slice(&meta_buf).map_err(|e| format!("invalid SetupMeta JSON: {e}"))?;
+        crate::json::from_slice(&meta_buf).map_err(|e| format!("invalid SetupMeta JSON: {e}"))?;
 
     let actual_sha = hash_range(reader, footer.payload_offset, footer.payload_len)?;
     if actual_sha != footer.payload_sha256 {
@@ -641,7 +643,7 @@ fn hash_range<R: Read + Seek>(reader: &mut R, offset: u64, len: u64) -> Result<[
         hasher.update(&buf[..n]);
         remaining -= n as u64;
     }
-    Ok(hasher.finalize().into())
+    Ok(hasher.finalize())
 }
 
 /// Extracts the verified payload from an `RNWINSETUP_V1` overlay into `dest_dir`, refusing path
@@ -665,11 +667,39 @@ pub fn extract_overlay_payload<R: Read + Seek>(
         .map_err(|e| format!("reading overlay payload: {e}"))?;
     let mut hasher = Sha256::new();
     hasher.update(&payload);
-    let actual: [u8; 32] = hasher.finalize().into();
+    let actual: [u8; 32] = hasher.finalize();
     if actual != info.footer.payload_sha256 {
         return Err("setup overlay payload SHA-256 mismatch during extraction".to_owned());
     }
     extract_archive_bytes(&payload, dest_dir)
+}
+
+fn read_bounded_archive_bytes<R: Read>(
+    reader: R,
+    known_len: Option<u64>,
+    max_bytes: u64,
+    archive_path: &Path,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = known_len.filter(|&len| len > max_bytes) {
+        return Err(format!(
+            "archive {} ({len} bytes) exceeds maximum archive size ({max_bytes} bytes)",
+            archive_path.display()
+        ));
+    }
+    let cap = usize::try_from(known_len.unwrap_or(0).min(max_bytes).min(64 * 1024))
+        .unwrap_or(64 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading {}: {e}", archive_path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "archive {} exceeds maximum archive size ({max_bytes} bytes)",
+            archive_path.display()
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Extracts a `.zip` (or `.tar.zst` when `feature = "tar-zst"` is enabled) archive file into
@@ -677,18 +707,18 @@ pub fn extract_overlay_payload<R: Read + Seek>(
 pub fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let mut file =
         File::open(archive_path).map_err(|e| format!("opening {}: {e}", archive_path.display()))?;
+    let known_len = file
+        .metadata()
+        .ok()
+        .and_then(|m| m.is_file().then_some(m.len()));
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)
-        .map_err(|e| format!("reading archive header {}: {e}", archive_path.display()))?;
-    if magic == ZSTD_MAGIC {
+    if file.read_exact(&mut magic).is_ok() && magic == ZSTD_MAGIC {
         drop(file);
         return extract_tar_zst_file(archive_path, dest_dir);
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("rewinding {}: {e}", archive_path.display()))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("reading {}: {e}", archive_path.display()))?;
+    let bytes = read_bounded_archive_bytes(file, known_len, MAX_ZIP_TOTAL_BYTES, archive_path)?;
     extract_zip_bytes(&bytes, dest_dir)
 }
 

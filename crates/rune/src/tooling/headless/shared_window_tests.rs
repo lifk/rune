@@ -8,9 +8,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use rune_json::Value;
 
-use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::runtime::{Env, Runtime, SharedState};
 use crate::{
     App, AppSpec, Color, Cx, El, Key, KeyEvent, Mods, SharedWindowSpec, Spring, TextEdit, TextStyle,
     Tx, WindowHandle, WindowOptions, WindowSpec, col, el, text, text_input,
@@ -277,12 +278,12 @@ fn shared_window_startup_syncs_mutations_both_ways_in_headless() {
     assert_eq!(seen_main.load(Ordering::Relaxed), 11, "main rebuilt and saw inspector's mutation");
     assert_eq!(seen_insp.load(Ordering::Relaxed), 11, "inspector saw both mutations");
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (140, 90), "snap uses inspector's own viewport size");
     let px = img.get_pixel(70, 45).0;
     assert!(px[2] > 245 && px[0] < 10 && px[1] < 10, "inspector shows BLUE after mutations: {px:?}");
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Inspector Panel");
     let keys: Vec<&str> = tree_json["elements"]
         .as_array()
@@ -401,11 +402,11 @@ fn shared_window_runtime_open_via_tx_close_and_reopen_in_headless() {
         "inspector observed live updates across open, close, and reopen: {insp_counts:?}"
     );
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     let px = img.get_pixel(140, 100).0;
     assert!(px[1] > 245 && px[0] < 10 && px[2] < 10, "main rendered GREEN for count 23: {px:?}");
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     let keys: Vec<&str> = tree_json["elements"]
         .as_array()
         .unwrap()
@@ -452,12 +453,12 @@ fn shared_window_app_handle_open_and_update_syncs_peers() {
     ];
     app.args(args.map(String::from)).try_run().unwrap();
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (100, 60));
     let px = img.get_pixel(50, 30).0;
     assert!(px[0] > 245 && px[1] > 245 && px[2] < 10, "inspector shows YELLOW after handle.update: {px:?}");
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Handle Inspector");
     let keys: Vec<&str> = tree_json["elements"]
         .as_array()
@@ -479,7 +480,7 @@ fn shared_window_virtual_desktop_syncs_and_closes_cleanly() {
     let script = dir.join("script.json");
     let snap = dir.join("desktop.png");
 
-    let img = ::image::RgbaImage::from_pixel(400, 200, ::image::Rgba([0, 0, 0, 255]));
+    let img = crate::tooling::test_png::RgbaImage::from_pixel(400, 200, [0, 0, 0, 255]);
     img.save(&backdrop).unwrap();
 
     std::fs::write(&script, r#"[
@@ -515,17 +516,9 @@ fn shared_window_virtual_desktop_syncs_and_closes_cleanly() {
     }
 
     let spec = AppSpec::new("Main", (120.0, 100.0), State::default, view_a);
-    let mut app = App::new(spec).window_options(WindowOptions {
-        borderless: true,
-        position: Some((20, 40)),
-        ..Default::default()
-    });
+    let mut app = App::new(spec).window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((20, 40)); __o });
     let _b = app.shared_window(
-        SharedWindowSpec::new("inspector", "Inspector", (120.0, 100.0), view_b).options(WindowOptions {
-            borderless: true,
-            position: Some((220, 40)),
-            ..Default::default()
-        }),
+        SharedWindowSpec::new("inspector", "Inspector", (120.0, 100.0), view_b).options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((220, 40)); __o }),
     );
 
     let args = [
@@ -537,7 +530,7 @@ fn shared_window_virtual_desktop_syncs_and_closes_cleanly() {
     ];
     app.args(args.map(String::from)).try_run().unwrap();
 
-    let out = ::image::open(&snap).unwrap().into_rgba8();
+    let out = crate::tooling::test_png::open(&snap).unwrap();
     let px_a = out.get_pixel(80, 90).0;
     let px_b = out.get_pixel(280, 90).0;
     assert!(px_a[2] > 240 && px_a[0] < 15 && px_a[1] < 15, "Window A reflects Window B's mutation: {px_a:?}");
@@ -890,7 +883,7 @@ fn shared_window_headless_primary_and_runtime_opened_windows_see_distinct_window
     assert_eq!(*log.close_requests.lock().unwrap(), vec![Some("panel-a".into())]);
     assert_eq!(*log.closes.lock().unwrap(), vec![Some("panel-a".into())]);
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     let keys: Vec<&str> = tree_json["elements"]
         .as_array()
         .unwrap()

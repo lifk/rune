@@ -241,7 +241,7 @@ fn wayland_stale_rects_stay_inline_up_to_cap_and_fall_back_to_all_past_cap() {
 
 #[test]
 fn wayland_shm_format_selects_argb8888_for_alpha_and_xrgb8888_for_opaque() {
-    use wayland_client::protocol::wl_shm::Format;
+    use rune_wayland::protocol::wl_shm::Format;
     assert_eq!(super::super::wayland::shm_format(true), Format::Argb8888);
     assert_eq!(super::super::wayland::shm_format(false), Format::Xrgb8888);
 }
@@ -273,8 +273,8 @@ fn wayland_pool_layout_rejects_sizes_exceeding_i32_max_before_mmap() {
 #[test]
 fn wayland_present_returns_false_on_fatal_flush_or_backend_error() {
     use std::io::{Error, ErrorKind};
-    use wayland_backend::client::WaylandError;
-    use wayland_backend::protocol::ProtocolError;
+    use rune_wayland::backend::WaylandError;
+    use rune_wayland::backend::ProtocolError;
     use super::super::wayland::finish_present;
 
     let broken_pipe = WaylandError::Io(Error::new(ErrorKind::BrokenPipe, "compositor gone"));
@@ -309,7 +309,7 @@ fn wayland_present_returns_false_on_fatal_flush_or_backend_error() {
     assert_eq!(slots.pick(), Some((2, Fill::All { from: 1 })));
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[test]
 fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
     use super::super::x11::{PixmapFormat, VisualFormat, VisualInfo, match_visual};
@@ -353,7 +353,7 @@ fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
     );
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[test]
 fn x11_frame_buffer_length_is_checked_and_capped() {
     use super::super::x11::{MAX_FRAME_BYTES, frame_len};
@@ -371,7 +371,7 @@ fn x11_frame_buffer_length_is_checked_and_capped() {
     assert_eq!(frame_len((u32::MAX, 1)), None);
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[test]
 fn x11_strip_scratch_reuses_allocation_and_shrinks_oversized_spikes_after_quiet_frames() {
     use super::super::x11::{STRIP_RETAIN_BYTES, STRIP_SHRINK_QUIET_FRAMES, StripScratch};

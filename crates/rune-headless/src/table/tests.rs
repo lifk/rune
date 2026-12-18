@@ -11,7 +11,7 @@ use rune::{
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, k: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == k {
         return Some(v);
     }
@@ -216,7 +216,7 @@ fn headless_virtualized_table_builder_default_and_explicit_growth() {
     }
 }
 
-fn has_a11y_state(v: &serde_json::Value, state: &str) -> bool {
+fn has_a11y_state(v: &rune::rune_json::Value, state: &str) -> bool {
     v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -799,8 +799,9 @@ fn multi_select_row_clicks_support_shift_cmd_shift_and_default_ids() {
     rt_mut.frame(0.0);
     click_row(&mut rt_mut, "multi-row-r1", plain);
     let (x4, y4) = center_of(&rt_mut, "multi-row-r4");
-    rt_mut.update(|a, _| a.rows.reverse());
     rt_mut.physical_input(PhysicalInput::Modifiers(shift));
+    rt_mut.frame(0.016);
+    rt_mut.update(|a, _| a.rows.reverse());
     rt_mut.pointer_move(x4, y4);
     rt_mut.pointer_down(x4, y4);
     rt_mut.pointer_up(x4, y4);
@@ -811,10 +812,13 @@ fn multi_select_row_clicks_support_shift_cmd_shift_and_default_ids() {
 
     // After reverse, r1 sits at rendered index 4 and r0 at rendered index 5; truncating live
     // rows to 2 before the queued Shift-click fires must not panic out of bounds.
+    rt_mut.settle_all();
+    rt_mut.frame(0.0);
     click_row(&mut rt_mut, "multi-row-r1", plain);
     let (x0, y0) = center_of(&rt_mut, "multi-row-r0");
-    rt_mut.update(|a, _| a.rows.truncate(2));
     rt_mut.physical_input(PhysicalInput::Modifiers(shift));
+    rt_mut.frame(0.016);
+    rt_mut.update(|a, _| a.rows.truncate(2));
     rt_mut.pointer_move(x0, y0);
     rt_mut.pointer_down(x0, y0);
     rt_mut.pointer_up(x0, y0);

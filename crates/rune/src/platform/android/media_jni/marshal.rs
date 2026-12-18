@@ -4,10 +4,10 @@
 
 use std::ptr;
 
-use jni_sys::{
+use rune_core::android_ffi::{
     JNI_FALSE, JNIEnv, jbyte, jbyteArray, jclass, jlong, jlongArray, jobject, jobjectArray, jsize,
 };
-use rune_media::video::android_bridge::{
+use rune_media_av::video::android_bridge::{
     AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus, check_plane_bounds,
     color_info_from_media_format, validate_frame_dimensions,
 };

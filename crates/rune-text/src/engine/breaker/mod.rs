@@ -6,9 +6,10 @@
 
 pub mod align;
 pub mod glyph_masks;
+pub(crate) mod splice;
 mod step;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use super::spans::{SPAN_FLAG_VA_BOTTOM, SPAN_FLAG_VA_TOP};
 use super::{Alignment, AlignmentOptions, BidiLevel, BreakReason, InlineBoxKind};
 
 pub use align::{FitLine, TotalFitConfig};
+pub(crate) use glyph_masks::InlineGlyphStorage;
 pub use glyph_masks::{
     BrokenGlyph, BrokenRunMeta, LARGE_BROKEN_GLYPH_ID, MASK_COLOR, MASK_EMPTY, MASK_PLACED,
     MASK_UNKNOWN, MAX_INLINE_GLYPHS, MaskEpochStamp, PackedMask,
@@ -264,24 +266,23 @@ pub struct BrokenParagraph {
     pub line_extras: Vec<LineExtra>,
     /// Lossless overflow table for lines with `>= u16::MAX` visual items `(line_idx, item_len)`.
     pub large_line_item_lens: Vec<(u32, u32)>,
-    /// Per-line `(glyph_start, glyph_end)` ranges into `broken_glyphs` / `glyph_masks`.
-    pub line_glyph_ranges: Vec<(u32, u32)>,
-    /// Per-run emission metadata (`16 B` each, referencing `shaped.runs` directly).
-    pub broken_runs: Vec<BrokenRunMeta>,
-    /// Inline `16 B` glyph pen records populated during `rebreak_inner` (`<= 32,768` glyphs).
-    pub broken_glyphs: Vec<BrokenGlyph>,
-    /// Inline `8 B` `Cell<PackedMask>` atlas-mask slots 1:1 with `broken_glyphs`.
-    pub glyph_masks: Vec<Cell<PackedMask>>,
-    /// Sparse `(glyph_idx, full_id)` overflow table for glyph IDs `>= u16::MAX`.
-    pub large_broken_glyph_ids: Vec<(u32, u32)>,
+    /// Lazily populated inline glyph-emission geometry and `Cell<PackedMask>` slots (`<= 32,768` glyphs).
+    pub(crate) inline_glyphs: RefCell<InlineGlyphStorage>,
     /// `104 B` `Cell<MaskEpochStamp>` validating `glyph_masks` across owner/atlas/color/scale changes.
     pub mask_stamp: Cell<MaskEpochStamp>,
     /// Inline monotonic `LayoutId` (`0` when unstamped), replacing `LayoutIds` address hashing.
     pub(crate) layout_id: Cell<u64>,
+    /// Stamped `shape_key` from `TextSystem::layouts` (`0` when unstamped or uncached).
+    pub(crate) cache_shape_key: Cell<u64>,
+    /// Stamped lookup key in `TextSystem::layouts` (`0` when unstamped or uncached).
+    pub(crate) cache_key: Cell<u64>,
     pub width: f32,
     pub full_width: f32,
     pub height: f32,
+    pub(crate) height_f64: f64,
     pub alignment: Alignment,
+    /// `true` when built for `Keep::Secret` or `TextInput::redacted`; never pooled or parked.
+    pub(crate) redacted: Cell<bool>,
     pub max_width: Option<f32>,
 }
 
@@ -295,18 +296,18 @@ impl Clone for BrokenParagraph {
             glyph_slices: self.glyph_slices.clone(),
             line_extras: self.line_extras.clone(),
             large_line_item_lens: self.large_line_item_lens.clone(),
-            line_glyph_ranges: self.line_glyph_ranges.clone(),
-            broken_runs: self.broken_runs.clone(),
-            broken_glyphs: self.broken_glyphs.clone(),
-            glyph_masks: self.glyph_masks.clone(),
-            large_broken_glyph_ids: self.large_broken_glyph_ids.clone(),
+            inline_glyphs: RefCell::new(self.inline_glyphs.borrow().clone()),
             mask_stamp: Cell::new(self.mask_stamp.get()),
             // A cloned paragraph is a distinct instance; never inherit the source's LayoutId.
             layout_id: Cell::new(0),
+            cache_shape_key: Cell::new(0),
+            cache_key: Cell::new(0),
             width: self.width,
             full_width: self.full_width,
             height: self.height,
+            height_f64: self.height_f64,
             alignment: self.alignment,
+            redacted: Cell::new(self.redacted.get()),
             max_width: self.max_width,
         }
     }
@@ -350,6 +351,8 @@ impl BrokenParagraph {
         constraint_for: Option<F>,
     ) {
         self.layout_id.set(0);
+        self.cache_shape_key.set(0);
+        self.cache_key.set(0);
         self.shaped = shaped;
         self.lines.clear();
         self.line_byte_ranges.clear();
@@ -361,11 +364,12 @@ impl BrokenParagraph {
             &self.shaped, params, scratch, &mut self.lines, &mut self.line_byte_ranges,
             &mut self.items, &mut self.glyph_slices, &mut self.line_extras,
             &mut self.large_line_item_lens, &mut self.width, &mut self.full_width,
-            &mut self.height, constraint_for,
+            &mut self.height_f64, constraint_for,
         );
+        self.height = self.height_f64 as f32;
         self.alignment = params.alignment;
         self.max_width = params.max_width;
-        self.populate_inline_glyphs(&mut scratch.inline_bytes);
+        self.invalidate_inline_glyphs();
     }
 }
 
@@ -395,6 +399,7 @@ struct LineSink<'a> {
     line_extras: &'a mut Vec<LineExtra>,
     large_line_item_lens: &'a mut Vec<(u32, u32)>,
     line_y: f64,
+    height_f64: f64,
     gap_cursor: usize,
     line_gaps: &'a [(usize, f64)],
     isolate_cursor: align::IsolateCursor,
@@ -446,7 +451,12 @@ impl<'a> LineSink<'a> {
         }
         let has_text = lo_byte != u32::MAX;
         let is_last_commit = matches!(reason, BreakReason::None);
-        let line_range = if !has_text { (self.shaped.text_len, self.shaped.text_len) } else { (lo_byte, hi_byte) };
+        let line_range = if !has_text {
+            let anchor = self.line_byte_ranges.last().map_or(0, |&(_, e)| e);
+            (anchor, anchor)
+        } else {
+            (lo_byte, hi_byte)
+        };
         let para_level = self.shaped.paragraph_level_at_byte(line_range.0);
 
         // Apply line-local UAX #9 Rule L1 BEFORE hanging whitespace & L2 visual reorder.
@@ -620,6 +630,7 @@ impl<'a> LineSink<'a> {
         let content_top = baseline - if invisible { 0.0 } else { cur.content_over };
         let content_bottom = baseline + if invisible { 0.0 } else { cur.content_under };
         self.line_y += f64::from(line_height);
+        self.height_f64 += f64::from(line_height);
 
         let mut rec = LineRecord::new(vis_start, vis_len, reason, top, baseline, bottom, cur.x);
         let inline_max = line_x + align_override.unwrap_or(line_max);
@@ -643,6 +654,7 @@ impl<'a> LineSink<'a> {
         }
         if let Some(&(_, gap)) = self.line_gaps.get(self.gap_cursor).filter(|&&(li, _)| li == line_idx) {
             self.line_y += gap;
+            self.height_f64 += gap;
         }
         *start_cluster = cur.cluster_idx;
         *start_item = cur.item_idx;

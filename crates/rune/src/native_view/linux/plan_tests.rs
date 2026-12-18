@@ -25,25 +25,25 @@ fn make_draw(
     inert: bool,
     occluders: Vec<Occluder>,
 ) -> NativeViewDraw {
-    NativeViewDraw {
-        id: NodeId(1),
-        view_id: slot.id(),
+    NativeViewDraw::from_parts(
+        NodeId(1),
+        slot.id(),
         rect,
         clip,
         radius,
-        continuous: false,
-        opacity: 1.0,
-        placement: crate::NativeViewPlacement::Above,
+        false,
+        1.0,
+        crate::NativeViewPlacement::Above,
         inert,
-        ignores_invert_colors: true,
+        true,
         occluders,
-        weak: slot.downgrade(),
-        punch_at: None,
-    }
+        slot.downgrade(),
+        None,
+    )
 }
 
 fn occ(rect: [f32; 4]) -> Occluder {
-    Occluder { rect, radii: [0.0; 4], alpha: 1.0, color: None }
+    Occluder::from_parts(rect, [0.0; 4], 1.0, None)
 }
 
 fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {

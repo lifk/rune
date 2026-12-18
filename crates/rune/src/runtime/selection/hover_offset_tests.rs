@@ -48,10 +48,10 @@ fn glyph_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize) -
         .next()
         .unwrap_or_else(|| panic!("no box for {start}..{end} on {key:?}"));
     [
-        ox + bb.x0 as f32 / px - scroll_x,
-        oy + bb.y0 as f32 / px,
-        ox + bb.x1 as f32 / px - scroll_x,
-        oy + bb.y1 as f32 / px,
+        ox + bb.x0 / px - scroll_x,
+        oy + bb.y0 / px,
+        ox + bb.x1 / px - scroll_x,
+        oy + bb.y1 / px,
     ]
 }
 
@@ -190,11 +190,14 @@ fn hover_offset_zero_redraw_in_whitespace_intra_glyph_and_trailing_half_never_sn
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.input_events, [Some(8)]);
 
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.edit.set_selection(0, 0);
-        s.edit.ime(&Ime::Preedit("xyz".into(), Some((3, 3)), Vec::new()));
+        tx.focus("field", false);
     });
+    rt.frame(1.0 / 60.0);
+    rt.ime(Ime::Preedit("xyz".into(), Some((3, 3)), Vec::new()));
     settle(&mut rt);
+    assert!(rt.state.edit.preedit().is_some());
     assert_eq!(rt.state.input_events.last(), Some(&None), "IME preedit clears hover offset to None");
 
     // 6. Elided text: glyph before ellipsis reports exact byte; ellipsis itself reports None.

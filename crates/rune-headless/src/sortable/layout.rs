@@ -201,7 +201,15 @@ pub(super) fn any_dragged_in_locked_group(
 }
 
 #[inline]
+fn rect_is_finite(rect: [f32; 4]) -> bool {
+    rect.iter().all(|v| v.is_finite())
+}
+
+#[inline]
 fn rect_contains(rect: [f32; 4], pt: [f32; 2]) -> bool {
+    if !pt[0].is_finite() || !pt[1].is_finite() || !rect_is_finite(rect) {
+        return false;
+    }
     let w = rect[2].max(0.0);
     let h = rect[3].max(0.0);
     w > 0.0
@@ -214,6 +222,9 @@ fn rect_contains(rect: [f32; 4], pt: [f32; 2]) -> bool {
 
 #[inline]
 fn rect_distance_sq(rect: [f32; 4], pt: [f32; 2]) -> f32 {
+    if !pt[0].is_finite() || !pt[1].is_finite() || !rect_is_finite(rect) {
+        return f32::INFINITY;
+    }
     let w = rect[2].max(0.0);
     let h = rect[3].max(0.0);
     let dx = if pt[0] < rect[0] {
@@ -270,6 +281,10 @@ fn resolve_items_in_group(
     let mut remaining_seen = 0usize;
     for it in &group_items {
         let dragged = is_dragged(&it.id);
+        if !rect_is_finite(it.rect) {
+            if !dragged { remaining_seen += 1; }
+            continue;
+        }
         let (start, len) = axis.rect_span(it.rect);
         let end = start + len;
 
@@ -334,8 +349,14 @@ pub fn resolve_sortable_target_in_groups(
         let mut best_group: Option<&Option<String>> = None;
         let mut best_cross_dist = f32::INFINITY;
         let p_cross = axis.cross(pointer);
+        if !p_cross.is_finite() {
+            return None;
+        }
 
         for it in items {
+            if !rect_is_finite(it.rect) {
+                continue;
+            }
             let (c_start, c_len) = match axis {
                 SortableAxis::Vertical => (it.rect[0], it.rect[2].max(0.0)),
                 SortableAxis::Horizontal => (it.rect[1], it.rect[3].max(0.0)),
@@ -515,44 +536,67 @@ pub fn step_keyboard_in_groups(
         return None;
     }
 
-    let mut slots = Vec::new();
+    let slot_span = |g: &SortableGroupBounds| -> (bool, u128) {
+        let is_origin = origin_group == Some(g.id.as_str());
+        if g.collapsed && !is_origin {
+            (true, 1)
+        } else if is_origin {
+            (false, g.item_count as u128)
+        } else {
+            (false, g.item_count as u128 + 1)
+        }
+    };
+
+    let mut total_slots: u128 = 0;
+    let mut current_pos: Option<u128> = None;
     for g in groups {
         if g.locked {
             continue;
         }
-        let is_origin = origin_group == Some(g.id.as_str());
-        if g.collapsed && !is_origin {
-            slots.push(SortableTarget::header(g.id.clone(), g.item_count));
+        let (is_header, count) = slot_span(g);
+        if current_pos.is_none() && current_group == Some(g.id.as_str()) {
+            let local = if is_header {
+                (current_index == g.item_count).then_some(0)
+            } else {
+                let idx = current_index as u128;
+                (idx < count).then_some(idx)
+            };
+            if let Some(local) = local {
+                current_pos = Some(total_slots.saturating_add(local));
+            }
+        }
+        total_slots = total_slots.saturating_add(count);
+    }
+
+    let pos = current_pos?;
+    let last_slot = total_slots.checked_sub(1)?;
+    let next_pos = if delta == isize::MIN {
+        0
+    } else if delta == isize::MAX {
+        last_slot
+    } else if delta < 0 {
+        pos.saturating_sub(delta.unsigned_abs() as u128)
+    } else {
+        pos.saturating_add(delta.unsigned_abs() as u128).min(last_slot)
+    };
+
+    let mut cursor: u128 = 0;
+    for g in groups {
+        if g.locked {
             continue;
         }
-        if is_origin {
-            if g.item_count == 0 {
-                continue;
-            }
-            for idx in 0..g.item_count {
-                slots.push(SortableTarget::gap(Some(g.id.clone()), idx));
-            }
-        } else {
-            for idx in 0..=g.item_count {
-                slots.push(SortableTarget::gap(Some(g.id.clone()), idx));
-            }
+        let (is_header, count) = slot_span(g);
+        let end = cursor.saturating_add(count);
+        if next_pos < end {
+            return Some(if is_header {
+                SortableTarget::header(g.id.clone(), g.item_count)
+            } else {
+                SortableTarget::gap(Some(g.id.clone()), (next_pos - cursor) as usize)
+            });
         }
+        cursor = end;
     }
-
-    if slots.is_empty() {
-        return None;
-    }
-
-    let pos = slots
-        .iter()
-        .position(|s| s.group.as_deref() == current_group && s.index == current_index)?;
-
-    let next_pos = if delta < 0 {
-        pos.saturating_sub(delta.unsigned_abs())
-    } else {
-        pos.saturating_add(delta as usize).min(slots.len() - 1)
-    };
-    slots.into_iter().nth(next_pos)
+    None
 }
 
 /// Applies a single-item move from `from` to post-removal index `to`.

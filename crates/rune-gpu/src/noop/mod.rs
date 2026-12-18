@@ -11,6 +11,7 @@
 pub mod command;
 pub mod dispatch;
 pub mod resources;
+mod texture;
 
 use core::fmt;
 use core::future::{Ready, ready};
@@ -23,7 +24,7 @@ use crate::error_hub::{ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, BufferAddress, BufferDescriptor, BufferSize,
     CommandEncoderDescriptor, CreateSurfaceError, DeviceDescriptor, DeviceKey, DeviceType,
-    DisplayHdrInfo, DownlevelCapabilities, ErrorFilter, ExternalTextureDescriptor, Extent3d,
+    DisplayHdrInfo, ErrorFilter, ExternalTextureDescriptor, Extent3d,
     Features, InstanceDescriptor, InternalCounters, Label, Limits, MAXIMUM_SUBGROUP_MAX_SIZE,
     MINIMUM_SUBGROUP_MIN_SIZE, NoopBackendOptions, PipelineCacheDescriptor, PollError, PollStatus,
     PollType, PresentationTimestamp, QuerySetDescriptor, RequestAdapterError,
@@ -81,26 +82,47 @@ pub(crate) struct NoopDeviceInner {
     pub(crate) adapter_info: AdapterInfo,
     pub(crate) counters: NoopCounters,
     next_encoder_id: AtomicU64,
+    submit_lock: Mutex<()>,
+    next_submission: AtomicU64,
     last_submission: AtomicU64,
-    pending_callbacks: Mutex<VecDeque<PendingCallback>>,
+    pending_callbacks: Mutex<VecDeque<(u64, PendingCallback)>>,
 }
 
 impl NoopDeviceInner {
-    pub(crate) fn enqueue_callback(&self, cb: PendingCallback) {
-        self.pending_callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(cb);
+    pub(crate) fn current_submission(&self) -> u64 {
+        self.last_submission.load(Ordering::Acquire)
     }
 
-    fn drain_callbacks(&self) {
-        let drained: Vec<PendingCallback> = {
+    pub(crate) fn enqueue_callback(&self, cb: PendingCallback) {
+        self.enqueue_callback_at(self.current_submission(), cb);
+    }
+
+    pub(crate) fn enqueue_callback_at(&self, at: u64, cb: PendingCallback) {
+        let mut guard = self
+            .pending_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.back().is_some_and(|(last, _)| *last > at) {
+            let pos = guard.iter().rposition(|(stamp, _)| *stamp <= at).map_or(0, |i| i + 1);
+            guard.insert(pos, (at, cb));
+        } else {
+            guard.push_back((at, cb));
+        }
+    }
+
+    fn drain_callbacks_through(&self, target: u64) {
+        let mut drained = Vec::new();
+        {
             let mut guard = self
                 .pending_callbacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.drain(..).collect()
-        };
+            while guard.front().is_some_and(|(at, _)| *at <= target) {
+                if let Some((_, cb)) = guard.pop_front() {
+                    drained.push(cb);
+                }
+            }
+        }
         for cb in drained {
             match cb {
                 PendingCallback::Map(f) | PendingCallback::WorkDone(f) => f(),
@@ -138,7 +160,7 @@ impl NoopInstance {
         let enabled = if cfg!(feature = "test-gpu-noop") {
             desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         } else {
-            cfg!(direct_noop) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
+            cfg!(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android"))))) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         };
         Self {
             id: DeviceKey::next(),
@@ -236,7 +258,6 @@ impl NoopAdapter {
     #[must_use] pub fn get_info(&self) -> AdapterInfo { self.info.clone() }
     #[must_use] pub fn features(&self) -> Features { self.features }
     #[must_use] pub fn limits(&self) -> Limits { self.limits.clone() }
-    #[must_use] pub fn get_downlevel_capabilities(&self) -> DownlevelCapabilities { DownlevelCapabilities::default() }
     #[must_use] pub fn is_surface_supported(&self, _surface: &NoopSurface<'_>) -> bool { false }
     #[must_use] pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
         format.guaranteed_format_features(self.features)
@@ -257,6 +278,8 @@ impl NoopAdapter {
             adapter_info: self.info.clone(),
             counters: NoopCounters::default(),
             next_encoder_id: AtomicU64::new(1),
+            submit_lock: Mutex::new(()),
+            next_submission: AtomicU64::new(0),
             last_submission: AtomicU64::new(0),
             pending_callbacks: Mutex::new(VecDeque::new()),
         });
@@ -329,11 +352,19 @@ impl NoopDevice {
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
         self.inner.hub.fire_pending_destroy_on_poll();
-        self.inner.drain_callbacks();
-        Ok(match poll_type {
-            PollType::Wait { .. } => PollStatus::WaitSucceeded,
-            PollType::Poll => PollStatus::QueueEmpty,
-        })
+        let last = self.inner.last_submission.load(Ordering::Acquire);
+        let (target, status) = match poll_type {
+            PollType::Wait { submission_index: Some(idx), .. } => {
+                if idx.index > last {
+                    return Err(PollError::WrongSubmissionIndex(idx.index, last));
+                }
+                (idx.index, PollStatus::WaitSucceeded)
+            }
+            PollType::Wait { submission_index: None, .. } => (last, PollStatus::WaitSucceeded),
+            PollType::Poll => (last, PollStatus::QueueEmpty),
+        };
+        self.inner.drain_callbacks_through(target);
+        Ok(status)
     }
 
     #[must_use]
@@ -460,6 +491,9 @@ impl NoopQueue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<NoopQueueWriteBufferView<'a>> {
+        if !buffer.is_valid() || buffer.inner.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
         let len = usize::try_from(size.get()).ok()?;
         if offset.checked_add(size.get())? > buffer.size() {
             return None;
@@ -469,57 +503,89 @@ impl NoopQueue {
 
     pub fn write_texture(
         &self,
-        _texture: TexelCopyTextureInfo<&NoopTexture>,
-        _data: &[u8],
-        _data_layout: TexelCopyBufferLayout,
-        _size: Extent3d,
+        texture: TexelCopyTextureInfo<&NoopTexture>,
+        data: &[u8],
+        data_layout: TexelCopyBufferLayout,
+        size: Extent3d,
     ) {
+        texture.texture.write_texels(texture.mip_level, texture.origin, data, data_layout, size);
     }
 
     pub fn submit<I: IntoIterator<Item = NoopCommandBuffer>>(
         &self,
         command_buffers: I,
     ) -> SubmissionIndex {
-        for cb in command_buffers {
+        let batch: Vec<NoopCommandBuffer> = command_buffers.into_iter().collect();
+        if batch.is_empty() {
+            return SubmissionIndex::new(self.inner.last_submission.load(Ordering::Acquire));
+        }
+        let submit_guard = self.inner.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = self.inner.next_submission.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut deferred_maps = Vec::new();
+        let mut work_done = Vec::new();
+        let mut deferred_errors = Vec::new();
+        for cb in batch {
             for op in cb.ops {
                 match op {
-                    RecordedOp::CopyBuffer {
-                        src,
-                        src_offset,
-                        dst,
-                        dst_offset,
-                        size,
-                    } => {
+                    RecordedOp::CopyBuffer { src, src_offset, dst, dst_offset, size } => {
+                        if !src.is_valid()
+                            || !dst.is_valid()
+                            || src.inner.destroyed.load(Ordering::Acquire)
+                            || dst.inner.destroyed.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
                         if let (Ok(s), Ok(l)) = (usize::try_from(src_offset), usize::try_from(size)) {
                             let bytes = {
                                 let guard = src.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                                s.checked_add(l)
-                                    .and_then(|end| guard.get(s..end))
-                                    .map(|slice| slice.to_vec())
+                                if src.inner.destroyed.load(Ordering::Acquire) {
+                                    None
+                                } else {
+                                    s.checked_add(l)
+                                        .and_then(|end| guard.get(s..end))
+                                        .map(|slice| slice.to_vec())
+                                }
                             };
                             if let Some(bytes) = bytes {
                                 dst.write_bytes(dst_offset, &bytes);
                             }
                         }
                     }
-                    RecordedOp::ClearBuffer {
-                        buffer,
-                        offset,
-                        size,
-                    } => buffer.clear_bytes(offset, size),
-                    RecordedOp::MapOnSubmit {
-                        buffer,
-                        mode,
-                        range,
-                        callback,
-                    } => buffer.slice(range).map_async(mode, callback),
-                    RecordedOp::WorkDone(cb) => {
-                        self.inner.enqueue_callback(PendingCallback::WorkDone(cb));
+                    RecordedOp::CopyBufferToTexture { src, layout, dst, mip_level, origin, size } => {
+                        if let Err(err) = dst.copy_from_buffer(&src, layout, mip_level, origin, size) {
+                            deferred_errors.push(("copy_buffer_to_texture", err));
+                        }
+                    }
+                    RecordedOp::CopyTextureToBuffer { src, mip_level, origin, dst, layout, size } => {
+                        if let Err(err) = src.copy_to_buffer(mip_level, origin, &dst, layout, size) {
+                            deferred_errors.push(("copy_texture_to_buffer", err));
+                        }
+                    }
+                    RecordedOp::CopyTextureToTexture { src, src_mip, src_origin, dst, dst_mip, dst_origin, size } => {
+                        if let Err(err) = src.copy_to_texture(src_mip, src_origin, &dst, dst_mip, dst_origin, size) {
+                            deferred_errors.push(("copy_texture_to_texture", err));
+                        }
+                    }
+                    RecordedOp::ClearBuffer { buffer, offset, size } => buffer.clear_bytes(offset, size),
+                    RecordedOp::ClearTexture { texture, range } => texture.clear_subresources(&range),
+                    RecordedOp::MapOnSubmit { buffer, mode, range, callback } => {
+                        deferred_maps.push((buffer, mode, range, callback));
                     }
                 }
             }
+            work_done.extend(cb.work_done);
         }
-        let idx = self.inner.last_submission.fetch_add(1, Ordering::AcqRel) + 1;
+        for (buffer, mode, range, callback) in deferred_maps {
+            buffer.slice(range).map_async_at(idx, mode, callback);
+        }
+        for cb in work_done {
+            self.inner.enqueue_callback_at(idx, PendingCallback::WorkDone(cb));
+        }
+        self.inner.last_submission.store(idx, Ordering::Release);
+        drop(submit_guard);
+        for (op, err) in deferred_errors {
+            texture::report_copy_error(&self.inner, op, err);
+        }
         SubmissionIndex::new(idx)
     }
 
@@ -608,6 +674,12 @@ impl NoopSurface<'_> {
             .report_validation("In Surface::configure: noop surface does not support presentation");
     }
 
+    /// No-op for facade parity with `WebGpuSurface::unconfigure`.
+    pub fn unconfigure(&self) {}
+
+    #[must_use]
+    pub const fn take_present_uncommitted(&self) -> bool { false }
+
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
         CurrentSurfaceTexture::Validation
@@ -683,13 +755,14 @@ pub mod exports {
                     usage: descriptor.usage,
                     mapped_at_creation: true,
                 });
+                if !buffer.is_valid() {
+                    return buffer;
+                }
                 if padded > 0 {
-                    let mut view = buffer
-                        .slice(..padded)
-                        .get_mapped_range_mut()
-                        .expect("mapped_at_creation noop buffer must be mappable");
-                    view[..descriptor.contents.len()].copy_from_slice(descriptor.contents);
-                    view[descriptor.contents.len()..].fill(0);
+                    if let Ok(mut view) = buffer.slice(..padded).get_mapped_range_mut() {
+                        view[..descriptor.contents.len()].copy_from_slice(descriptor.contents);
+                        view[descriptor.contents.len()..].fill(0);
+                    }
                 }
                 buffer.unmap();
                 buffer

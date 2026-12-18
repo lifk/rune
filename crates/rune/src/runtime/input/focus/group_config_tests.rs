@@ -172,7 +172,7 @@ fn eager_wrap_override_and_on_focus_group_move_and_handler() {
             grp = grp.focus_group_wrap(w);
         }
         grp = if s.use_handler {
-            grp.on_focus_group_move_handler(|mut state: StateAccess<'_>, mv, _| {
+            grp.on_focus_group_move_handler(|state: StateAccess<'_>, mv, _| {
                 if let Some(s) = state.cast::<State>() {
                     s.moves.push(mv);
                 }
@@ -214,11 +214,11 @@ fn eager_wrap_override_and_on_focus_group_move_and_handler() {
     assert_eq!(
         rt.state.moves,
         vec![
-            FocusGroupMove { index: 0, key: Some("first".into()) },
-            FocusGroupMove { index: 1, key: None },
-            FocusGroupMove { index: 2, key: Some("last".into()) },
-            FocusGroupMove { index: 0, key: Some("first".into()) },
-            FocusGroupMove { index: 2, key: Some("last".into()) },
+            FocusGroupMove::from_parts(0, Some("first".into())),
+            FocusGroupMove::from_parts(1, None),
+            FocusGroupMove::from_parts(2, Some("last".into())),
+            FocusGroupMove::from_parts(0, Some("first".into())),
+            FocusGroupMove::from_parts(2, Some("last".into())),
         ]
     );
 
@@ -240,8 +240,8 @@ fn eager_wrap_override_and_on_focus_group_move_and_handler() {
     assert_eq!(
         rt.state.moves,
         vec![
-            FocusGroupMove { index: 2, key: Some("last".into()) },
-            FocusGroupMove { index: 0, key: Some("first".into()) },
+            FocusGroupMove::from_parts(2, Some("last".into())),
+            FocusGroupMove::from_parts(0, Some("first".into())),
         ]
     );
 }
@@ -315,7 +315,7 @@ fn virtual_focus_group_axis_rtl_wrap_and_move_callbacks() {
             list = list.dir(Direction::Rtl);
         }
         list = if s.use_handler {
-            list.on_focus_group_move_handler(|mut state: StateAccess<'_>, mv, _| {
+            list.on_focus_group_move_handler(|state: StateAccess<'_>, mv, _| {
                 if let Some(s) = state.cast::<VState>() {
                     s.moves.push(mv);
                 }
@@ -361,10 +361,10 @@ fn virtual_focus_group_axis_rtl_wrap_and_move_callbacks() {
     assert_eq!(
         rt.state.moves,
         vec![
-            FocusGroupMove { index: 79, key: Some("row-79".into()) },
-            FocusGroupMove { index: 0, key: Some("row-0".into()) },
-            FocusGroupMove { index: 1, key: Some("row-1".into()) },
-            FocusGroupMove { index: 60, key: Some("row-60".into()) },
+            FocusGroupMove::from_parts(79, Some("row-79".into())),
+            FocusGroupMove::from_parts(0, Some("row-0".into())),
+            FocusGroupMove::from_parts(1, Some("row-1".into())),
+            FocusGroupMove::from_parts(60, Some("row-60".into())),
         ]
     );
 
@@ -376,7 +376,7 @@ fn virtual_focus_group_axis_rtl_wrap_and_move_callbacks() {
     press(&mut rt, Key::End);
     press(&mut rt, Key::Down);
     assert_eq!(rt.presented_focus_key(), Some("row-79"));
-    assert_eq!(rt.state.moves, vec![FocusGroupMove { index: 79, key: Some("row-79".into()) }]);
+    assert_eq!(rt.state.moves, vec![FocusGroupMove::from_parts(79, Some("row-79".into()))]);
 
     // 3. Horizontal + RTL on virtual `listbox`: Left advances, Right retreats, Up/Down pass through unconsumed.
     let mut rt = make(VState::new("listbox", FocusGroupAxis::Horizontal, Some(false), true, false));
@@ -391,8 +391,8 @@ fn virtual_focus_group_axis_rtl_wrap_and_move_callbacks() {
     assert_eq!(
         rt.state.moves,
         vec![
-            FocusGroupMove { index: 1, key: Some("row-1".into()) },
-            FocusGroupMove { index: 0, key: Some("row-0".into()) },
+            FocusGroupMove::from_parts(1, Some("row-1".into())),
+            FocusGroupMove::from_parts(0, Some("row-0".into())),
         ]
     );
 }
@@ -437,7 +437,7 @@ fn on_focus_group_move_honors_live_only_on_eager_and_virtual_groups() {
     let skips_before = eager_rt.frame.live_only_skips;
     press(&mut eager_rt, Key::Down);
     assert_eq!(focused_key(&eager_rt).as_deref(), Some("b"));
-    assert_eq!(eager_rt.state.moves, vec![FocusGroupMove { index: 1, key: Some("b".into()) }]);
+    assert_eq!(eager_rt.state.moves, vec![FocusGroupMove::from_parts(1, Some("b".into()))]);
     assert_eq!(eager_rt.stats.commits, commits_before, "live_only move must skip view commit");
     assert_eq!(eager_rt.frame.live_only_skips, skips_before + 1);
     assert_eq!(eager_rt.state.active.get(), [10.0, 0.0]);
@@ -490,12 +490,19 @@ fn on_focus_group_move_honors_live_only_on_eager_and_virtual_groups() {
     virt_rt.frame(0.0);
     virt_rt.update(|_, tx| tx.focus("r-0", true));
     virt_rt.frame(0.0);
+    for _ in 0..16 {
+        if !virt_rt.core().virtual_window_changed() {
+            break;
+        }
+        virt_rt.frame(1.0 / 60.0);
+    }
+    assert!(!virt_rt.core().virtual_window_changed(), "initial virtual overscan fill must settle");
 
     let commits_before = virt_rt.stats.commits;
     let skips_before = virt_rt.frame.live_only_skips;
     press(&mut virt_rt, Key::Down);
     assert_eq!(virt_rt.presented_focus_key(), Some("r-1"));
-    assert_eq!(virt_rt.state.moves, vec![FocusGroupMove { index: 1, key: Some("r-1".into()) }]);
+    assert_eq!(virt_rt.state.moves, vec![FocusGroupMove::from_parts(1, Some("r-1".into()))]);
     assert_eq!(virt_rt.stats.commits, commits_before, "virtual live_only move must skip view commit");
     assert_eq!(virt_rt.frame.live_only_skips, skips_before + 1);
     assert_eq!(virt_rt.state.active.get(), [10.0, 0.0]);
@@ -652,7 +659,7 @@ fn virtual_type_select_fallback_without_row_labels_reports_logical_index() {
     assert_eq!(rt.presented_focus_key(), Some("row-57"));
     assert_eq!(
         rt.state.moves,
-        vec![FocusGroupMove { index: 57, key: Some("row-57".into()) }]
+        vec![FocusGroupMove::from_parts(57, Some("row-57".into()))]
     );
 }
 

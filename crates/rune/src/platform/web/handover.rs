@@ -39,7 +39,6 @@ impl Browser {
                 gpu::gpu_side(
                     ready,
                     gpu::GpuSideConfig {
-                        canvas: self.window.as_ref().and_then(|w| w.html_canvas()),
                         size: r.size,
                         start_covered: web_math::web_surface_covered(
                             !r.shared.is_visible(),
@@ -451,7 +450,7 @@ impl Browser {
         let probe_target = self.webgpu_probe_target(&window, known_size, srgb_blend);
         let prewarm_effects = self.prewarm_effects;
         let (pending, proxy, shared) = (self.pending.clone(), self.proxy.clone(), self.shared.clone());
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             let result = gpu::gpu(canvas, features, &shared.quitting, reject_software, probe_target).await;
             deliver_gpu(result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, true).await;
         });
@@ -570,7 +569,7 @@ impl Browser {
             self.proxy.clone(),
             self.shared.clone(),
         );
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             match gpu::try_webgpu(&canvas, features, reject_software, probe_target).await {
                 Ok(pair) => deliver_gpu(Ok(pair), canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, true).await,
                 Err(err) => {
@@ -602,7 +601,7 @@ impl Browser {
             self.proxy.clone(),
             self.shared.clone(),
         );
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             let result = match gpu::try_webgl2(&canvas, features, &shared.quitting, reject_software).await {
                 Ok(pair) => Ok(pair),
                 Err(gl_err) => {

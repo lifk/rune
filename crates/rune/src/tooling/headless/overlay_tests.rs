@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::desktop::displays::VirtualDesktop;
-use crate::desktop::DesktopOverlay;
+use crate::desktop::{AnyWindowSpecDesktopExt as _, DesktopOverlay};
 use crate::overlay::headless::{HeadlessOverlayPresence, PresenceEffect, PresenceEvent};
-use crate::tooling::{Args, Kind, try_headless, tree_json_core};
+use crate::tooling::{AnyWindowSpecHeadlessExt as _, Args, Kind, try_headless, tree_json_core};
 use crate::{
     Align, App, AppSpec, Availability, Color, Cx, DisplayTarget, El, KeyPolicy, OverlayInput,
     OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, WindowOptions,
@@ -483,14 +483,14 @@ fn gpu_overlay_snap_transparent_scene_and_trace() {
     );
     try_headless(app, args).unwrap();
 
-    let img = ::image::open(&snap).unwrap().to_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (120, 80));
     let inside = img.get_pixel(25, 25).0;
     let clear = img.get_pixel(100, 60).0;
     assert!(inside[1] > 200 && inside[0] < 30 && inside[3] == 255, "scene green rect: {inside:?}");
     assert_eq!(clear[3], 0, "clear overlay area must stay transparent: {clear:?}");
 
-    let tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
+    let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
     assert!(tree_keys(&tree).contains(&"selection-box".to_owned()));
     let trace = std::fs::read_to_string(&trace_path).unwrap();
     assert!(trace.contains("selection-box"), "trace must record overlay element keys: {trace}");
@@ -506,7 +506,7 @@ fn gpu_desktop_overlay_composites_above_window_and_fades_out() {
     let _turn = crate::tooling::headless_run::test_turn();
     let dir = unique_temp_dir("desktop-fade");
     let bg = dir.join("bg.png");
-    ::image::RgbaImage::from_pixel(100, 100, ::image::Rgba([20, 20, 20, 255])).save(&bg).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(100, 100, [20, 20, 20, 255]).save(&bg).unwrap();
     let out = dir.join("frames");
     std::fs::create_dir_all(&out).unwrap();
 
@@ -523,11 +523,7 @@ fn gpu_desktop_overlay_composites_above_window_and_fades_out() {
             })
     });
     let mut app = App::new(main_tap_spec);
-    app.window_options = WindowOptions {
-        position: Some((0, 0)),
-        borderless: true,
-        ..Default::default()
-    };
+    app.window_options = { let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((0, 0)); __o.borderless = true; __o };
     let overlay = app.overlay(
         OverlaySpec::new("cover", (100.0, 100.0), |_: &(), _| {
             el().key("cover-blue").w_full().h_full().fill(BLUE)
@@ -563,7 +559,7 @@ fn gpu_desktop_overlay_composites_above_window_and_fades_out() {
 
     let px = |frame: usize| -> [u8; 4] {
         let p = out.join(format!("frame_{frame:04}.png"));
-        ::image::open(p).unwrap().to_rgba8().get_pixel(50, 50).0
+        crate::tooling::test_png::open(p).unwrap().get_pixel(50, 50).0
     };
     let f_shown = px(0);
     let f_mid = px(9);   // ~0.10 s into 0.20 s fade (started at frame 3 = 0.05 s)

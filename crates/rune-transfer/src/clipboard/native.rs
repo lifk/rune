@@ -33,7 +33,7 @@ pub fn register_primary_hooks(hooks: PrimarySelectionHooks) {
 
 /// Thin OS primary-selection board used by `rune`'s Linux `rune-primary` worker. Prefers
 /// Wayland data-control (`ext_data_control_v1` / `zwlr_data_control_v1`) and falls back to
-/// Rune's first-party X11 (`x11rb`) selection worker when the `x11` feature is enabled.
+/// Rune's first-party X11 (`libxcb`) selection worker when the `x11` feature is enabled.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub struct PrimaryBoard {
@@ -43,7 +43,7 @@ pub struct PrimaryBoard {
 #[cfg(target_os = "linux")]
 enum PrimaryBoardInner {
     Wayland(super::wayland::Clipboard),
-    #[cfg(x11)]
+    #[cfg(feature = "x11")]
     X11(super::x11::wire::X11Board),
 }
 
@@ -53,7 +53,7 @@ impl PrimaryBoard {
         if let Some(wl) = super::wayland::Clipboard::open() {
             return Some(Self { inner: PrimaryBoardInner::Wayland(wl) });
         }
-        #[cfg(x11)]
+        #[cfg(feature = "x11")]
         if let Some(x11) = super::x11::wire::X11Board::open_primary() {
             return Some(Self { inner: PrimaryBoardInner::X11(x11) });
         }
@@ -63,7 +63,7 @@ impl PrimaryBoard {
     pub fn write(&mut self, text: String) {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.write_primary(text),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => {
                 x11.write_primary_text(text).ok();
             }
@@ -73,7 +73,7 @@ impl PrimaryBoard {
     pub fn read(&mut self) -> Option<String> {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.read_primary(),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => x11.primary_text(),
         }
     }
@@ -81,7 +81,7 @@ impl PrimaryBoard {
     pub fn holds_selection(&self) -> bool {
         match &self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.holds_primary(),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => x11.holds_selection(),
         }
     }
@@ -89,7 +89,7 @@ impl PrimaryBoard {
     pub fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.set_ownership_wake(wake),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => x11.set_ownership_wake(wake),
         }
     }
@@ -97,7 +97,7 @@ impl PrimaryBoard {
     pub fn is_alive(&self) -> bool {
         match &self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.is_alive(),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => x11.is_alive(),
         }
     }
@@ -123,6 +123,40 @@ pub fn send_write(copy: ClipboardWrite, notify: Option<Notify>) {
     global_slot().send_write(copy, notify, revision());
 }
 
+/// Outcome of attempting an iOS main-thread synchronous paste read during UIKit's active
+/// user-initiated paste turn.
+#[cfg(any(target_os = "ios", test))]
+#[doc(hidden)]
+pub enum IosSyncPaste {
+    /// `UIPasteboard` was read synchronously on the calling thread and needs no worker hop.
+    Immediate(Option<ClipboardContent>),
+    /// Request was queued on the clipboard worker (either `Request::ReadPrefetched` for
+    /// `own_pills` reconciliation or FIFO `Request::Read` behind an in-flight write).
+    Queued,
+}
+
+/// Attempts an iOS main-thread synchronous paste read so iOS 16+ preserves user-initiated paste
+/// authorization (`paste:` responder action / Cmd+V) and suppresses the "Allow Paste" alert.
+///
+/// Falls back to queuing standard FIFO `Request::Read` whenever writes are in flight; returns
+/// `Immediate` when the worker is not running (skipping thread spawn for paste-only sessions);
+/// or queues `Request::ReadPrefetched` when the worker is running so `Core` checks `own_pills`
+/// without reading `UIPasteboard` off-thread.
+#[cfg(target_os = "ios")]
+#[doc(hidden)]
+pub fn try_read_ios_paste_sync(
+    purpose: Purpose,
+    reply: mpsc::Sender<Reply>,
+    wake: rune_core::Waker,
+) -> IosSyncPaste {
+    if let Some(slot) = WORKER.get() {
+        slot.try_read_sync_with(purpose, reply, wake, ios::read_paste_sync)
+    } else {
+        let (content, _rev) = ios::read_paste_sync(purpose.forms());
+        IosSyncPaste::Immediate(content)
+    }
+}
+
 /// Notifies the shared clipboard worker that a focused Wayland write ran on winit's connection.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 #[doc(hidden)]
@@ -139,7 +173,7 @@ pub(super) use super::worker::Worker;
 pub(super) use super::worker::WorkerSlot;
 
 static WORKER: OnceLock<WorkerSlot> = OnceLock::new();
-#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")))))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "android"))))]
 #[doc(hidden)]
 pub fn worker_started() -> bool { WORKER.get().is_some_and(WorkerSlot::is_running) }
 
@@ -410,21 +444,24 @@ fn extract_image_rgba<'a>(
 /// to a Mac no one is logged in to), where `+generalPasteboard` returns nil.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(super) fn general_pasteboard() -> Option<objc2::rc::Retained<objc2_app_kit::NSPasteboard>> {
-    use objc2::ClassType;
-    // SAFETY: a class method with no arguments that returns the shared pasteboard or nil.
-    unsafe { objc2::msg_send![objc2_app_kit::NSPasteboard::class(), generalPasteboard] }
+pub(super) fn general_pasteboard() -> Option<rune_objc::Retained<rune_objc::app_kit::NSPasteboard>> {
+    use rune_objc::app_kit::NSPasteboard;
+    use rune_objc::{Retained, class, msg_send};
+    // SAFETY: a class method with no arguments that returns the shared pasteboard (+0) or nil.
+    let raw: *mut NSPasteboard = unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
+    // SAFETY: `raw` is null or a valid `NSPasteboard` instance; retain for owned return.
+    unsafe { Retained::retain_raw(raw) }
 }
 
 #[allow(unsafe_code)]
 pub(super) fn revision() -> Option<u64> {
     #[cfg(target_os = "macos")]
-    { return general_pasteboard().map(|pb| pb.changeCount() as u64); }
+    { return general_pasteboard().map(|pb| pb.change_count() as u64); }
     #[cfg(target_os = "ios")]
     { return ios::revision(); }
     #[cfg(target_os = "windows")]
     // SAFETY: `GetClipboardSequenceNumber` takes no pointers and is safe to call from any thread.
-    { return Some(unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() } as u64); }
+    { return Some(unsafe { rune_win32::Win32::System::DataExchange::GetClipboardSequenceNumber() } as u64); }
     #[cfg(target_os = "android")]
     { return super::android::revision(); }
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]

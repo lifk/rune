@@ -9,9 +9,10 @@
 //! animate: animations up to `threshold` stay eager in memory, while larger ones retain frame 0,
 //! the encoded bytes, and at most two decoded frames driven by the shared `rune-anim` thread.
 //!
-//! When every animated codec feature is disabled (`gif`, `webp`, and `png` on native; `png` and
-//! `web-browser` on `wasm32-unknown-unknown`), the internal multi-frame streaming, timing, and
-//! transport submodules are compiled out and replaced with lightweight uninhabited/stateful stubs.
+//! When the default-on `animated` feature is disabled (in non-test builds) or every animated codec
+//! feature is disabled (`gif`, `webp`, and `png` on native; `png` and `web-browser` on
+//! `wasm32-unknown-unknown`), the internal multi-frame streaming, timing, and transport submodules
+//! are compiled out and replaced with lightweight uninhabited/stateful stubs (`animated/stub.rs`).
 
 use std::sync::Arc;
 #[cfg(all(
@@ -20,7 +21,9 @@ use std::sync::Arc;
 ))]
 use std::sync::Weak;
 
-use super::{Decoded, ImageError, ImageLimits, Mip, MipChain};
+use super::{Decoded, ImageError, ImageLimits, MipChain};
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_imports))]
+use super::Mip;
 
 #[cfg(any(
     feature = "png",

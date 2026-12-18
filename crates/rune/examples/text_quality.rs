@@ -4,10 +4,10 @@ use rune::color::hex;
 use rune::render::{Gpu, Instance, NO_CLIP, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, write_png};
 use rune::text::{ATLAS_SIZE, TextSystem};
 use rune::{Family, TextStyle};
-use serde_json::json;
+use rune_json::{Value, json};
 use std::path::Path;
 
-// Experimental skrifa+zeno oracle, independent of the production atlas/cache. Used only when
+// Experimental rune-font + rune-svg oracle, independent of the production atlas/cache. Used only when
 // OUT FONT FAMILY HINT EMBOLDEN is supplied; HINT is auto/on/off, EMBOLDEN in device px.
 #[allow(clippy::too_many_arguments)]
 fn experimental(
@@ -20,12 +20,15 @@ fn experimental(
     cursor: &mut [u32; 3],
     out: &mut Vec<rune::text::GlyphQuad>,
 ) {
-    use skrifa::MetadataProvider;
-    use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-    use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target};
-    use zeno::{Command, Format, Mask, Origin, Scratch, Stroke, Vector};
+    use rune_font::{
+        F2Dot14, FontRef, GlyphId, GlyphScratch, HintInstance, HintMode, OutlineSink,
+        outline_glyph_hinted,
+    };
+    use rune_svg::aaa::{Mask, Scratch, Style};
+    use rune_svg::path_stroke::Stroke;
+    use rune_svg::{Command, Format, Origin, Vector};
     struct Pen(Vec<Command>);
-    impl OutlinePen for Pen {
+    impl OutlineSink for Pen {
         fn move_to(&mut self, x: f32, y: f32) { self.0.push(Command::MoveTo([x, y].into())); }
         fn line_to(&mut self, x: f32, y: f32) { self.0.push(Command::LineTo([x, y].into())); }
         fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.0.push(Command::QuadTo([cx0, cy0].into(), [x, y].into())); }
@@ -34,6 +37,7 @@ fn experimental(
     }
     atlas.data.resize((ATLAS_SIZE * ATLAS_SIZE) as usize, 0);
     let mut scratch = Scratch::new();
+    let mut glyph_scratch = GlyphScratch::new();
     let do_hint = match hint {
         "on" => true,
         "off" => false,
@@ -46,69 +50,63 @@ fn experimental(
             };
             let run = gr.run();
             let font = run.font();
-            let font = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
-            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(*c)).collect();
-            let outlines = font.outline_glyphs();
-            let hinter = do_hint.then(|| {
-                let opts = HintingOptions {
-                    engine: Engine::AutoFallback,
-                    target: Target::Smooth { mode: SmoothMode::Lcd, symmetric_rendering: true, preserve_linear_metrics: true },
-                };
-                HintingInstance::new(&outlines, Size::new(run.font_size()), LocationRef::new(&coords), opts).ok()
-            }).flatten();
+            let font = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+            let Ok(head) = font.head() else {
+                continue;
+            };
+            let unhinted_scale = run.font_size() / f32::from(head.units_per_em);
+            let coords: Vec<F2Dot14> = run
+                .normalized_coords()
+                .iter()
+                .map(|&c| F2Dot14::from_raw(c))
+                .collect();
+            let hinter = do_hint
+                .then(|| {
+                    HintInstance::new(&font, run.font_size(), &coords, HintMode::AutoFallbackLcd)
+                        .ok()
+                })
+                .flatten();
             let mut rel = gr.offset();
             for g in gr.glyphs() {
                 let x = ((origin[0] + rel + g.x) * 4.0).round() / 4.0;
                 rel += g.advance;
-                let Some(og) = outlines.get(skrifa::GlyphId::new(g.id)) else {
+                let Ok(gid) = u16::try_from(g.id) else {
                     continue;
                 };
+                let gid = GlyphId::new(gid);
                 let mut pen = Pen(Vec::new());
-                let settings = match &hinter {
-                    Some(h) => DrawSettings::hinted(h, false),
-                    None => DrawSettings::unhinted(Size::new(run.font_size()), LocationRef::new(&coords)),
+                let ok = match &hinter {
+                    Some(h) => {
+                        outline_glyph_hinted(&font, h, gid, &mut glyph_scratch, &mut pen).is_ok()
+                    }
+                    None => font
+                        .outline_glyph_scaled(
+                            gid,
+                            &coords,
+                            unhinted_scale,
+                            &mut glyph_scratch,
+                            &mut pen,
+                        )
+                        .is_ok(),
                 };
-                if og.draw(settings, &mut pen).is_err() || pen.0.is_empty() {
+                if !ok || pen.0.is_empty() {
                     continue;
                 }
                 let offset = Vector::new(x.fract() - embolden, -embolden);
                 let mut data = Vec::new();
                 let p = if embolden > 0.0 {
-                    let (mut stroke_data, sp) = Mask::with_scratch(&pen.0[..], &mut scratch)
+                    Mask::with_scratch(&pen.0[..], &mut scratch)
                         .format(Format::Alpha)
                         .origin(Origin::BottomLeft)
-                        .style(Stroke::new(embolden * 2.0))
+                        .style(Style::Embolden(Stroke::new(embolden * 2.0)))
                         .offset(offset)
-                        .render_offset(offset)
-                        .inspect(|_, _, _| {})
-                        .render();
-                    let (fill_data, fp) = Mask::with_scratch(&pen.0[..], &mut scratch)
-                        .format(Format::Alpha)
-                        .origin(Origin::BottomLeft)
-                        .offset(offset)
-                        .render_offset(offset)
-                        .inspect(|_, _, _| {})
-                        .render();
-                    let (dx, dy) = (fp.left - sp.left, sp.top - fp.top);
-                    for r in 0..fp.height as i32 {
-                        for c in 0..fp.width as i32 {
-                            let (tx, ty) = (c + dx, r + dy);
-                            if tx >= 0 && ty >= 0 && tx < sp.width as i32 && ty < sp.height as i32 {
-                                let dst = &mut stroke_data[(ty * sp.width as i32 + tx) as usize];
-                                *dst = (*dst).max(fill_data[(r * fp.width as i32 + c) as usize]);
-                            }
-                        }
-                    }
-                    data = stroke_data;
-                    sp
+                        .render_into_vec(&mut data)
                 } else {
                     Mask::with_scratch(&pen.0[..], &mut scratch)
                         .format(Format::Alpha)
                         .origin(Origin::BottomLeft)
                         .offset(offset)
-                        .render_offset(offset)
-                        .inspect(|fmt, w, h| data.resize(fmt.buffer_size(w, h), 0))
-                        .render_into(&mut data[..], None)
+                        .render_into_vec(&mut data)
                 };
                 if p.width == 0 || p.height == 0 {
                     continue;
@@ -254,7 +252,7 @@ fn main() {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut encoder, &target.view, bg.premul(1.0));
             target.copy(&mut encoder);
-            gpu.queue.submit([encoder.finish()]);
+            renderer.submit(&gpu.queue, encoder);
             let name = format!("{}-{}x", if dark { "dark" } else { "light" }, scale);
             write_png(
                 &out.join(format!("rune-{name}.png")),
@@ -265,21 +263,19 @@ fn main() {
             .unwrap();
             let file = std::fs::File::create(out.join(format!("{name}.json"))).unwrap();
             let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer_pretty(
-                &mut writer,
-                &json!({
-                    "font": std::fs::canonicalize(path).unwrap(),
-                    "family": family,
-                    "scale": scale,
-                    "width": w,
-                    "height": h,
-                    "fg": if dark { 238 } else { 24 },
-                    "bg": if dark { 24 } else { 238 },
-                    "gamma": gamma,
-                    "rows": rows
-                }),
-            )
-            .unwrap();
+            let report = json!({
+                "font": std::fs::canonicalize(path).unwrap().to_str().expect("UTF-8 font path"),
+                "family": family,
+                "scale": scale,
+                "width": w,
+                "height": h,
+                "fg": if dark { 238 } else { 24 },
+                "bg": if dark { 24 } else { 238 },
+                "gamma": gamma,
+                "rows": &rows
+            });
+            let bytes = rune_json::to_vec_pretty(&report).unwrap();
+            std::io::Write::write_all(&mut writer, &bytes).unwrap();
             std::io::Write::flush(&mut writer).unwrap();
         }
         // Raw coverage, independent of gamma/blending, for offline experiments.
@@ -367,7 +363,7 @@ fn main() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &sweep.view, [0.0, 0.0, 0.0, 1.0]);
         sweep.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
+        renderer.submit(&gpu.queue, encoder);
         write_png(
             &out.join(format!("phases-{scale}x.png")),
             sw,
@@ -377,7 +373,8 @@ fn main() {
         .unwrap();
         let file = std::fs::File::create(out.join(format!("phases-{scale}x.json"))).unwrap();
         let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(&mut writer, &frames).unwrap();
+        let bytes = rune_json::to_vec(&Value::Array(frames)).unwrap();
+        std::io::Write::write_all(&mut writer, &bytes).unwrap();
         std::io::Write::flush(&mut writer).unwrap();
     }
 }

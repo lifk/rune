@@ -1,6 +1,10 @@
 //! Strict 0-ULP parity, origin-step preservation, settled-stack fast-out, shifted-sibling
 //! coalescing, and warm zero-allocation tests for `virtual_rows` flings (`#7978`).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::virtual_list::{SCENE_ORIGIN_SPAN, VIRTUAL_REBASE_THRESHOLD};
 use super::{reset_shifted_sibling_bulk_copy_stats, shifted_sibling_bulk_copy_stats};
 use crate::{
@@ -9,7 +13,7 @@ use crate::{
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
-    for _ in 0..40 {
+    for _ in 0..240 {
         if !rt.frame(1.0 / 120.0) {
             break;
         }
@@ -34,13 +38,17 @@ fn list_layout_origin<S: 'static>(rt: &Runtime<S>, list_key: &str) -> f64 {
         .map_or(0.0, |(_, v)| v.layout_origin)
 }
 
-fn list_mounted_rows<S: 'static>(rt: &Runtime<S>, list_key: &str) -> usize {
+fn list_window_range<S: 'static>(rt: &Runtime<S>, list_key: &str) -> std::ops::Range<usize> {
     let suffix = format!("/{list_key}");
     rt.commit
         .virtuals
         .iter()
         .find(|(path, _)| path.as_str() == list_key || path.ends_with(&suffix))
-        .map_or(0, |(_, v)| v.range.len())
+        .map_or(0..0, |(_, v)| v.range.clone())
+}
+
+fn list_mounted_rows<S: 'static>(rt: &Runtime<S>, list_key: &str) -> usize {
+    list_window_range(rt, list_key).len()
 }
 
 fn assert_bit_exact_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
@@ -131,6 +139,7 @@ fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across
         }
 
         let mut prev_origin = list_scene_origin(&copy_rt, "rows");
+        let mut prev_range = list_window_range(&copy_rt, "rows");
         let mut origin_steps = 0usize;
         let mut saw_rebased = false;
 
@@ -143,7 +152,7 @@ fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across
             copy_rt.wheel_event(ev);
             copy_rt.frame(1.0 / 120.0);
             fresh.wheel_event(ev);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
 
             assert_eq!(
@@ -155,29 +164,72 @@ fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across
             assert_bit_exact_parity(&copy_rt, &fresh, &label);
             assert_bit_exact_parity(&verify_rt, &fresh, &format!("{label} (verify)"));
 
+            let now_range = list_window_range(&copy_rt, "rows");
             let now_origin = list_scene_origin(&copy_rt, "rows");
             if now_origin != prev_origin {
                 origin_steps += 1;
                 let copy_hits = copy_rt.core().cache_counts().paint_hits as usize;
                 let verify_hits = verify_rt.core().cache_counts().paint_hits as usize;
                 let total = copy_rt.stats.layout_nodes;
+                // `SelectBudget::Scroll` (`INDEXED_BUDGET = 0.5`, 6 rows/frame vs 9 rows/step) caps
+                // the mounted window at 42 rows (381 nodes), and `shift::plan` only reuses
+                // `Offscreen -> Offscreen` and strictly interior `Visible -> Visible` rows (15 rows
+                // = 135 / 381 on both steady-state and origin-step frames). Match
+                // `shift_virtual_tests.rs`'s non-crossing surviving-row floor so every origin step
+                // still rejects full-window invalidation without demanding reuse of newly mounted
+                // or viewport-crossing rows.
+                let nodes_per_row = 1 + CELLS * 2;
+                let boundary_rows = 2 * ((delta.abs() / ROW_H).ceil() as usize + 1) + 1;
+                let surviving_rows = now_range
+                    .end
+                    .min(prev_range.end)
+                    .saturating_sub(now_range.start.max(prev_range.start));
+                let min_kept = surviving_rows.saturating_sub(boundary_rows) * nodes_per_row;
                 assert!(
-                    copy_hits * 2 >= total,
-                    "{label}: surviving rows must stay kept across SCENE_ORIGIN_SPAN ({prev_origin} -> {now_origin}), got {copy_hits} / {total}"
+                    min_kept > 0 && copy_hits >= min_kept,
+                    "{label}: surviving non-crossing rows must stay kept across SCENE_ORIGIN_SPAN ({prev_origin} -> {now_origin}), got {copy_hits} / {total} (min {min_kept})"
                 );
                 assert!(
-                    verify_hits * 2 >= total,
-                    "{label}: verify mode must keep surviving rows across SCENE_ORIGIN_SPAN ({prev_origin} -> {now_origin}), got {verify_hits} / {total}"
+                    verify_hits >= min_kept,
+                    "{label}: verify mode must keep surviving non-crossing rows across SCENE_ORIGIN_SPAN ({prev_origin} -> {now_origin}), got {verify_hits} / {total} (min {min_kept})"
                 );
             }
             if list_layout_origin(&copy_rt, "rows") >= VIRTUAL_REBASE_THRESHOLD {
                 saw_rebased = true;
             }
-            assert!(
-                copy_rt.paint.inh_cold.len() <= 8,
-                "{label}: inh_cold grew to {} (expected <= 8)",
-                copy_rt.paint.inh_cold.len()
+            // Each visible `.fill(bg)` row intersecting the viewport plus the ±2 px snap margin
+            // (`build.rs`) emits one distinct `snap_parent` `InhCold` (`pixel_snap::frames`).
+            // Bound those entries to the visible+margin window (forbidding duplicates) and keep
+            // all remaining non-`snap_parent` entries—viewport, optional rebased list, and any
+            // cleared-`snap_parent` miss past the 8-entry tail lookup window—within the original
+            // `<= 8` overhead budget.
+            let max_visible_snap_rows = (VIEW_H as usize).div_ceil(ROW_H as usize) + 2;
+            let cold = &copy_rt.paint.inh_cold;
+            let (mut snap_entries, mut distinct_snap, mut non_snap) = (0usize, 0usize, 0usize);
+            for (idx, entry) in cold.iter().enumerate() {
+                if entry.snap_parent.is_some() {
+                    snap_entries += 1;
+                    if !cold[..idx].contains(entry) {
+                        distinct_snap += 1;
+                    }
+                } else {
+                    non_snap += 1;
+                }
+            }
+            assert_eq!(
+                snap_entries, distinct_snap,
+                "{label}: duplicate snap_parent InhCold entries ({snap_entries} total, {distinct_snap} distinct)"
             );
+            assert!(
+                distinct_snap <= max_visible_snap_rows,
+                "{label}: distinct snap_parent InhCold entries grew to {distinct_snap} (expected <= {max_visible_snap_rows})"
+            );
+            assert!(
+                non_snap <= 8,
+                "{label}: non-snap inh_cold overhead grew to {non_snap} (expected <= 8; total={})",
+                cold.len()
+            );
+            prev_range = now_range;
             prev_origin = now_origin;
         }
         assert!(
@@ -269,18 +321,18 @@ fn settled_virtual_rows_leaves_growth_vecs_empty_while_active_growth_populates_b
     rt.wheel_event(ev);
     rt.frame(1.0 / 120.0);
     fresh.wheel_event(ev);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 120.0);
     assert!(rt.paint.row_dy.is_empty() && rt.paint.row_h.is_empty() && rt.paint.row_mask.is_empty());
     assert_bit_exact_parity(&rt, &fresh, "settled virtual_rows scroll");
 
     // 2. Active animated growth must populate row_dy / row_h / row_mask bit-identically.
-    rt.update(|s, _| s.tall = true);
-    fresh.update(|s, _| s.tall = true);
+    rt.update(|s, tx| { s.tall = true; tx.keep_on_screen("r2"); tx.animated(); });
+    fresh.update(|s, tx| { s.tall = true; tx.keep_on_screen("r2"); tx.animated(); });
     let mut saw_active = false;
     for step in 0..20 {
         rt.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
         assert_bit_exact_parity(&rt, &fresh, &format!("active growth step={step}"));
         if !rt.paint.row_h.is_empty() {
@@ -363,7 +415,7 @@ fn shifted_sibling_coalescing_absorbs_mounted_rows_and_bounds_inh_cold_before_an
             rt.wheel_event(ev);
             rt.frame(1.0 / 120.0);
             fresh.wheel_event(ev);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
 
             assert_bit_exact_parity(&rt, &fresh, &format!("coalesce scale={scale} {tag}"));

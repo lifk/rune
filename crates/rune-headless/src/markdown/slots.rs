@@ -16,6 +16,24 @@ use super::{
     MarkdownListItem, MarkdownTaskState,
 };
 
+/// Maximum recursive block nesting depth rendered by [`MarkdownSlots`] (depths `0..128`).
+///
+/// Blocks at or beyond this depth render as empty containers.
+pub(super) const MAX_MARKDOWN_DEPTH: usize = 128;
+
+enum FrameKind<'a> {
+    Document { blocks: &'a [MarkdownBlock] },
+    BlockQuote { blocks: &'a [MarkdownBlock], key: String, depth: usize },
+    List { items: &'a [MarkdownListItem], key: String, depth: usize },
+    ListItem { li: El, blocks: &'a [MarkdownBlock], key: String, depth: usize },
+}
+
+struct Frame<'a> {
+    kind: FrameKind<'a>,
+    next: usize,
+    children: Vec<El>,
+}
+
 // ---- Pluggable type-erased slots & builder ----
 
 /// Context passed to [`MarkdownSlots::code_slot`].
@@ -294,13 +312,93 @@ impl MarkdownSlots {
             root = root.key(self.key.clone());
         }
         let root = aria_markdown_document(root, self.label.as_deref());
-        let children: Vec<El> = doc
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, b)| self.render_block(b, i))
-            .collect();
-        root.children(children)
+        let mut stack = vec![Frame {
+            kind: FrameKind::Document { blocks: &doc.blocks },
+            next: 0,
+            children: Vec::with_capacity(doc.blocks.len()),
+        }];
+
+        while let Some(top) = stack.last_mut() {
+            let next = top.next;
+            let next_block = match &top.kind {
+                FrameKind::Document { blocks } if next < blocks.len() => {
+                    let blocks = *blocks;
+                    Some((&blocks[next], format!("{}-b-{next}", self.key), 0))
+                }
+                FrameKind::BlockQuote { blocks, key, depth } if next < blocks.len() => {
+                    let blocks = *blocks;
+                    Some((&blocks[next], format!("{key}-q-{next}"), *depth + 1))
+                }
+                FrameKind::ListItem { blocks, key, depth, .. } if next < blocks.len() => {
+                    let blocks = *blocks;
+                    Some((&blocks[next], format!("{key}-b-{next}"), *depth + 1))
+                }
+                FrameKind::List { items, key, depth } if next < items.len() => {
+                    let items = *items;
+                    let item = &items[next];
+                    let depth = *depth;
+                    let (li, li_key) = self.start_list_item(item, next, items.len(), key);
+                    top.next = next + 1;
+                    stack.push(Frame {
+                        kind: FrameKind::ListItem { li, blocks: &item.blocks, key: li_key, depth },
+                        next: 0,
+                        children: Vec::with_capacity(item.blocks.len()),
+                    });
+                    continue;
+                }
+                _ => None,
+            };
+
+            if let Some((block, block_key, depth)) = next_block {
+                top.next = next + 1;
+                if depth < MAX_MARKDOWN_DEPTH {
+                    match block {
+                        MarkdownBlock::BlockQuote { blocks, .. } => {
+                            stack.push(Frame {
+                                kind: FrameKind::BlockQuote { blocks, key: block_key, depth },
+                                next: 0,
+                                children: Vec::with_capacity(blocks.len()),
+                            });
+                            continue;
+                        }
+                        MarkdownBlock::List { items, .. } => {
+                            stack.push(Frame {
+                                kind: FrameKind::List { items, key: block_key, depth },
+                                next: 0,
+                                children: Vec::with_capacity(items.len()),
+                            });
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let leaf = self.render_leaf_block(block, block_key, depth);
+                top.children.push(leaf);
+                continue;
+            }
+
+            let finished = stack.pop().expect("top frame present");
+            let built = match finished.kind {
+                FrameKind::Document { .. } => return root.children(finished.children),
+                FrameKind::BlockQuote { key, .. } => {
+                    self.attach_block_key(col().role("blockquote").children(finished.children), key)
+                }
+                FrameKind::List { key, .. } => {
+                    self.attach_block_key(col().role("list").children(finished.children), key)
+                }
+                FrameKind::ListItem { li, .. } => li.child(col().children(finished.children)),
+            };
+            stack.last_mut().expect("parent frame present").children.push(built);
+        }
+
+        root
+    }
+
+    fn attach_block_key(&self, mut node: El, block_key: String) -> El {
+        if !self.key.is_empty() && node.key_ref().is_none() {
+            node = node.key(block_key);
+        }
+        node
     }
 
     fn highlights_for(&self, source: Range<usize>) -> Vec<MarkdownHighlight> {
@@ -310,9 +408,12 @@ impl MarkdownSlots {
         }
     }
 
-    fn render_block(&self, block: &MarkdownBlock, index: usize) -> El {
+    fn render_leaf_block(&self, block: &MarkdownBlock, block_key: String, depth: usize) -> El {
+        if depth >= MAX_MARKDOWN_DEPTH {
+            return self.attach_block_key(col(), block_key);
+        }
         let hl = self.highlights_for(block.source());
-        let mut node = match block {
+        let node = match block {
             MarkdownBlock::Heading { level, inlines, id, .. } => {
                 let inner = match &self.heading_slot {
                     Some(slot) => slot(*level, inlines, id.as_deref(), &hl),
@@ -353,22 +454,8 @@ impl MarkdownSlots {
                     None => text(tex.clone()).role("figure").label("Math expression"),
                 }
             }
-            MarkdownBlock::BlockQuote { blocks, .. } => {
-                let kids: Vec<El> = blocks
-                    .iter()
-                    .enumerate()
-                    .map(|(j, b)| self.render_block(b, index * 1024 + j + 1))
-                    .collect();
-                col().role("blockquote").children(kids)
-            }
-            MarkdownBlock::List { items, .. } => {
-                let total = items.len();
-                let kids: Vec<El> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(j, item)| self.render_list_item(item, j, total, index))
-                    .collect();
-                col().role("list").children(kids)
+            MarkdownBlock::BlockQuote { .. } | MarkdownBlock::List { .. } => {
+                unreachable!("container blocks below MAX_MARKDOWN_DEPTH are pushed onto the build stack")
             }
             MarkdownBlock::Table { head, rows, .. } => {
                 let col_count = head.len();
@@ -411,10 +498,7 @@ impl MarkdownSlots {
             MarkdownBlock::ThematicBreak { .. } => el().role("separator"),
         };
 
-        if !self.key.is_empty() && node.key_ref().is_none() {
-            node = node.key(format!("{}-b-{index}", self.key));
-        }
-        node
+        self.attach_block_key(node, block_key)
     }
 
     fn default_inlines(&self, inlines: &[MarkdownInline]) -> El {
@@ -431,15 +515,16 @@ impl MarkdownSlots {
         text(MarkdownInline::plain_text(inlines))
     }
 
-    fn render_list_item(
+    fn start_list_item(
         &self,
         item: &MarkdownListItem,
         item_index: usize,
         total: usize,
-        block_index: usize,
-    ) -> El {
+        block_key: &str,
+    ) -> (El, String) {
+        let li_key = format!("{block_key}-li-{item_index}");
         let mut li = row()
-            .key(format!("{}-b-{block_index}-li-{item_index}", self.key))
+            .key(li_key.clone())
             .role("listitem")
             .position_in_set(item_index + 1, total);
 
@@ -471,10 +556,10 @@ impl MarkdownSlots {
                 let cb_press = handler.clone();
                 let cb_key = handler.clone();
                 box_el = box_el
-                    .on_press(TxHandler::from_erased(move |s, tx| {
+                    .chain_on_press(TxHandler::from_erased(move |s, tx| {
                         cb_press(s, offset, next, tx);
                     }))
-                    .on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                    .chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                         let activate = matches!(&ev.key, Key::Enter)
                             || matches!(&ev.key, Key::Text(t) if t == " ");
                         if activate && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
@@ -489,12 +574,6 @@ impl MarkdownSlots {
             li = li.child(box_el);
         }
 
-        let body_kids: Vec<El> = item
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(k, b)| self.render_block(b, (block_index + 1) * 1024 + item_index * 32 + k))
-            .collect();
-        li.child(col().children(body_kids))
+        (li, li_key)
     }
 }

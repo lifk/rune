@@ -126,6 +126,24 @@ pub enum TextureFormat {
 }
 
 impl TextureFormat {
+    /// True for unsigned/signed integer color formats (non-filterable).
+    pub fn is_integer_format(&self) -> bool {
+        matches!(
+            *self,
+            Self::R8Uint | Self::R8Sint
+                | Self::Rg8Uint | Self::Rg8Sint
+                | Self::R16Uint | Self::R16Sint
+                | Self::Rg16Uint | Self::Rg16Sint
+                | Self::Rgba8Uint | Self::Rgba8Sint
+                | Self::R32Uint | Self::R32Sint
+                | Self::Rg32Uint | Self::Rg32Sint
+                | Self::Rgba16Uint | Self::Rgba16Sint
+                | Self::Rgba32Uint | Self::Rgba32Sint
+                | Self::Rgb10a2Uint
+        )
+    }
+
+
     pub const MAX_TARGET_PIXEL_BYTE_COST: u32 = 16;
 
     #[must_use]
@@ -693,6 +711,8 @@ impl TextureFormat {
         };
         let wb = u64::from(size.width.div_ceil(bw));
         let hb = u64::from(size.height.div_ceil(bh));
-        wb * hb * u64::from(size.depth_or_array_layers) * u64::from(approx)
+        wb.saturating_mul(hb)
+            .saturating_mul(u64::from(size.depth_or_array_layers))
+            .saturating_mul(u64::from(approx))
     }
 }

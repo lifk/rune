@@ -14,7 +14,7 @@ fn find_el<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
         .unwrap_or_else(|| panic!("missing element keyed {key:?}"))
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if node["key"] == key {
         return Some(node);
     }
@@ -235,8 +235,8 @@ fn locale_precedence_is_order_independent_for_hour_cycle_and_first_day() {
     assert!(rt.find("t2-period").is_some());
 
     let tree = rt.accessibility_json();
-    assert_eq!(find_a11y(&tree, "p1-wd-0").unwrap()["label"], "Wednesday");
-    assert_eq!(find_a11y(&tree, "p2-wd-0").unwrap()["label"], "Monday");
+    assert_eq!(find_a11y(&tree, "p1-wd-0").unwrap()["name"], "Wednesday");
+    assert_eq!(find_a11y(&tree, "p2-wd-0").unwrap()["name"], "Monday");
 }
 
 #[test]

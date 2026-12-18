@@ -116,6 +116,98 @@ fn switch_backend_recovers_when_pinned_and_never_switches_on_transient_errors() 
     }
 }
 
+#[test]
+fn apple_never_requests_retired_wgpu_backend_switch() {
+    for kind in [
+        Failure::DeviceCreate,
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+        Failure::OutOfMemory,
+        Failure::DeviceLost,
+    ] {
+        assert!(!Gpu::allows_native_metal_backend_switch(true, true, kind), "{kind:?}");
+        assert!(!Gpu::allows_native_metal_backend_switch(false, false, kind), "{kind:?}");
+    }
+    assert!(Gpu::allows_native_metal_backend_switch(false, true, Failure::DeviceCreate));
+    assert!(!Gpu::allows_native_metal_backend_switch(false, true, Failure::OutOfMemory));
+    #[cfg(target_vendor = "apple")]
+    for kind in [
+        Failure::DeviceCreate,
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+        Failure::OutOfMemory,
+        Failure::DeviceLost,
+        Failure::RepeatedDeviceLost,
+        Failure::SurfaceCreate,
+    ] {
+        assert!(Gpu::next_instance_fallback(true, false, kind, "unsupported").is_none(), "{kind:?}");
+    }
+}
+
+#[test]
+fn apple_latches_metal_unavailable_only_after_all_adapters_fail_device_create() {
+    assert!(Gpu::should_latch_metal_unavailable(
+        true,
+        true,
+        Policy::Automatic,
+        true,
+        true,
+        Failure::DeviceCreate,
+    ));
+    // Non-Apple or non-native-Metal instances never latch Metal unavailable.
+    assert!(!Gpu::should_latch_metal_unavailable(false, true, Policy::Automatic, true, true, Failure::DeviceCreate));
+    assert!(!Gpu::should_latch_metal_unavailable(true, false, Policy::Automatic, true, true, Failure::DeviceCreate));
+    // Pinned adapter (WGPU_ADAPTER_NAME) or terminal GPU policy must never latch globally.
+    assert!(!Gpu::should_latch_metal_unavailable(true, true, Policy::Pinned, true, true, Failure::DeviceCreate));
+    // Adapter-selection failures, skipped surface-unsupported adapters, or early stops must not latch.
+    assert!(!Gpu::should_latch_metal_unavailable(true, true, Policy::Automatic, false, true, Failure::DeviceCreate));
+    // Partial failure where at least one adapter succeeded request_device must not latch.
+    assert!(!Gpu::should_latch_metal_unavailable(true, true, Policy::Automatic, true, false, Failure::DeviceCreate));
+    // Surface/shader/transient failure kinds must not latch Metal unavailable globally.
+    for kind in [
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+        Failure::OutOfMemory,
+        Failure::DeviceLost,
+        Failure::RepeatedDeviceLost,
+        Failure::SurfaceCreate,
+    ] {
+        assert!(
+            !Gpu::should_latch_metal_unavailable(true, true, Policy::Automatic, true, true, kind),
+            "{kind:?} must not latch Metal unavailable",
+        );
+    }
+}
+
+#[test]
+fn apple_distinct_candidates_check_fails_closed_on_duplicate_adapters() {
+    let cand = |index, name: &str, device| crate::gpu::fallback::Candidate {
+        index,
+        name: name.into(),
+        backend: rune_gpu::Backend::Metal,
+        device_type: rune_gpu::DeviceType::DiscreteGpu,
+        vendor: 0x1002,
+        device,
+        pci: String::new(),
+        surface_supported: true,
+        translucent: false,
+    };
+    let first = cand(0, "AMD FirePro D700", 0x6798);
+    let duplicate = cand(1, "AMD FirePro D700", 0x6798);
+    let distinct = cand(1, "Intel Iris Pro", 0x0d26);
+
+    assert!(!Gpu::all_distinct_candidates_tried(&[], &[]));
+    assert!(Gpu::all_distinct_candidates_tried(std::slice::from_ref(&first), std::slice::from_ref(&first)));
+    assert!(Gpu::all_distinct_candidates_tried(&[first.clone(), distinct.clone()], &[first.clone(), distinct.clone()]));
+    assert!(!Gpu::all_distinct_candidates_tried(&[first.clone(), distinct], std::slice::from_ref(&first)));
+    // Identical-model GPUs sharing `same_adapter` identity must fail closed.
+    assert!(!Gpu::all_distinct_candidates_tried(&[first.clone(), duplicate.clone()], std::slice::from_ref(&first)));
+    assert!(!Gpu::all_distinct_candidates_tried(&[first.clone(), duplicate.clone()], &[first, duplicate]));
+}
+
 /// When the initial instance exposes no adapters (e.g. empty Metal device list), `SwitchBackend`
 /// recovers even under `Policy::Pinned`.
 #[test]
@@ -274,47 +366,6 @@ fn should_refresh_stale_instance_retries_once_when_unpinned_and_not_oom() {
     assert!(!should_refresh_stale_instance(false, false, Failure::DeviceCreate, true));
 }
 
-#[test]
-fn vendored_vulkan_wayland_surface_returns_instance_error_without_panic() {
-    // Regression guard for #4523: a failing vkCreateWaylandSurfaceKHR must return
-    // Err(InstanceError::with_source(...)) so window/overlay callers run their failed-open
-    // paths instead of aborting the process via .expect("WaylandSurface failed").
-    let instance_rs =
-        include_str!("../../../../vendor/wgpu-hal/src/vulkan/instance.rs").replace("\r\n", "\n");
-    let fn_start = instance_rs
-        .find("fn create_surface_from_wayland(")
-        .expect("create_surface_from_wayland present in vendored vulkan/instance.rs");
-    let next_fn_start = instance_rs[fn_start..]
-        .find("fn create_surface_android(")
-        .expect("create_surface_android follows create_surface_from_wayland");
-    let fn_body = &instance_rs[fn_start..fn_start + next_fn_start];
-    assert!(
-        !fn_body.contains(".expect(") && !fn_body.contains(".unwrap("),
-        "create_surface_from_wayland must not panic on Vulkan surface creation errors:\n{fn_body}"
-    );
-    assert!(
-        fn_body.contains("w_loader.create_wayland_surface(&info, None)")
-            && fn_body.contains(".map_err(")
-            && fn_body.contains("crate::InstanceError::with_source(")
-            && fn_body.contains("vkCreateWaylandSurfaceKHR failed")
-            && fn_body.contains("})?"),
-        "create_surface_from_wayland must map vk::Result into InstanceError::with_source:\n{fn_body}"
-    );
-
-    let patch = include_str!("../../../../vendor/wgpu-hal.patch").replace("\r\n", "\n");
-    assert!(
-        patch.contains(
-            "-            unsafe { w_loader.create_wayland_surface(&info, None) }.expect(\"WaylandSurface failed\")"
-        ),
-        "vendor/wgpu-hal.patch must remove the panicking .expect in create_surface_from_wayland"
-    );
-    assert!(
-        patch.contains(
-            "+            unsafe { w_loader.create_wayland_surface(&info, None) }.map_err(|e| {"
-        ) && patch.contains("+                    String::from(\"vkCreateWaylandSurfaceKHR failed\"),"),
-        "vendor/wgpu-hal.patch must map vkCreateWaylandSurfaceKHR failure to InstanceError::with_source"
-    );
-}
 
 fn gpu_init_unlocked_for_current_thread() -> bool {
     for _ in 0..200 {
@@ -625,4 +676,87 @@ fn initial_surface_setup_fallback_state_matrix() {
         (widen_calls, gl_probes, err.kind, err.message.as_str()),
         (0, 0, Failure::SurfaceCreate, "terminal direct failed")
     );
+}
+
+#[test]
+fn apple_unavailable_backend_error_covers_feature_and_selection_matrix() {
+    assert_eq!(super::apple_unavailable_backend_error_for(false, false, false, false), None);
+
+    let no_backend = super::apple_unavailable_backend_error_for(true, false, false, false)
+        .expect("Apple without metal-backend or wgpu-metal-fallback must return an error");
+    assert_eq!(no_backend.kind, Failure::DeviceCreate);
+    assert!(no_backend.message.contains("metal-backend"), "got {}", no_backend.message);
+    assert!(no_backend.message.contains("wgpu-metal-fallback"), "got {}", no_backend.message);
+
+    assert_eq!(super::apple_unavailable_backend_error_for(true, true, false, true), None);
+    let wgpu_missing = super::apple_unavailable_backend_error_for(true, true, false, false)
+        .expect("Apple with metal-backend only and GpuBackend::Wgpu must return an error");
+    assert_eq!(wgpu_missing.kind, Failure::DeviceCreate);
+    assert!(wgpu_missing.message.contains("wgpu-metal-fallback"), "got {}", wgpu_missing.message);
+
+    assert_eq!(super::apple_unavailable_backend_error_for(true, false, true, false), None);
+    assert_eq!(super::apple_unavailable_backend_error_for(true, true, true, false), None);
+    assert_eq!(super::apple_unavailable_backend_error_for(true, true, true, true), None);
+
+    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+    assert_eq!(super::apple_unavailable_backend_error(), Some(no_backend));
+    #[cfg(not(target_vendor = "apple"))]
+    assert_eq!(super::apple_unavailable_backend_error(), None);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn warm_make_owned_records_apple_unavailable_backend_error_without_panicking() {
+    use std::sync::Arc;
+    use crate::render::{
+        loss_latch::{GpuFailureKind, GpuLossLatch},
+        warm_machine::BuildOutcome,
+    };
+
+    let _prewarm = crate::render::lock_prewarm_for_test();
+    crate::render::reopen_prewarm();
+
+    let expected = super::apple_unavailable_backend_error_for(true, false, false, false)
+        .expect("unavailable Apple backend error");
+    let latch = GpuLossLatch::new();
+    let outcome = crate::render::prewarm::make_owned_with_backend_error(
+        rune_gpu::Features::empty(),
+        Some(Arc::clone(&latch)),
+        false,
+        || super::apple_unavailable_backend_error_for(true, false, false, false),
+    );
+    assert!(
+        matches!(outcome, BuildOutcome::Failed),
+        "make_owned must return BuildOutcome::Failed when no Apple GPU backend is enabled"
+    );
+    assert!(latch.is_failed());
+    assert_eq!(latch.kind(), Some(GpuFailureKind::InitFailed));
+    assert_eq!(latch.reason().as_deref(), Some(expected.message.as_str()));
+
+    let unowned = crate::render::prewarm::make_owned_with_backend_error(
+        rune_gpu::Features::empty(),
+        None,
+        false,
+        || super::apple_unavailable_backend_error_for(true, false, false, false),
+    );
+    assert!(
+        matches!(unowned, BuildOutcome::Failed),
+        "make_owned without an owner latch must fail cleanly without panicking"
+    );
+
+    let expected_wgpu = super::apple_unavailable_backend_error_for(true, true, false, false)
+        .expect("missing wgpu-metal-fallback error");
+    let wgpu_latch = GpuLossLatch::new();
+    let wgpu_outcome = crate::render::prewarm::make_owned_with_backend_error(
+        rune_gpu::Features::empty(),
+        Some(Arc::clone(&wgpu_latch)),
+        false,
+        || super::apple_unavailable_backend_error_for(true, true, false, false),
+    );
+    assert!(
+        matches!(wgpu_outcome, BuildOutcome::Failed),
+        "make_owned must fail cleanly when GpuBackend::Wgpu is selected without wgpu-metal-fallback"
+    );
+    assert_eq!(wgpu_latch.kind(), Some(GpuFailureKind::InitFailed));
+    assert_eq!(wgpu_latch.reason().as_deref(), Some(expected_wgpu.message.as_str()));
 }

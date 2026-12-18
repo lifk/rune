@@ -4,11 +4,12 @@
 #![forbid(unsafe_code)]
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{
-    OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC, SetupMeta, append_overlay, build_test_zip,
-    extract_overlay_payload, extract_zip_bytes, parse_pe_layout_reader, read_overlay_from_bytes,
+    IMAGE_SIZEOF_SECTION_HEADER, MAX_ZIP_TOTAL_BYTES, OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC,
+    SetupMeta, append_overlay, build_test_zip, extract_archive, extract_overlay_payload,
+    extract_zip_bytes, parse_pe_layout_reader, read_bounded_archive_bytes, read_overlay_from_bytes,
     strip_pe_cert_table,
 };
 use crate::win_install::product::{ProductSpec, WinFileAssoc};
@@ -236,4 +237,338 @@ fn setup_meta_merge_and_effective_schemes_deduplicate() {
         merged.file_types[0].effective_prog_id(&merged.app_id),
         "com.acme.studio.doc"
     );
+}
+
+#[test]
+fn pe_layout_accounts_for_section_headers_and_rejects_section_table_overlap() {
+    let section_count: usize = 3;
+    let section_table_bytes = section_count * IMAGE_SIZEOF_SECTION_HEADER as usize;
+    let zip = build_test_zip(&[("acme.exe", b"payload")]);
+    let meta = sample_meta();
+
+    for pe32_plus in [false, true] {
+        let opt_end = (0x80 + 24 + if pe32_plus { 240 } else { 224 }) as u64;
+        let mut pe = make_minimal_pe(pe32_plus, section_table_bytes + 64);
+        pe[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+
+        let (layout, file_len) = parse_pe_layout_reader(&mut Cursor::new(pe.as_slice()))
+            .expect("parse PE with sections");
+        assert_eq!(layout.headers_end, opt_end + section_table_bytes as u64);
+        assert_eq!(file_len, pe.len() as u64);
+
+        let mut signed = pe.clone();
+        append_overlay(&mut signed, &zip, &meta).expect("append overlay after section table");
+        simulate_authenticode_sign(&mut signed, 0, 128);
+        assert!(read_overlay_from_bytes(&signed).expect("read signed").is_some());
+
+        // Reject a security directory pointing inside the section header table.
+        let mut bad_cert = pe.clone();
+        let sec_off = layout.security_dir_offset.expect("security dir slot") as usize;
+        bad_cert[sec_off..sec_off + 4].copy_from_slice(&((opt_end + 40) as u32).to_le_bytes());
+        bad_cert[sec_off + 4..sec_off + 8].copy_from_slice(&16u32.to_le_bytes());
+        let (bad_layout, bad_len) =
+            parse_pe_layout_reader(&mut Cursor::new(bad_cert.as_slice())).expect("parse bad cert");
+        let cert_err = bad_layout.overlay_end(bad_len).unwrap_err();
+        assert!(cert_err.contains("overlaps PE headers"), "got: {cert_err}");
+
+        // Reject an overlay payload offset pointing inside the section header table.
+        let mut bad_overlay = pe.clone();
+        let mut footer = append_overlay(&mut bad_overlay, &zip, &meta).expect("append overlay");
+        footer.payload_offset = opt_end;
+        let footer_start = bad_overlay.len() - OVERLAY_FOOTER_SIZE;
+        bad_overlay[footer_start..].copy_from_slice(&footer.to_bytes());
+        let overlay_err = read_overlay_from_bytes(&bad_overlay).unwrap_err();
+        assert!(overlay_err.contains("overlap PE headers"), "got: {overlay_err}");
+
+        let mut exact = make_minimal_pe(pe32_plus, section_table_bytes);
+        exact[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+        let (exact_layout, exact_len) =
+            parse_pe_layout_reader(&mut Cursor::new(exact.as_slice())).expect("exact EOF sections");
+        assert_eq!(exact_layout.headers_end, exact_len);
+
+        let mut truncated = make_minimal_pe(pe32_plus, section_table_bytes - 1);
+        truncated[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+        let trunc_err =
+            parse_pe_layout_reader(&mut Cursor::new(truncated.as_slice())).unwrap_err();
+        assert_eq!(trunc_err, "PE section table extends past EOF");
+    }
+}
+
+#[test]
+fn extract_archive_and_bounded_reader_enforce_max_archive_size() {
+    let path = Path::new("sample.zip");
+    let exact = read_bounded_archive_bytes(Cursor::new(b"abcd".as_slice()), Some(4), 4, path)
+        .expect("exact-size archive reads cleanly");
+    assert_eq!(exact, b"abcd");
+
+    let mut untouched = Cursor::new(b"abc".as_slice());
+    let known_err = read_bounded_archive_bytes(&mut untouched, Some(5), 4, path).unwrap_err();
+    assert!(
+        known_err.contains("exceeds maximum archive size"),
+        "got: {known_err}"
+    );
+    assert_eq!(untouched.position(), 0);
+
+    for known_len in [None, Some(2)] {
+        let mut reader = Cursor::new(b"abcdef".as_slice());
+        let err = read_bounded_archive_bytes(&mut reader, known_len, 4, path).unwrap_err();
+        assert!(err.contains("exceeds maximum archive size"), "got: {err}");
+        assert_eq!(reader.position(), 5);
+    }
+
+    let inflated = read_bounded_archive_bytes(
+        Cursor::new(b"".as_slice()),
+        Some(1024 * 1024),
+        MAX_ZIP_TOTAL_BYTES,
+        path,
+    )
+    .expect("empty reader with large known_len succeeds");
+    assert!(inflated.is_empty());
+    assert!(inflated.capacity() <= 64 * 1024);
+
+    let max_ok = read_bounded_archive_bytes(Cursor::new(b"ok".as_slice()), None, u64::MAX, path)
+        .expect("u64::MAX limit must not overflow");
+    assert_eq!(max_ok, b"ok");
+
+    let sb =
+        std::env::temp_dir().join(format!("rune-overlay-archive-cap-{}", std::process::id()));
+    std::fs::remove_dir_all(&sb).ok();
+    std::fs::create_dir_all(&sb).expect("create sandbox");
+
+    let zip_path = sb.join("valid.zip");
+    let zip = build_test_zip(&[("acme.exe", b"hello-zip")]);
+    std::fs::write(&zip_path, &zip).expect("write valid zip");
+    let out_dir = sb.join("out");
+    extract_archive(&zip_path, &out_dir).expect("extract valid zip");
+    assert_eq!(std::fs::read(out_dir.join("acme.exe")).unwrap(), b"hello-zip");
+
+    let short_path = sb.join("short.zip");
+    std::fs::write(&short_path, b"PK").expect("write short archive");
+    let short_err = extract_archive(&short_path, &sb.join("short-out")).unwrap_err();
+    assert!(short_err.contains("ZIP archive too small"), "got: {short_err}");
+
+    let huge_path = sb.join("huge.zip");
+    let huge_ready = {
+        let huge = std::fs::File::create(&huge_path).expect("create oversized archive");
+        huge.set_len(MAX_ZIP_TOTAL_BYTES + 1).is_ok()
+    };
+    if huge_ready {
+        let huge_out = sb.join("huge-out");
+        let huge_err = extract_archive(&huge_path, &huge_out).unwrap_err();
+        assert!(
+            huge_err.contains("exceeds maximum archive size"),
+            "got: {huge_err}"
+        );
+        assert!(!huge_out.exists());
+    }
+
+    std::fs::remove_dir_all(&sb).ok();
+}
+
+fn locate_test_zip_headers(zip: &[u8], index: usize) -> (usize, usize) {
+    let eocd = zip.len() - 22;
+    let mut pos = u32::from_le_bytes(zip[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    for i in 0..=index {
+        let name_len = u16::from_le_bytes(zip[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(zip[pos + 30..pos + 32].try_into().unwrap()) as usize;
+        let comment_len = u16::from_le_bytes(zip[pos + 32..pos + 34].try_into().unwrap()) as usize;
+        if i == index {
+            let lfh = u32::from_le_bytes(zip[pos + 42..pos + 46].try_into().unwrap()) as usize;
+            return (pos, lfh);
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    unreachable!("entry index out of range");
+}
+
+#[test]
+fn zip_preflight_validates_names_collisions_lfh_and_caps_before_creating_dest() {
+    let sb = std::env::temp_dir().join(format!("rune-zip-preflight-{}", std::process::id()));
+    std::fs::remove_dir_all(&sb).ok();
+    std::fs::create_dir_all(&sb).unwrap();
+    let mut case_id = 0usize;
+    let mut assert_rejected_clean = |zip: &[u8], needle: &str, label: &str| {
+        case_id += 1;
+        let dest = sb.join(format!("reject-{case_id}"));
+        let err = extract_zip_bytes(zip, &dest).unwrap_err();
+        assert!(
+            err.contains(needle),
+            "{label}: expected {needle:?} in {err:?}"
+        );
+        assert!(
+            !dest.exists(),
+            "{label}: destination directory must not be created on preflight failure"
+        );
+    };
+
+    for bad_name in [
+        "CON .txt",
+        "nul   .cfg",
+        "CONIN$",
+        "conout$.log",
+        "COM0",
+        "lpt0.txt",
+        "COM\u{00b9}",
+        "LPT\u{00b2}",
+        "com\u{00b3}.bin",
+        "del\x7f.txt",
+        "ctrl\u{0085}.txt",
+    ] {
+        let zip = build_test_zip(&[("first.txt", b"ok"), (bad_name, b"bad")]);
+        assert_rejected_clean(&zip, "unsafe archive path", bad_name);
+    }
+
+    let ok_names = sb.join("ok-names");
+    let valid_zip = build_test_zip(&[
+        ("COM10.txt", b"ten"),
+        ("console.txt", b"con"),
+        ("sub/item.txt", b"nested"),
+        ("sub/", b""),
+    ]);
+    extract_zip_bytes(&valid_zip, &ok_names).unwrap();
+    assert_eq!(std::fs::read(ok_names.join("sub/item.txt")).unwrap(), b"nested");
+
+    // 1-to-1 simple uppercase leaves `ß` (U+00DF) distinct from `ss` and `İ` (U+0130) distinct
+    // from `i\u{0307}` (matching NTFS `$UpCase`). On case-/normalization-insensitive macOS APFS
+    // they can still collide on disk after preflight passes, so accept only the post-preflight
+    // overwrite refusal there.
+    for (dir_name, first, second, label) in [
+        ("sharp-s", "\u{00df}.txt", "ss.txt", "sharp s"),
+        ("dotted-i", "\u{0130}.txt", "i\u{0307}.txt", "dotted I"),
+    ] {
+        let pair_dir = sb.join(dir_name);
+        match extract_zip_bytes(&build_test_zip(&[(first, b"1"), (second, b"2")]), &pair_dir) {
+            Ok(()) => {}
+            Err(err) if cfg!(target_os = "macos") && err.contains("refusing to overwrite") => {
+                assert!(
+                    pair_dir.is_dir(),
+                    "{label}: expected preflight to create destination before overwrite refusal"
+                );
+            }
+            Err(err) => panic!("expected simple-uppercase distinctness for {label}, got: {err}"),
+        }
+    }
+
+    assert_rejected_clean(
+        &build_test_zip(&[
+            ("first.txt", b"ok"),
+            ("Caf\u{00e9}.txt", b"1"),
+            ("CAF\u{00c9}.txt", b"2"),
+        ]),
+        "duplicate",
+        "unicode case-fold duplicate file",
+    );
+    assert_rejected_clean(
+        &build_test_zip(&[("sub/", b""), ("SUB/", b"")]),
+        "duplicate",
+        "case-fold duplicate dir",
+    );
+    assert_rejected_clean(
+        &build_test_zip(&[("first.txt", b"ok"), ("pkg", b"f"), ("PKG/a.txt", b"n")]),
+        "collides",
+        "file before nested file",
+    );
+    assert_rejected_clean(
+        &build_test_zip(&[("first.txt", b"ok"), ("pkg/a.txt", b"n"), ("PKG", b"f")]),
+        "collides",
+        "nested file before file",
+    );
+    assert_rejected_clean(
+        &build_test_zip(&[("first.txt", b"ok"), ("pkg", b"f"), ("PKG/", b"")]),
+        "collides",
+        "file before dir",
+    );
+    assert_rejected_clean(
+        &build_test_zip(&[("first.txt", b"ok"), ("pkg/", b""), ("PKG", b"f")]),
+        "collides",
+        "dir before file",
+    );
+
+    let base = build_test_zip(&[("first.txt", b"ok"), ("second.txt", b"short")]);
+    let (cd1, lfh1) = locate_test_zip_headers(&base, 1);
+
+    let mut lfh_enc = base.clone();
+    lfh_enc[lfh1 + 6] |= 0x01;
+    assert_rejected_clean(&lfh_enc, "encrypted", "lfh encrypted flag");
+
+    let mut lfh_method = base.clone();
+    lfh_method[lfh1 + 8] ^= 8;
+    assert_rejected_clean(&lfh_method, "compression method mismatch", "lfh method");
+
+    let mut lfh_name = base.clone();
+    lfh_name[lfh1 + 30] = b'x';
+    assert_rejected_clean(&lfh_name, "filename mismatch", "lfh filename");
+
+    let mut lfh_oob = base.clone();
+    lfh_oob[cd1 + 42..cd1 + 46].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_rejected_clean(&lfh_oob, "corrupt ZIP local file header", "lfh offset overflow");
+
+    let mut lfh_extra = base.clone();
+    lfh_extra[lfh1 + 28..lfh1 + 30].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert_rejected_clean(&lfh_extra, "ZIP local header offset overflow", "lfh extra overflow");
+
+    let compressible = [b'a'; 200];
+    let mut big_entry = build_test_zip(&[("first.txt", b"ok"), ("big.bin", &compressible)]);
+    let (big_cd, _) = locate_test_zip_headers(&big_entry, 1);
+    big_entry[big_cd + 24..big_cd + 28].copy_from_slice(&((1u32 << 30) + 1).to_le_bytes());
+    assert_rejected_clean(&big_entry, "maximum entry size", "entry byte cap");
+
+    let mut big_total = build_test_zip(&[
+        ("a.bin", &compressible),
+        ("b.bin", &compressible),
+        ("c.bin", &compressible),
+    ]);
+    for idx in 0..3 {
+        let (cd, _) = locate_test_zip_headers(&big_total, idx);
+        big_total[cd + 24..cd + 28].copy_from_slice(&(1u32 << 30).to_le_bytes());
+    }
+    assert_rejected_clean(&big_total, "maximum total extracted size", "total byte cap");
+
+    let mut bad_crc = base.clone();
+    bad_crc[cd1 + 16] ^= 0xFF;
+    assert_rejected_clean(&bad_crc, "CRC-32", "late entry CRC-32 mismatch");
+
+    let mut bad_deflate = build_test_zip(&[("first.txt", b"ok"), ("second.bin", &compressible)]);
+    let (_, lfh_d1) = locate_test_zip_headers(&bad_deflate, 1);
+    bad_deflate[lfh_d1 + 30 + "second.bin".len()] = 0x06; // reserved invalid DEFLATE BTYPE=11
+    assert_rejected_clean(&bad_deflate, "inflating", "late entry corrupt deflate stream");
+
+    assert_rejected_clean(
+        &build_test_zip(&[("first.txt", b"ok"), ("dir/", b"payload")]),
+        "non-zero uncompressed size",
+        "directory entry with payload",
+    );
+
+    let mut bad_dir_crc = build_test_zip(&[("first.txt", b"ok"), ("dir/", b"")]);
+    let (dir_cd, _) = locate_test_zip_headers(&bad_dir_crc, 1);
+    bad_dir_crc[dir_cd + 16] ^= 0xFF;
+    assert_rejected_clean(&bad_dir_crc, "CRC-32", "directory entry CRC-32 mismatch");
+
+    let mut trailing_dir = build_test_zip(&[("first.txt", b"ok"), ("dir/", &[0x03, 0x00, 0xFF])]);
+    let (td_cd, td_lfh) = locate_test_zip_headers(&trailing_dir, 1);
+    trailing_dir[td_lfh + 8..td_lfh + 10].copy_from_slice(&8u16.to_le_bytes());
+    trailing_dir[td_lfh + 14..td_lfh + 18].copy_from_slice(&0u32.to_le_bytes());
+    trailing_dir[td_lfh + 22..td_lfh + 26].copy_from_slice(&0u32.to_le_bytes());
+    trailing_dir[td_cd + 10..td_cd + 12].copy_from_slice(&8u16.to_le_bytes());
+    trailing_dir[td_cd + 16..td_cd + 20].copy_from_slice(&0u32.to_le_bytes());
+    trailing_dir[td_cd + 24..td_cd + 28].copy_from_slice(&0u32.to_le_bytes());
+    assert_rejected_clean(
+        &trailing_dir,
+        "trailing compressed bytes",
+        "directory entry with trailing deflate byte",
+    );
+
+    let mut empty_deflate_dir = build_test_zip(&[("dir/", &[0x03, 0x00])]);
+    let (ed_cd, ed_lfh) = locate_test_zip_headers(&empty_deflate_dir, 0);
+    empty_deflate_dir[ed_lfh + 8..ed_lfh + 10].copy_from_slice(&8u16.to_le_bytes());
+    empty_deflate_dir[ed_lfh + 14..ed_lfh + 18].copy_from_slice(&0u32.to_le_bytes());
+    empty_deflate_dir[ed_lfh + 22..ed_lfh + 26].copy_from_slice(&0u32.to_le_bytes());
+    empty_deflate_dir[ed_cd + 10..ed_cd + 12].copy_from_slice(&8u16.to_le_bytes());
+    empty_deflate_dir[ed_cd + 16..ed_cd + 20].copy_from_slice(&0u32.to_le_bytes());
+    empty_deflate_dir[ed_cd + 24..ed_cd + 28].copy_from_slice(&0u32.to_le_bytes());
+    let ed_out = sb.join("empty-deflate-dir");
+    extract_zip_bytes(&empty_deflate_dir, &ed_out).unwrap();
+    assert!(ed_out.join("dir").is_dir());
+
+    std::fs::remove_dir_all(&sb).ok();
 }

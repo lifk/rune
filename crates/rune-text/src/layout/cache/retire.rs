@@ -245,7 +245,8 @@ impl ParagraphRetireQueue {
                 let added = BrokenParagraphPool::push_rc_within_budget(pool, p.layout, budget);
                 if added > 0 {
                     budget = budget.saturating_sub(added);
-                    slots_left -= 1;
+                    slots_left = RECYCLE_POOL_MAX_SLOTS
+                        .saturating_sub(pool.as_deref().map_or(0, BrokenParagraphPool::len_slots));
                     recycled_bytes = recycled_bytes.saturating_add(added);
                 }
             }
@@ -379,10 +380,7 @@ impl ParagraphRetireQueue {
         let mut has_owned_caps = pool.as_deref().is_some_and(BrokenParagraphPool::has_owned_caps);
         let (mut spent_over_half, mut hit_budget, mut needs_prune) = (false, false, false);
 
-        loop {
-            let Some(front_empty) = self.batches.front().map(|b| b.paragraphs.is_empty()) else {
-                break;
-            };
+        while let Some(front_empty) = self.batches.front().map(|b| b.paragraphs.is_empty()) {
             if front_empty {
                 let finished = self.batches.pop_front().expect("front batch present");
                 needs_prune |= finished.needs_prune_on_finish();

@@ -798,14 +798,14 @@ fn layout_grid_spec_no_wrap_fast_path_matches_general_parley_path() {
 fn load_installed_caches_named_family_lists_across_rows() {
     let mut ts = TextSystem::default();
     let style = TextStyle { family: Family::Named("RuneMissingPerfFontA, RuneMissingPerfFontB"), ..TextStyle::new(14.0, 400.0) };
-    let base_parses = ts.installed_list_parses;
+    let base_parses = ts.font_state.installed_list_parses;
     for k in 0..8 {
         let line = format!("row {k} with repeated named family list");
         let input = TextInput::plain(&line, &[], style);
         let layout = ts.layout_grid_spec(&input, 1.0, None, Alignment::Start);
         assert_eq!(layout.len(), 1);
     }
-    assert_eq!(ts.installed_list_parses - base_parses, 1, "repeated Family::Named list must be parsed once");
+    assert_eq!(ts.font_state.installed_list_parses - base_parses, 1, "repeated Family::Named list must be parsed once");
 }
 
 #[test]
@@ -881,4 +881,28 @@ fn layout_rich_l0_front_cache_is_aba_safe_and_invalidates_cleanly() {
     ts.drop_shaped();
     let l2_after = ts.layout_rich(&s2, &[], style, 2.0, None);
     assert!(!Rc::ptr_eq(&l2_2x, &l2_after));
+}
+
+#[test]
+fn mono_tab_stops_ignores_non_char_boundary_ranges() {
+    let nz = |n: u8| std::num::NonZeroU8::new(n).unwrap();
+    let text = "é\tx"; // 'é' is bytes 0..2, '\t' is byte 2, 'x' is byte 3.
+    let full = vec![(2, 3)];
+
+    // Invalid non-mono override ending inside 'é' must not split off 1..4 and drop the tab.
+    let bad_sans = [SpanStyle::new(0, 1).family(SpanFamily::Sans)];
+    assert_eq!(mono_tab_stops_with_styles(text, &[], &bad_sans, true, nz(4)), full);
+
+    // Invalid mono span starting inside 'é' is ignored and must not poison valid 2..4.
+    let spans = [Span::new(1, 3).mono(), Span::new(2, 4).mono()];
+    assert_eq!(mono_tab_stops(text, &spans, false, nz(4)), vec![(2, 4)]);
+    assert!(mono_tab_stops(text, &[Span::new(1, 4).mono()], false, nz(4)).is_empty());
+
+    // Invalid ranges alongside a valid non-mono override (SpanMap path) are also ignored.
+    let mixed = [
+        SpanStyle::new(3, 4).family(SpanFamily::Sans),
+        SpanStyle::new(1, 3).family(SpanFamily::Sans),
+        SpanStyle::new(1, 2).family(SpanFamily::Mono),
+    ];
+    assert_eq!(mono_tab_stops_with_styles(text, &[], &mixed, true, nz(4)), full);
 }

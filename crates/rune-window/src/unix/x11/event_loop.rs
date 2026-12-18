@@ -10,11 +10,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use raw_window_handle::{DisplayHandle, HandleError};
-use x11rb::connection::Connection;
-use x11rb::protocol::randr::{self, ConnectionExt as _};
-use x11rb::protocol::xinput;
-use x11rb::protocol::Event as XrbEvent;
-use x11rb::protocol::xproto::{self, ConfigureWindowAux, ConnectionExt as _, EventMask};
+use rune_x11::{
+    Event as XrbEvent, randr, xinput,
+    xproto::{self, ConfigureWindowAux, EventMask},
+};
 
 use crate::backend::{
     ActiveLoopBackend, DisplayBackend, EventLoopBackend, ProxyBackend,
@@ -165,7 +164,7 @@ impl ActiveLoopBackend for X11ActiveLoop {
     }
 }
 
-/// Direct native X11 [`PlatformEventLoop`] backed by `x11rb` + `libc::poll` + optional XIM.
+/// Direct native X11 [`PlatformEventLoop`] backed by `libxcb` + `libc::poll` + optional XIM.
 pub struct X11EventLoop<T: Send + 'static = ()> {
     xconn: Arc<XConnection>,
     cursor_cache: Arc<X11CursorCache>,
@@ -272,7 +271,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
             if let Some(xim) = self.processor.xim.as_mut() {
                 xim.remove_context(xwin);
             }
-            self.processor.composing_windows.remove(&xwin);
+            self.processor.on_window_destroyed(xwin);
             self.processor.ime_generations.remove(&xwin);
         }
     }

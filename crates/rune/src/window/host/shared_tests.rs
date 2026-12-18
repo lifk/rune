@@ -11,7 +11,8 @@ use crate::app::Shared;
 use crate::frame::encoded::FrameReports;
 use crate::frame::presented::FramePresentReports;
 use crate::frame::stage::StageGuard;
-use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::runtime::{Env, Runtime, SharedState};
 use crate::window::host::app::{TypedWindowApp, WindowApp};
 use crate::{App, AppSpec, Cx, El, FrameOutcome, FrameStage, SharedWindowSpec, StageBoundary, el};
 
@@ -173,7 +174,7 @@ fn shared_window_ambient_and_unfocused_fps_inherit_primary_and_allow_override() 
     let pending = dyn_primary.take_pending_shared_windows();
     assert_eq!(pending.len(), 1);
     let promoted_defaults = match &dyn_primary.rt {
-        HostRuntime::Shared(s) => s.shared.defaults(),
+        HostRuntime::Shared(s) => s.shared.defaults_clone::<SharedWindowDefaults>(),
         _ => panic!("expected primary to promote to HostRuntime::Shared"),
     };
     assert_eq!(promoted_defaults.ambient_period, p30);
@@ -371,7 +372,7 @@ fn shared_window_headless_and_desktop_report_on_frame_encoded_and_on_frame_stage
     if !crate::render::Gpu::test_adapter_available() {
         return;
     }
-    let _turn = crate::tooling::headless_run::test_turn();
+    let _turn = crate::app::headless_run::test_turn();
     let dir = std::env::temp_dir().join(format!("rune-shared-frame-hooks-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
@@ -420,7 +421,7 @@ fn shared_window_headless_and_desktop_report_on_frame_encoded_and_on_frame_stage
     // 2. Virtual desktop (`--desktop`) reports `on_frame_encoded` independently for both primary
     //    and shared secondary windows, each tagged with its own window key.
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(160, 120, ::image::Rgba([48, 48, 48, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(160, 120, [48, 48, 48, 255]).save(&backdrop).unwrap();
     let desktop_snap = dir.join("desktop.png");
 
     let main_enc = Arc::new(Mutex::new(Vec::new()));

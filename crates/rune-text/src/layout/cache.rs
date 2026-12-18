@@ -1,5 +1,6 @@
 //! The shaped-layout caches' eviction: what stale text stays shaped between commits.
 
+mod culled;
 mod fast;
 mod grid;
 mod maintenance;
@@ -14,34 +15,15 @@ use retire::ParagraphRetireQueue;
 pub(crate) use tracker::{CacheValue, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::BrokenParagraph;
+use crate::{BrokenParagraph, ShapedParagraph};
+
+#[cfg(test)]
+pub(crate) use crate::atlas::cache_gauge::CACHES_GAUGE;
+pub(crate) use crate::atlas::cache_gauge::{CacheLease, hashbrown_map_bytes};
 
 pub(crate) static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.layouts");
-pub(crate) static CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.caches");
-
-/// Per-cache lease feeding `rune.text.caches`, defaulting to zero bytes so owners can keep
-/// `#[derive(Default)]` and sum across multiple `TextSystem` instances without overwriting.
-pub(crate) struct CacheLease(procwatch::Lease);
-
-impl Default for CacheLease {
-    fn default() -> Self {
-        Self(procwatch::Lease::empty(&CACHES_GAUGE))
-    }
-}
-
-impl CacheLease {
-    #[inline]
-    pub(crate) fn set(&mut self, bytes: usize) {
-        self.0.set(bytes);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn bytes(&self) -> usize {
-        self.0.bytes()
-    }
-}
 
 /// Evicted-layout debt threshold before amortised `retain_shapes` sweeps `ShapeIndex`.
 pub(super) const SHAPES_RETAIN_DEBT: usize = 64;
@@ -59,6 +41,7 @@ pub(crate) struct Cache<T> {
     ephemeral: Option<Rc<BrokenParagraph>>,
     retired: Option<Box<ParagraphRetireQueue>>,
     ghost: Option<Box<evict::ShapeGhostRing>>,
+    culled_shapes: Option<Box<culled::CulledShapeCache>>,
     l1: Option<Box<L1Cache>>,
     l1_len: usize,
     has_probationary: bool,
@@ -79,6 +62,7 @@ impl<T> Cache<T> {
             ephemeral: None,
             retired: None,
             ghost: None,
+            culled_shapes: None,
             l1: None,
             l1_len: 0,
             has_probationary: false,
@@ -102,23 +86,6 @@ impl<T> Default for Cache<T> {
     fn default() -> Self {
         Self::with_tracker(LayoutTracker::shared())
     }
-}
-
-/// Hashbrown physical bucket + control-byte + group-padding overhead for a map with `cap`
-/// logical capacity and `entry_size` bytes per `(K, V)` slot.
-#[inline]
-pub(crate) fn hashbrown_map_bytes(cap: usize, entry_size: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    let buckets = if cap < 8 {
-        (cap + 1).next_power_of_two()
-    } else {
-        cap.saturating_mul(8).saturating_div(7).next_power_of_two()
-    };
-    buckets
-        .saturating_mul(entry_size.saturating_add(1))
-        .saturating_add(16)
 }
 
 impl<T> Cache<T> {
@@ -417,6 +384,11 @@ impl Cache<Rc<BrokenParagraph>> {
     }
 
     #[cfg(test)]
+    pub(crate) fn recycled_total_slots(&self) -> usize {
+        self.recycle.as_ref().map_or(0, |p| p.len_slots())
+    }
+
+    #[cfg(test)]
     pub(crate) fn recycled_gauge_bytes(&self) -> usize {
         self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
     }
@@ -443,6 +415,11 @@ impl Cache<Rc<BrokenParagraph>> {
             .and_then(|p| p.take(want))
             .unwrap_or_else(|| (Rc::new(BrokenParagraph::default()), 0));
         (rc, cap, false)
+    }
+
+    pub(super) fn take_recycled_shaped(&mut self, text_len: usize) -> Option<Arc<ShapedParagraph>> {
+        let want = estimate_layout_bytes(text_len);
+        self.recycle.as_mut()?.take_shaped(want)
     }
 
     #[cfg(test)]
@@ -604,6 +581,13 @@ const PREPARED_MASK: u32 = !ENTRY_FLAGS_MASK;
 /// Safety margin (device px) above a single line's full advance before reusing across widths,
 /// so boundary widths within 1/64 px still run Parley's exact line breaker.
 const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
+
+impl<T> Entry<T> {
+    #[inline]
+    pub(in crate::layout) fn shape(&self) -> u64 {
+        self.shape
+    }
+}
 
 impl<T: CacheValue> Entry<T> {
     pub(crate) fn new(value: T, used: u32, text_len: usize, shape: u64) -> Self {

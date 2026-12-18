@@ -5,17 +5,20 @@
 #![allow(non_upper_case_globals)]
 
 use std::mem::ManuallyDrop;
+use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rune_core::com::{BStr, ComPtr, HResult};
 use rune_core::time::now;
+use rune_win32::Win32::{
+    Foundation::SysStringLen,
+    UI::{Accessibility::*, WindowsAndMessaging::OBJID_CLIENT},
+};
 
-use windows::{
-    Win32::{
-        Foundation::*,
-        UI::{Accessibility::*, WindowsAndMessaging::OBJID_CLIENT},
-    },
-    core::{BSTR, HRESULT, Interface},
+use super::com::{
+    IRawElementProviderFragment, IRawElementProviderFragmentRoot, IRawElementProviderSimple,
+    IScrollProvider, test_client,
 };
 
 use crate::{
@@ -48,7 +51,7 @@ fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
     };
     let tree = A11yTree::new(update, false);
     Context::new(
-        WindowHandle(HWND::default()),
+        WindowHandle(ptr::null_mut()),
         tree,
         Arc::new(DummyActionHandler),
         false,
@@ -78,8 +81,8 @@ fn notifications_in(
             } => Some((
                 *kind,
                 *processing,
-                String::try_from(display_string).unwrap(),
-                String::try_from(activity_id).unwrap(),
+                display_string.to_string_lossy(),
+                activity_id.to_string_lossy(),
             )),
             _ => None,
         })
@@ -123,19 +126,19 @@ fn notification_display_string_trims_zwsp_whitespace_and_rejects_blank() {
     );
 
     let saved = notification_display_string(&wide("Save failed\u{200B}")).unwrap();
-    assert_eq!(String::try_from(&saved).unwrap(), "Save failed");
+    assert_eq!(saved.to_string_lossy(), "Save failed");
     assert!(!bstr_abi(&saved).is_null());
-    // SAFETY: `saved` is a valid non-empty BSTR allocated by `BSTR::from_wide`.
-    assert_eq!(unsafe { SysStringLen(&saved) } as usize, saved.len());
+    // SAFETY: `saved` is a valid non-empty BSTR allocated by `BStr::from_wide`.
+    assert_eq!(unsafe { SysStringLen(saved.as_raw()) } as usize, saved.len());
 
     let padded =
         notification_display_string(&wide("\u{00A0}  Synced 3 notes \u{200B}\u{3000}")).unwrap();
-    assert_eq!(String::try_from(&padded).unwrap(), "Synced 3 notes");
+    assert_eq!(padded.to_string_lossy(), "Synced 3 notes");
 
     let emoji = notification_display_string(&wide("😀 Done\u{200B}")).unwrap();
-    assert_eq!(String::try_from(&emoji).unwrap(), "😀 Done");
+    assert_eq!(emoji.to_string_lossy(), "😀 Done");
 
-    assert!(bstr_abi(&BSTR::new()).is_null());
+    assert!(bstr_abi(&BStr::default()).is_null());
 }
 
 #[test]
@@ -144,15 +147,15 @@ fn notification_activity_id_is_non_empty_stable_and_distinct_per_node() {
     let a2 = notification_activity_id(NodeId(3));
     let b = notification_activity_id(NodeId(10));
 
-    let a1_str = String::try_from(&a1).unwrap();
-    let b_str = String::try_from(&b).unwrap();
+    let a1_str = a1.to_string_lossy();
+    let b_str = b.to_string_lossy();
     assert!(a1_str.starts_with("rune.a11y.live."));
     assert_eq!(a1_str.len(), "rune.a11y.live.".len() + 16);
     assert_eq!(a1, a2);
     assert_ne!(a1_str, b_str);
     assert!(!bstr_abi(&a1).is_null());
-    // SAFETY: `a1` is a valid non-empty BSTR allocated by `BSTR::from`.
-    assert_eq!(unsafe { SysStringLen(&a1) } as usize, a1.len());
+    // SAFETY: `a1` is a valid non-empty BSTR allocated by `BStr::new`.
+    assert_eq!(unsafe { SysStringLen(a1.as_raw()) } as usize, a1.len());
 }
 
 #[test]
@@ -329,20 +332,20 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         processing: NotificationProcessing,
         display_string: *mut core::ffi::c_void,
         activity_id: *mut core::ffi::c_void,
-    ) -> HRESULT {
+    ) -> HResult {
         // SAFETY: caller owns both non-null BSTR handles for the duration of the call;
         // `ManuallyDrop` borrows them without invoking `SysFreeString`.
-        let display = ManuallyDrop::new(unsafe { BSTR::from_raw(display_string as *const u16) });
+        let display = ManuallyDrop::new(unsafe { BStr::from_raw(display_string.cast()) });
         // SAFETY: caller owns `activity_id` for this call; `ManuallyDrop` avoids `SysFreeString`.
-        let activity = ManuallyDrop::new(unsafe { BSTR::from_raw(activity_id as *const u16) });
+        let activity = ManuallyDrop::new(unsafe { BStr::from_raw(activity_id.cast()) });
         *CAPTURED.lock().unwrap() = Some(Captured {
             provider: provider.addr(),
             kind,
             processing,
-            display: String::try_from(&*display).unwrap(),
-            activity: String::try_from(&*activity).unwrap(),
+            display: display.to_string_lossy(),
+            activity: activity.to_string_lossy(),
         });
-        S_OK
+        HResult::S_OK
     }
 
     unsafe extern "system" fn mock_not_impl(
@@ -351,8 +354,8 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         _processing: NotificationProcessing,
         _display_string: *mut core::ffi::c_void,
         _activity_id: *mut core::ffi::c_void,
-    ) -> HRESULT {
-        E_NOTIMPL
+    ) -> HResult {
+        HResult::E_NOTIMPL
     }
 
     unsafe extern "system" fn mock_fail(
@@ -361,15 +364,15 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         _processing: NotificationProcessing,
         _display_string: *mut core::ffi::c_void,
         _activity_id: *mut core::ffi::c_void,
-    ) -> HRESULT {
-        E_FAIL
+    ) -> HResult {
+        HResult::E_FAIL
     }
 
     let context = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
     let root_id = context.read_tree().root_id();
-    let element: IRawElementProviderSimple =
-        context.get_or_create_platform_node(root_id).unwrap().into_interface();
-    let display = BSTR::from("Saved");
+    let element: ComPtr<IRawElementProviderSimple> =
+        context.get_or_create_platform_node(root_id).unwrap().into_simple();
+    let display = BStr::new("Saved").unwrap();
     let activity = notification_activity_id(root_id);
 
     *CAPTURED.lock().unwrap() = None;
@@ -396,7 +399,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         NotificationProcessing_ImportantMostRecent
     );
     assert_eq!(captured.display, "Saved");
-    assert_eq!(captured.activity, String::try_from(&activity).unwrap());
+    assert_eq!(captured.activity, activity.to_string_lossy());
 
     let mut fallback_event = None;
     raise_notification_with(
@@ -446,7 +449,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
     )
     .unwrap_err();
     assert!(!fallback_called);
-    assert_eq!(err.code(), E_FAIL);
+    assert_eq!(err, HResult::E_FAIL);
 
     assert!(
         resolve_uia_raise_notification_event().is_some(),
@@ -491,7 +494,7 @@ fn try_deactivate_idle_respects_grace_listener_com_refs_and_reactivates() {
     }
 
     let mut adapter = Adapter::with_wrapped_action_handler(
-        HWND::default(),
+        ptr::null_mut(),
         true,
         Arc::new(DummyActionHandler),
     );
@@ -501,7 +504,7 @@ fn try_deactivate_idle_respects_grace_listener_com_refs_and_reactivates() {
     assert!(adapter.try_deactivate_idle_at(t0 + grace, grace, false).is_none());
 
     let mut act = AsyncActivation;
-    let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    let res = adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut act);
     assert!(res.is_some());
     drop(res);
     assert!(adapter.is_active());
@@ -524,7 +527,7 @@ fn try_deactivate_idle_respects_grace_listener_com_refs_and_reactivates() {
         focus: NodeId(0),
         kind: UpdateKind::Full,
     }));
-    let held = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    let held = adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut act);
     assert!(held.is_some());
     let after_held = now() + Duration::from_secs(20);
     assert!(
@@ -540,7 +543,7 @@ fn try_deactivate_idle_respects_grace_listener_com_refs_and_reactivates() {
     assert!(!adapter.is_active());
     disconnect();
 
-    let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    let res2 = adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut act);
     assert!(res2.is_some());
     drop(res2);
     assert!(adapter.is_active());
@@ -567,44 +570,45 @@ fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
     btn.set_bounds(Rect::new(0.0, 0.0, 80.0, 24.0));
     let context = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
     let root_id = context.read_tree().root_id();
-    let root_simple: IRawElementProviderSimple =
-        context.get_or_create_platform_node(root_id).unwrap().into_interface();
-    let root_frag: IRawElementProviderFragment = root_simple.cast().unwrap();
-    let root_froot: IRawElementProviderFragmentRoot = root_simple.cast().unwrap();
+    let root_simple = context.get_or_create_platform_node(root_id).unwrap().into_simple();
+    let root_frag: ComPtr<IRawElementProviderFragment> = root_simple.cast().unwrap();
+    let root_froot: ComPtr<IRawElementProviderFragmentRoot> = root_simple.cast().unwrap();
     // SAFETY: calling our in-process COM provider methods directly in a unit test.
     unsafe {
-        let _ = root_simple.ProviderOptions().unwrap();
-        let _ = root_simple.GetPropertyValue(UIA_NamePropertyId).unwrap();
-        drop(root_simple.GetPatternProvider(UIA_WindowPatternId));
-        drop(root_froot.GetFocus());
-        drop(root_frag.Navigate(NavigateDirection_Parent));
-        let _ = root_frag.BoundingRectangle().unwrap();
+        let _ = test_client::provider_options(&root_simple).unwrap();
+        let _ = test_client::get_property_value(&root_simple, UIA_NamePropertyId).unwrap();
+        drop(test_client::get_pattern_provider(&root_simple, UIA_WindowPatternId));
+        drop(test_client::get_focus(&root_froot));
+        drop(test_client::navigate(&root_frag, NavigateDirection_Parent));
+        let _ = test_client::bounding_rectangle(&root_frag).unwrap();
     }
     assert!(!context.has_tree_traversed());
 
     // SAFETY: calling our in-process COM provider method directly in a unit test.
-    let child = unsafe { root_frag.Navigate(NavigateDirection_FirstChild) }.unwrap();
+    let child = unsafe { test_client::navigate(&root_frag, NavigateDirection_FirstChild) }
+        .unwrap()
+        .expect("root must have first child");
     assert!(context.has_tree_traversed());
     drop(child);
 
     let ctx_hit = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
-    let hit_froot: IRawElementProviderFragmentRoot = ctx_hit
-        .get_or_create_platform_node(NodeId(0)).unwrap().into_interface::<IRawElementProviderSimple>()
+    let hit_froot: ComPtr<IRawElementProviderFragmentRoot> = ctx_hit
+        .get_or_create_platform_node(NodeId(0)).unwrap().into_simple()
         .cast()
         .unwrap();
     // SAFETY: calling our in-process COM provider method directly in a unit test.
-    drop(unsafe { hit_froot.ElementProviderFromPoint(10.0, 10.0) });
+    drop(unsafe { test_client::element_provider_from_point(&hit_froot, 10.0, 10.0) });
     assert!(ctx_hit.has_tree_traversed());
 
     let mut btn_headless = Node::new(Role::Button);
     btn_headless.set_label("Run");
     let ctx_bounds = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn_headless)]);
-    let child_frag: IRawElementProviderFragment = ctx_bounds
-        .get_or_create_platform_node(NodeId(1)).unwrap().into_interface::<IRawElementProviderSimple>()
+    let child_frag: ComPtr<IRawElementProviderFragment> = ctx_bounds
+        .get_or_create_platform_node(NodeId(1)).unwrap().into_simple()
         .cast()
         .unwrap();
     // SAFETY: calling our in-process COM provider method directly in a unit test.
-    let _ = unsafe { child_frag.BoundingRectangle() }.unwrap();
+    let _ = unsafe { test_client::bounding_rectangle(&child_frag) }.unwrap();
     assert!(ctx_bounds.has_tree_traversed());
     drop(child_frag);
     assert!(ctx_bounds.try_take_if_unreferenced_when(false).is_none());
@@ -616,29 +620,28 @@ fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
     scroll_root.set_scroll_y_min(0.0);
     scroll_root.set_scroll_y_max(100.0);
     let ctx_scroll = make_context(vec![(NodeId(0), scroll_root)]);
-    let scroll_prov: IScrollProvider = ctx_scroll
-        .get_or_create_platform_node(NodeId(0)).unwrap().into_interface::<IRawElementProviderSimple>()
+    let scroll_prov: ComPtr<IScrollProvider> = ctx_scroll
+        .get_or_create_platform_node(NodeId(0)).unwrap().into_simple()
         .cast()
         .unwrap();
     // SAFETY: calling our in-process COM provider method directly in a unit test.
-    let _ = unsafe { scroll_prov.VerticalScrollPercent() }.unwrap();
+    let _ = unsafe { test_client::vertical_scroll_percent(&scroll_prov) }.unwrap();
     assert!(ctx_scroll.has_tree_traversed());
 
     let ctx_prop = make_context(vec![(NodeId(0), root), (NodeId(1), btn)]);
-    let child_simple: IRawElementProviderSimple =
-        ctx_prop.get_or_create_platform_node(NodeId(1)).unwrap().into_interface();
+    let child_simple = ctx_prop.get_or_create_platform_node(NodeId(1)).unwrap().into_simple();
     // SAFETY: calling our in-process COM provider method directly in a unit test.
-    let _ = unsafe { child_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap();
+    let _ = unsafe { test_client::get_property_value(&child_simple, UIA_NamePropertyId) }.unwrap();
     assert!(ctx_prop.has_tree_traversed());
 
     let mut adapter = Adapter::with_wrapped_action_handler(
-        HWND::default(),
+        ptr::null_mut(),
         true,
         Arc::new(DummyActionHandler),
     );
     let mut act = AsyncActivation;
     let grace = Duration::from_secs(10);
-    let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    let res = adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut act);
     assert!(res.is_some());
     drop(res);
     assert!(adapter.is_active());
@@ -653,7 +656,7 @@ fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
     assert!(!adapter.is_active());
     disconnect();
 
-    let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+    let res2 = adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut act);
     assert!(res2.is_some());
     drop(res2);
     adapter.mark_tree_traversed_for_test();
@@ -664,7 +667,7 @@ fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
 
 #[test]
 fn disconnect_quiesces_cache_evicted_text_parent_not_recached_and_controller_for_grows() {
-    use windows::Win32::System::Variant::{VT_ARRAY, VT_UNKNOWN};
+    use rune_win32::Win32::System::Variant::{VT_ARRAY, VT_UNKNOWN};
     use super::util::element_not_available;
 
     // 1. Removing a TextInput + its child TextRun must evict the parent and never recache it.
@@ -722,4 +725,260 @@ fn disconnect_quiesces_cache_evicted_text_parent_not_recached_and_controller_for
     assert_eq!(ctx.get_or_create_platform_node(NodeId(10)).err(), Some(element_not_available()));
     assert_eq!(ctx.get_or_create_placeholder_root().err(), Some(element_not_available()));
     assert_eq!(ctx.platform_node_count(), 0);
+}
+
+#[test]
+fn platform_node_com_enforces_identity_law_and_shared_text2_slot() {
+    use rune_core::com::{ComInterface, IUnknown};
+    use super::com::*;
+
+    let ctx = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
+    let handle = ctx.get_or_create_platform_node(NodeId(0)).unwrap();
+    let simple = handle.to_simple();
+    let canonical_unk: ComPtr<IUnknown> = simple.cast().unwrap();
+    assert_eq!(canonical_unk.as_raw(), simple.as_raw());
+
+    fn assert_identity<I: ComInterface>(
+        simple: &ComPtr<IRawElementProviderSimple>,
+        canonical: &ComPtr<IUnknown>,
+    ) -> ComPtr<I> {
+        let iface: ComPtr<I> = simple.cast().unwrap();
+        let back: ComPtr<IUnknown> = iface.cast().unwrap();
+        assert_eq!(back.as_raw(), canonical.as_raw(), "COM identity violated");
+        iface
+    }
+
+    let _ = assert_identity::<IRawElementProviderFragment>(&simple, &canonical_unk);
+    let _ = assert_identity::<IRawElementProviderFragmentRoot>(&simple, &canonical_unk);
+    let _ = assert_identity::<IToggleProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<IInvokeProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<IValueProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<IRangeValueProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<IScrollProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<IScrollItemProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<ISelectionItemProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<ISelectionProvider>(&simple, &canonical_unk);
+    let text1 = assert_identity::<ITextProvider>(&simple, &canonical_unk);
+    let text2 = assert_identity::<ITextProvider2>(&simple, &canonical_unk);
+    assert_eq!(text1.as_raw(), text2.as_raw(), "ITextProvider and ITextProvider2 share slot 11");
+    let _ = assert_identity::<IExpandCollapseProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<IWindowProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<IGridItemProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<IGridProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<ITableItemProvider>(&simple, &canonical_unk);
+    let _ = assert_identity::<ITableProvider>(&simple, &canonical_unk);
+}
+#[test]
+fn platform_node_com_supports_agile_object_and_free_threaded_marshaler() {
+    use rune_core::com::IUnknown;
+
+    let ctx = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
+    let handle = ctx.get_or_create_platform_node(NodeId(0)).unwrap();
+    let simple = handle.to_simple();
+    let canonical_unk: ComPtr<IUnknown> = simple.cast().unwrap();
+    let before_refs = handle.com_ref_count();
+
+    let agile: ComPtr<test_client::IAgileObject> = simple.cast().unwrap();
+    assert_eq!(agile.as_raw(), canonical_unk.as_raw());
+    assert_eq!(handle.com_ref_count(), before_refs + 1);
+    drop(agile);
+    assert_eq!(handle.com_ref_count(), before_refs);
+
+    // Query IMarshal from slot 0 and from a secondary slot (Fragment); verify single AddRef,
+    // canonical COM identity through the aggregated FTM, and clean Release back to baseline.
+    let marshal0: ComPtr<test_client::IMarshal> = simple.cast().unwrap();
+    assert_eq!(handle.com_ref_count(), before_refs + 1);
+    let marshal_unk: ComPtr<IUnknown> = marshal0.cast().unwrap();
+    assert_eq!(marshal_unk.as_raw(), canonical_unk.as_raw());
+    assert_eq!(handle.com_ref_count(), before_refs + 2);
+    drop(marshal_unk);
+
+    let frag: ComPtr<IRawElementProviderFragment> = simple.cast().unwrap();
+    let marshal1: ComPtr<test_client::IMarshal> = frag.cast().unwrap();
+    assert_eq!(marshal0.as_raw(), marshal1.as_raw(), "cached FTM pointer must be reused");
+    assert_eq!(handle.com_ref_count(), before_refs + 3);
+    drop((marshal0, marshal1, frag));
+    assert_eq!(handle.com_ref_count(), before_refs);
+
+    // ValueProvider::SetValue rejects null and unpaired-surrogate UTF-16 with E_INVALIDARG
+    // and accepts valid UTF-16.
+    let val_prov: ComPtr<super::com::IValueProvider> = simple.cast().unwrap();
+    let bad_surrogate: [u16; 2] = [0xD800, 0];
+    let ok_wide: [u16; 4] = [b'o' as u16, b'k' as u16, b'!' as u16, 0];
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe {
+        assert_eq!(test_client::value_set_value(&val_prov, ptr::null()), Err(HResult::E_INVALIDARG));
+        assert_eq!(
+            test_client::value_set_value(&val_prov, bad_surrogate.as_ptr()),
+            Err(HResult::E_INVALIDARG)
+        );
+        test_client::value_set_value(&val_prov, ok_wide.as_ptr()).unwrap();
+    }
+}
+
+#[test]
+fn placeholder_ignores_incremental_updates_and_focus_without_leaking_node_zero() {
+    use crate::SharedA11yTree;
+    struct AsyncActivation;
+    impl ActivationHandler for AsyncActivation {
+        fn request_initial_tree(&mut self) -> Option<TreeUpdate> { None }
+    }
+    let full = || TreeUpdate {
+        nodes: vec![(NodeId(0), Node::new(Role::Window))],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    };
+    let mut adapter =
+        Adapter::with_wrapped_action_handler(ptr::null_mut(), false, Arc::new(DummyActionHandler));
+    let mut act = AsyncActivation;
+    let held = adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut act);
+    assert!(held.is_some() && adapter.is_placeholder() && adapter.cached_platform_node_count() == 0);
+    let inc = adapter.update_if_active(|| TreeUpdate {
+        nodes: vec![(NodeId(1), Node::new(Role::Button))],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Incremental,
+    });
+    assert!(inc.is_none() && adapter.is_placeholder() && adapter.cached_platform_node_count() == 0);
+    assert!(adapter.update_window_focus_state(true).is_none());
+    assert!(adapter.is_placeholder() && adapter.cached_platform_node_count() == 0);
+    assert!(format!("{adapter:?}").contains("is_host_focused: true"));
+    let mut shared = SharedA11yTree::new(A11yTree::new(full(), false));
+    assert!(adapter.commit_shared_delta(&mut shared, &mut |_, _| {}).is_none());
+    assert!(adapter.is_placeholder() && adapter.cached_platform_node_count() == 0);
+    drop(adapter.update_if_active(full));
+    assert!(!adapter.is_placeholder() && format!("{adapter:?}").contains("is_host_focused: true"));
+    drop(held);
+}
+
+#[test]
+fn wrapper_overflows_unwraps_range_set_value_and_null_hwnd_client_top_left_are_guarded() {
+    use super::node::PlatformNode;
+    use super::util::{client_top_left, element_not_available, element_not_enabled};
+    use super::wrapper::NodeWrapper;
+    let mk = |role: Role, f: fn(&mut Node)| { let mut n = Node::new(role); f(&mut n); n };
+    let mut root = Node::new(Role::Window);
+    root.set_children((1..=12).map(NodeId).collect::<Vec<_>>());
+    let ctx = make_context(vec![
+        (NodeId(0), root),
+        (NodeId(1), mk(Role::ListItem, |n| n.set_position_in_set(i32::MAX as usize))),
+        (NodeId(2), mk(Role::ListItem, |n| n.set_position_in_set(usize::MAX))),
+        (NodeId(3), mk(Role::ListItem, |n| n.set_position_in_set(i32::MAX as usize - 1))),
+        (NodeId(4), mk(Role::Heading, |n| n.set_level(usize::MAX))),
+        (NodeId(5), Node::new(Role::Heading)),
+        (NodeId(6), mk(Role::Slider, |n| {
+            n.set_numeric_value(f64::NAN); n.set_min_numeric_value(f64::NEG_INFINITY);
+            n.set_max_numeric_value(f64::INFINITY); n.set_numeric_value_step(f64::NAN);
+        })),
+        (NodeId(7), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_min_numeric_value(0.0); n.set_max_numeric_value(10.0); })),
+        (NodeId(8), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_read_only(); })),
+        (NodeId(9), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_disabled(); })),
+        (NodeId(10), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_min_numeric_value(10.0); n.set_max_numeric_value(0.0); })),
+        (NodeId(11), mk(Role::TextInput, |n| n.set_read_only())),
+        (NodeId(12), mk(Role::Button, |n| n.set_bounds(Rect::new(0.0, 0.0, 10.0, 10.0)))),
+    ]);
+    assert_eq!(client_top_left(WindowHandle(ptr::null_mut())).err(), Some(element_not_available()));
+    assert_eq!(ctx.client_top_left().err(), Some(element_not_available()));
+    {
+        let tree = ctx.read_tree();
+        let w = |id| {
+            let (n, mut b) = (tree.node_by_id(NodeId(id)).unwrap(), Vec::new());
+            let r = NodeWrapper { node: &n, string_buffer: &mut b };
+            (r.position_in_set(), r.heading_level(), r.is_range_value_pattern_supported(),
+             r.numeric_value(), r.min_numeric_value(), r.max_numeric_value(),
+             r.numeric_value_step(), r.toggle_state())
+        };
+        assert_eq!((w(1).0, w(2).0, w(3).0), (None, None, Some(i32::MAX)));
+        assert_eq!((w(4).1, w(5).1), (Some(HeadingLevel1 + 8), Some(HeadingLevel1 + 1)));
+        assert_eq!(w(6), (None, None, false, 0.0, 0.0, 0.0, 0.0, ToggleState_Off));
+        assert_eq!(w(12).3, 0.0);
+    }
+    let weak = Arc::downgrade(&ctx);
+    let pn = |id| PlatformNode { context: weak.clone(), node_id: Some(NodeId(id)) };
+    for bad in [f64::NAN, f64::INFINITY, -1.0, 11.0] {
+        assert_eq!(pn(7).set_range_value(bad), Err(HResult::E_INVALIDARG));
+    }
+    assert_eq!(pn(7).set_range_value(5.0), Ok(()));
+    assert_eq!(pn(8).set_range_value(5.0), Err(element_not_enabled()));
+    assert_eq!(pn(9).set_range_value(5.0), Err(element_not_enabled()));
+    assert_eq!(pn(10).set_range_value(5.0), Ok(()));
+    assert_eq!(pn(11).set_value("x".into()), Err(element_not_enabled()));
+    assert_eq!(pn(12).bounding_rectangle().err(), Some(element_not_available()));
+    assert!(pn(0).element_provider_from_point(f64::NAN, 0.0).unwrap().is_none());
+    assert_eq!(pn(0).element_provider_from_point(1.0, 1.0).err(), Some(element_not_available()));
+}
+
+#[test]
+fn range_compare_matches_boundary_runs_clamped_long_offsets_self_compare_and_disconnect() {
+    use super::node::PlatformNode;
+    use super::text::PlatformRange;
+    use super::util::{element_not_available, invalid_arg};
+    use crate::{TextSelection, text::WeakPosition};
+    let mk_long = |id, val: &str| {
+        let mut f = Node::new(Role::MultilineTextInput);
+        f.set_value(val);
+        let z = WeakPosition { node: NodeId(id), character_index: 0 };
+        f.set_text_selection(TextSelection { anchor: z, focus: z });
+        f
+    };
+    let mk_ctx = || {
+        let (mut root, mut input) = (Node::new(Role::Window), Node::new(Role::TextInput));
+        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+        input.set_children(vec![NodeId(10), NodeId(11)]);
+        let (mut r0, mut r1) = (Node::new(Role::TextRun), Node::new(Role::TextRun));
+        r0.set_value("ab"); r0.set_character_lengths(vec![1, 1]); r0.set_next_on_line(NodeId(11));
+        r1.set_value("cd"); r1.set_character_lengths(vec![1, 1]); r1.set_previous_on_line(NodeId(10));
+        make_context(vec![
+            (NodeId(0), root), (NodeId(1), input), (NodeId(10), r0), (NodeId(11), r1),
+            (NodeId(2), mk_long(2, "a\u{00E9}")), (NodeId(3), mk_long(3, "hi")),
+        ])
+    };
+    let (ctx, ctx_b) = (mk_ctx(), mk_ctx());
+    let (weak, weak_b) = (Arc::downgrade(&ctx), Arc::downgrade(&ctx_b));
+    let (r_a, r_b) = {
+        let tree = ctx.read_tree();
+        let mid = tree.node_by_id(NodeId(1)).unwrap().document_start().forward_to_character_start().forward_to_character_start();
+        let (a, b) = (mid.to_degenerate_range(), mid.biased_to_end().to_degenerate_range());
+        assert!(a != b);
+        (PlatformRange::new(&weak, a), PlatformRange::new(&weak, b))
+    };
+    let lng = |w: &std::sync::Weak<Context>, id, a, b| PlatformRange::new_long(w, NodeId(id), a, b);
+    let (l_raw, l_norm, l_inv, l_end) = (lng(&weak, 2, 2, 99), lng(&weak, 2, 1, 3), lng(&weak, 2, 99, 2), lng(&weak, 2, 3, 3));
+    let (l_mv, l_other, l_dead, l_b) = (lng(&weak, 2, 0, 0), lng(&weak, 3, 0, 1), lng(&weak, 99, 0, 1), lng(&weak_b, 2, 1, 3));
+    let tp = PlatformNode { context: weak.clone(), node_id: Some(NodeId(2)) };
+    let (st, en) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+    assert_eq!(r_a.compare(&r_b), Ok(true));
+    assert_eq!(r_a.compare(&r_a), Ok(true));
+    assert_eq!(r_a.compare_endpoints(st, &r_b, st), Ok(0));
+    assert_eq!(r_a.compare_endpoints(st, &r_a, en), Ok(0));
+    assert_eq!(l_raw.compare(&l_norm), Ok(true));
+    assert_eq!(l_inv.compare(&l_end), Ok(true));
+    assert_eq!(l_raw.compare(&l_raw), Ok(true));
+    assert_eq!(l_raw.compare_endpoints(st, &l_norm, st), Ok(0));
+    assert_eq!(l_inv.compare_endpoints(en, &l_end, en), Ok(0));
+    assert_eq!(l_raw.compare_endpoints(st, &l_raw, en), Ok(-1));
+    l_mv.move_endpoint_by_range(en, &l_inv, en).unwrap();
+    assert_eq!(l_mv.compare_endpoints(en, &l_end, en), Ok(0));
+    assert_eq!(l_norm.compare(&l_other), Ok(false));
+    assert_eq!(l_norm.compare_endpoints(st, &l_other, st), Err(invalid_arg()));
+    assert_eq!(l_norm.compare(&l_b), Ok(false));
+    assert_eq!(l_norm.compare_endpoints(st, &l_b, st), Err(invalid_arg()));
+    assert_eq!(r_a.compare_endpoints(st, &l_norm, st), Err(invalid_arg()));
+    assert_eq!(l_norm.compare(&l_dead), Err(element_not_available()));
+    assert_eq!(l_dead.compare(&l_dead), Err(element_not_available()));
+    assert_eq!(l_b.compare(&l_dead), Err(element_not_available()));
+    assert_eq!(l_norm.compare_endpoints(st, &l_dead, st), Err(element_not_available()));
+    assert_eq!(l_b.compare_endpoints(st, &l_dead, st), Err(element_not_available()));
+    assert_eq!(l_dead.compare_endpoints(st, &l_b, st), Err(element_not_available()));
+    assert_eq!(r_a.compare_endpoints(st, &l_dead, st), Err(element_not_available()));
+    assert_eq!(tp.text_range_from_point(&UiaPoint { x: f64::NAN, y: 0.0 }).err(), Some(invalid_arg()));
+    ctx.mark_disconnected();
+    assert_eq!(r_a.compare(&r_a), Err(element_not_available()));
+    assert_eq!(l_norm.compare(&l_b), Err(element_not_available()));
+    assert_eq!(l_b.compare(&l_norm), Err(element_not_available()));
+    assert_eq!(l_b.compare_endpoints(st, &l_norm, st), Err(element_not_available()));
+    assert_eq!(r_a.compare_endpoints(st, &r_a, en), Err(element_not_available()));
 }

@@ -18,7 +18,7 @@ use std::ffi::CStr;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jni_sys::{JNIEnv, jmethodID, jobject};
+use rune_core::android_ffi::{JNIEnv, jmethodID, jobject};
 
 use crate::app::App;
 use crate::runtime::Waker;
@@ -203,11 +203,11 @@ pub(super) struct Host {
     pointer_icon: i32,
     back_gesture_intercept: bool,
     pub(super) first_frame: first_frame::FirstFrameLatch,
-    native_window: *mut ndk_sys::ANativeWindow,
+    native_window: *mut rune_core::android_ffi::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    pub(super) inspect: Option<crate::tooling::inspect_socket::mobile::MobileInspectBridge>,
+    pub(super) inspect: Option<crate::runtime::tooling_hooks::mobile_inspect::MobileInspectBridgeHandle>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect_intent: Option<String>,
     #[cfg(feature = "accessibility")]
@@ -216,6 +216,7 @@ pub(super) struct Host {
 
 impl Host {
     fn new(bridge: ViewBridge) -> Self {
+        NOTIFY_OPENED.set(notify_opened_impl).ok();
         #[cfg(feature = "media")]
         {
             crate::video::enable_playback();
@@ -292,7 +293,7 @@ impl Host {
         unsafe {
             (**env)
                 .IsSameObject
-                .is_some_and(|same| same(env, view.obj, view_obj) != jni_sys::JNI_FALSE)
+                .is_some_and(|same| same(env, view.obj, view_obj) != rune_core::android_ffi::JNI_FALSE)
         }
     }
 
@@ -446,7 +447,7 @@ impl Host {
             self.native_window = ptr::null_mut();
             // SAFETY: `win` was acquired from `ANativeWindow_fromSurface` and any `wgpu::Surface`
             // referencing it has already been dropped via `surface.detach_surface()`.
-            unsafe { ndk_sys::ANativeWindow_release(win) };
+            unsafe { rune_core::android_ffi::ANativeWindow_release(win) };
         }
     }
 
@@ -583,6 +584,7 @@ pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 }
 
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
+    NOTIFY_OPENED.set(notify_opened_impl).ok();
     let installed = HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             host.install_specs(specs);
@@ -611,6 +613,7 @@ fn cached_cpu_first_env() -> Option<&'static str> {
 ///
 /// Starts `embed::prewarm()` before running `init` and waiting on `surfaceCreated` unless opted
 /// out via `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or a caller-supplied `App::with_gpu`.
+#[allow(dead_code)]
 pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     let inspect_endpoint = app.inspect_socket.take();
     if super::prewarm::should_auto_prewarm(
@@ -657,9 +660,9 @@ pub(crate) fn run_windows(
     Ok(())
 }
 
-/// Wakes the Android host when `rune::open_window` is called outside an active host turn.
-/// Inside an active turn (`HOST` already borrowed), the turn's own `stack.pump()` drains `OPENED`.
-pub(crate) fn notify_opened() {
+static NOTIFY_OPENED: OnceLock<fn()> = OnceLock::new();
+
+fn notify_opened_impl() {
     let waker = HOST.with(|slot| {
         slot.try_borrow()
             .ok()
@@ -670,14 +673,22 @@ pub(crate) fn notify_opened() {
     }
 }
 
+/// Wakes the Android host when `rune::open_window` is called outside an active host turn.
+/// Inside an active turn (`HOST` already borrowed), the turn's own `stack.pump()` drains `OPENED`.
+pub(crate) fn notify_opened() {
+    if let Some(&hook) = NOTIFY_OPENED.get() {
+        hook();
+    }
+}
+
 /// JNI entry point invoked by `RuneView.nativeClockChanged(kind)` on Android broadcast receipt.
 ///
 /// # Safety
 /// `env` must be the UI thread's valid `JNIEnv*` and `this` the live `RuneView` reference.
 pub(super) unsafe extern "system" fn native_clock_changed(
-    env: *mut jni_sys::JNIEnv,
-    this: jni_sys::jobject,
-    kind: jni_sys::jint,
+    env: *mut rune_core::android_ffi::JNIEnv,
+    this: rune_core::android_ffi::jobject,
+    kind: rune_core::android_ffi::jint,
 ) {
     super::bridge::jni_guard((), || {
         if this.is_null() {

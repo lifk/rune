@@ -10,9 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use sha2::{Digest as _, Sha256, Sha512};
+use rune_base64::STANDARD;
+use rune_sha::{Sha256, Sha512};
 
 use super::loopback_server::{FaultBehavior, LoopbackFaultServer};
 use crate::config::UpdaterConfig;
@@ -40,13 +39,13 @@ use crate::tx::{BundleTx, InstallLock, TxState};
 fn sha256_of(bytes: &[u8]) -> Checksum {
     let mut h = Sha256::new();
     h.update(bytes);
-    Checksum::Sha256(h.finalize().into())
+    Checksum::Sha256(h.finalize())
 }
 
 fn sha512_of(bytes: &[u8]) -> Checksum {
     let mut h = Sha512::new();
     h.update(bytes);
-    Checksum::Sha512(h.finalize().into())
+    Checksum::Sha512(h.finalize())
 }
 
 fn linux_platform() -> TargetPlatform {
@@ -71,7 +70,7 @@ fn loopback_etag_304_keepalive_cold_304_and_control_byte_strip() {
     let srv = LoopbackFaultServer::start();
     let payload_bytes = b"verified-payload-contents";
     let payload_sha = sha256_of(payload_bytes).to_hex();
-    let manifest = serde_json::json!({
+    let manifest = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "demo",
         "artifact": "desktop",
@@ -84,12 +83,12 @@ fn loopback_etag_304_keepalive_cold_304_and_control_byte_strip() {
                 "linux-x86_64": {
                     "url": "app.tar.zst",
                     "size": payload_bytes.len(),
-                    "sha256": payload_sha
+                    "sha256": payload_sha.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
 
     // Note: sanitize_etag strips control chars (\x07, \x1f, \0, \r, \n) before caching & If-None-Match.
     assert_eq!(sanitize_etag("\"v1\x00\x07\r\n\x1f\""), "\"v1\"");
@@ -684,18 +683,18 @@ fn electron_yaml_end_to_end_sha512_and_adversarial_bombs() {
 fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
     let srv = LoopbackFaultServer::start();
     let cs = sha256_of(b"tauri-payload").to_hex();
-    let tauri_json = serde_json::json!({
+    let tauri_json = rune_json::to_string(&rune_json::json!({
         "version": "1.5.0",
         "notes": "Bug fixes",
         "platforms": {
             "linux-x86_64": {
                 "url": srv.url("/assets/app.tar.zst"),
                 "size": 13,
-                "sha256": cs
+                "sha256": cs.as_str()
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/acme/app/releases/latest/download/latest.json",
         FaultBehavior::Normal {
@@ -705,7 +704,7 @@ fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
         },
     );
 
-    let anomaly_json = serde_json::json!({
+    let anomaly_json = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "opencode",
         "artifact": "desktop-rune",
@@ -718,12 +717,12 @@ fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
                 "linux-x64-zst": {
                     "url": "/release/opencode/files/app.tar.zst",
                     "size": 13,
-                    "sha256": cs
+                    "sha256": cs.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/release/opencode/desktop-rune/dev.json",
         FaultBehavior::Normal {
@@ -875,4 +874,101 @@ fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
         "corrupt store file must never be silently overwritten on load failure"
     );
     std::fs::remove_dir_all(&corrupt_dir).ok();
+}
+
+#[test]
+fn redirect_origin_comparison_and_sensitive_header_stripping() {
+    for (a, b) in [
+        ("https://cdn.example.com/a", "https://cdn.example.com/b?x=1"),
+        ("https://CDN.Example.COM/a", "https://cdn.example.com:443/b#f"),
+        ("HTTPS://cdn.example.com:443", "https://cdn.example.com?q=1"),
+        ("http://localhost/a", "http://LOCALHOST:80/b"),
+        ("https://[::1]/a", "https://[::1]:443/b"),
+        ("https://[2001:DB8::1]/a", "https://[2001:db8::1]/b"),
+        // Empty port normalizes to the scheme default in `rune_http::Url::parse` (RFC 3986 §3.2.3).
+        ("https://cdn.example.com:/a", "https://cdn.example.com/a"),
+    ] {
+        assert!(
+            UreqTransport::same_url_origin_for_test(a, b),
+            "expected same origin for {a:?} and {b:?}"
+        );
+    }
+
+    for (a, b) in [
+        ("https://cdn.example.com/a", "https://other.example.com/a"),
+        ("https://cdn.example.com/a", "https://cdn.example.com:8443/a"),
+        ("https://cdn.example.com/a", "http://cdn.example.com/a"),
+        ("https://cdn.example.com/a", "http://cdn.example.com:443/a"),
+        ("https://cdn.example.com/a", "https://cdn.example.com./a"),
+        ("https://[::1]/a", "https://[::1]:8443/a"),
+        ("https://[::1]/a", "https://::1/a"),
+        ("https://user@cdn.example.com/a", "https://cdn.example.com/a"),
+        ("https://user@cdn.example.com/a", "https://user@cdn.example.com/b"),
+        ("https://cdn.example.com::/a", "https://cdn.example.com/a"),
+        ("https://cdn.example.com:0/a", "https://cdn.example.com/a"),
+        ("not-a-url", "https://cdn.example.com/a"),
+        ("https://cdn.example.com/a", ""),
+        ("ftp://cdn.example.com/a", "ftp://cdn.example.com/b"),
+    ] {
+        assert!(
+            !UreqTransport::same_url_origin_for_test(a, b),
+            "expected different origin for {a:?} and {b:?}"
+        );
+    }
+
+    let mk = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let mut headers = mk(&[
+        ("Authorization", "Bearer tok"),
+        ("proxy-authorization", "Basic xyz"),
+        ("Cookie", "sid=1"),
+        ("COOKIE", "sid=2"),
+        ("Accept", "*/*"),
+        ("If-None-Match", "\"v1\""),
+        ("Range", "bytes=0-15"),
+    ]);
+    UreqTransport::strip_sensitive_redirect_headers_for_test(&mut headers);
+    assert_eq!(
+        headers,
+        mk(&[
+            ("Accept", "*/*"),
+            ("If-None-Match", "\"v1\""),
+            ("Range", "bytes=0-15"),
+        ])
+    );
+
+    let mut active = mk(&[
+        ("Authorization", "Bearer secret"),
+        ("Cookie", "c=1"),
+        ("Accept", "*/*"),
+    ]);
+    let mut crossed = false;
+    UreqTransport::advance_redirect_headers_for_test(
+        "https://a.example/1",
+        "https://A.EXAMPLE:443/2",
+        &mut crossed,
+        &mut active,
+    );
+    assert!(!crossed);
+    assert_eq!(active.len(), 3);
+    UreqTransport::advance_redirect_headers_for_test(
+        "https://A.EXAMPLE:443/2",
+        "https://b.example/3",
+        &mut crossed,
+        &mut active,
+    );
+    assert!(crossed);
+    assert_eq!(active, mk(&[("Accept", "*/*")]));
+    UreqTransport::advance_redirect_headers_for_test(
+        "https://b.example/3",
+        "https://a.example/4",
+        &mut crossed,
+        &mut active,
+    );
+    assert!(crossed);
+    assert_eq!(active, mk(&[("Accept", "*/*")]));
 }

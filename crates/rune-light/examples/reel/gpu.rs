@@ -31,20 +31,34 @@ pub(super) struct Layer {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy)]
 pub(super) struct GU {
     pub(super) size: [f32; 4],
     pub(super) gi: [f32; 4],
     pub(super) hp: [[f32; 4]; 2],
 }
 
+impl GU {
+    #[inline]
+    pub(super) const fn to_rows(&self) -> [[f32; 4]; 4] {
+        [self.size, self.gi, self.hp[0], self.hp[1]]
+    }
+}
+
 #[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct VP {
     pub(super) a: [f32; 4],
     pub(super) b: [f32; 4],
     pub(super) c: [f32; 4],
     pub(super) q: [[f32; 4]; 4],
+}
+
+impl VP {
+    #[inline]
+    pub(super) const fn to_rows(&self) -> [[f32; 4]; 7] {
+        [self.a, self.b, self.c, self.q[0], self.q[1], self.q[2], self.q[3]]
+    }
 }
 
 pub(super) const MAX_VP: usize = 64;
@@ -257,6 +271,7 @@ impl Ctx {
         let light = LightRenderer::new(&device, &queue, W, H, F16);
         let glass = GlassRenderer::new(&device, W, H, F16);
         let fx = FxRenderer::new(&device, F16, FxOptions { dither: false });
+        rune::wgpu::register_wgsl_compiler();
         let viz = Self::viz(&device, light.inspect().gi_size);
         let enc = Self::enc(&device, &queue);
         let query = (!ts_feat.is_empty()).then(|| {
@@ -480,7 +495,7 @@ impl Ctx {
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, insts, (W, H));
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, target, clear);
-        self.queue.submit([enc.finish()]);
+        self.rune.submit(&self.queue, enc);
     }
 
     pub(super) fn pass<'a>(enc: &'a mut rune_gpu::CommandEncoder, view: &'a rune_gpu::TextureView, load: Option<[f32; 4]>) -> rune_gpu::RenderPass<'a> {
@@ -630,6 +645,7 @@ impl Bloom {
             label: Some("bloom"),
             entries: &[bgl_entry(0, f, ubuf()), bgl_entry(1, f, ftex()), bgl_entry(2, f, rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering))],
         });
+        rune::wgpu::register_wgsl_compiler();
         let m = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("bloom"), source: rune_gpu::ShaderSource::Wgsl(wgsl_part("bloom").into()) });
         let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
         let pipe = |fs: &str, blend: Option<rune_gpu::BlendState>| {

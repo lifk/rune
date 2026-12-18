@@ -1,10 +1,10 @@
-//! Still raster image decoding directly through format codecs (`png`, `zune-jpeg`, `image-webp`,
-//! `gif`, pure-Rust `bmp`/`ico`, plus opt-in direct `exr`), disabled-codec error reporting, and
+//! Still raster image decoding directly through first-party format codecs (`rune-codecs`,
+//! `rune-jpeg`, `rune-webp`, pure-Rust `bmp`/`ico`, plus opt-in `rune-exr`), disabled-codec error
 //! single-format PNG decode helpers.
 
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "bmp", feature = "ico", feature = "exr")
+    any(feature = "gif", feature = "bmp", feature = "ico")
 ))]
 use crate::mips;
 use crate::mips::ResizeTarget;
@@ -88,6 +88,16 @@ impl std::ops::Index<usize> for RgbaPixel {
     }
 }
 
+#[inline]
+pub(crate) fn checked_pixel_offset(width: u32, height: u32, x: u32, y: u32) -> Option<usize> {
+    if x >= width || y >= height {
+        return None;
+    }
+    let pixel = u64::from(y).checked_mul(u64::from(width))?.checked_add(u64::from(x))?;
+    let byte = pixel.checked_mul(4)?;
+    usize::try_from(byte).ok()
+}
+
 impl RgbaImage {
     #[inline]
     #[allow(dead_code)]
@@ -121,9 +131,23 @@ impl RgbaImage {
     }
 
     #[inline]
+    #[track_caller]
     pub fn get_pixel(&self, x: u32, y: u32) -> RgbaPixel {
-        let off = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        RgbaPixel([self.data[off], self.data[off + 1], self.data[off + 2], self.data[off + 3]])
+        let Some(off) = checked_pixel_offset(self.width, self.height, x, y) else {
+            panic!(
+                "pixel coordinates ({x}, {y}) out of bounds for {}x{} image",
+                self.width, self.height
+            );
+        };
+        let Some(px) = off.checked_add(4).and_then(|end| self.data.get(off..end)) else {
+            panic!(
+                "pixel buffer too short ({} bytes) for coordinates ({x}, {y}) in {}x{} image",
+                self.data.len(),
+                self.width,
+                self.height
+            );
+        };
+        RgbaPixel([px[0], px[1], px[2], px[3]])
     }
 
     #[inline]
@@ -172,7 +196,7 @@ pub(crate) fn disabled_codec_error(bytes: &[u8]) -> Option<ImageError> {
         return Some(ImageError("ICO images need rune's `ico` feature".into()));
     }
     #[cfg(not(feature = "exr"))]
-    if crate::exr::is_exr(bytes) {
+    if crate::header::exr_probe::is_exr(bytes) {
         return Some(ImageError("OpenEXR images need rune's `exr` feature".into()));
     }
     None
@@ -394,7 +418,7 @@ pub(crate) fn decode_still_raster_alive(
         return finish_srgb_rgba_alive(w, h, rgba, gamut, budget, resize, alive);
     }
 
-    if crate::exr::is_exr(bytes) {
+    if crate::header::exr_probe::is_exr(bytes) {
         #[cfg(not(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
         return Some(Err(ImageError("OpenEXR images need rune's `exr` feature".into())));
         #[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]

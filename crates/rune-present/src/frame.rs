@@ -238,8 +238,8 @@ impl SampleWindow {
             0.0
         };
         let idx = ((((self.len - 1) as f64) * q).round() as usize).min(self.len - 1);
-        let (_, &mut val, _) = slice.select_nth_unstable_by(idx, f64::total_cmp);
-        Some(val)
+        rune_core::sort::small_sort_unstable_by(slice, |a, b| a.total_cmp(b).is_lt());
+        Some(slice[idx])
     }
 }
 
@@ -257,6 +257,7 @@ pub struct PresentCadenceStats {
     pub coalesced_property_updates: u64,
     pub fallback_layers: u64,
     pub scroll_clamps: u64,
+    pub history_evictions: u64,
     pub last_dirty_area: f32,
     pub last_sample_time_s: Option<f64>,
     cpu_ms: SampleWindow,

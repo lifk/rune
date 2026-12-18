@@ -8,7 +8,8 @@
 use std::cell::Cell;
 use std::ops::Range;
 
-use super::{Face, Placed, atlas_quad, first_line_in_band, place};
+use super::first_line_in_band;
+use crate::atlas::place::{Face, Placed, atlas_quad, place};
 use crate::engine::breaker::{
     MASK_COLOR, MASK_EMPTY, MASK_PLACED, MaskEpochStamp, PackedMask,
 };
@@ -64,12 +65,19 @@ impl TextSystem {
         if start >= end {
             return;
         }
-        if !layout.has_inline_glyphs()
-            || self.glyph_effect.is_some()
-            || self.emit == outline::Emit::Outline
-        {
+        if self.raster.glyph_effect.is_some() || self.raster.emit == outline::Emit::Outline {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
+        let (inline, inline_delta) = layout.borrow_inline_glyphs(&mut self.cluster_scratch);
+        if inline_delta != 0
+            && !self.layouts.note_stage2_delta(layout, inline_delta)
+            && !self.grid_layouts.note_stage2_delta(layout, inline_delta)
+        {
+            self.layouts.adjust_tracker_delta(layout, inline_delta as i64);
+        }
+        let Some(inline) = inline else {
+            return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+        };
 
         let skia = self.direct_write();
         let apple = self.glyph_key_tag(skia);
@@ -89,7 +97,7 @@ impl TextSystem {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
 
-        let masks = layout.glyph_masks.as_slice();
+        let masks = inline.glyph_masks.as_slice();
         if stamp.owner_id != owner_id || stamp.k_bits != k_bits || stamp.apple != apple {
             if stamp.owner_id != 0 {
                 for slot in masks {
@@ -101,7 +109,7 @@ impl TextSystem {
                 owner_id,
                 atlas_clock: self.atlas.clock,
                 global_clock: self.atlas.global_clock(),
-                color_epoch: self.color_epoch,
+                color_epoch: self.raster.color_epoch,
                 k_bits,
                 last_k_frame: frame,
                 apple,
@@ -109,8 +117,8 @@ impl TextSystem {
             };
         } else {
             stamp.last_k_frame = frame;
-            if stamp.color_epoch != self.color_epoch {
-                stamp.color_epoch = self.color_epoch;
+            if stamp.color_epoch != self.raster.color_epoch {
+                stamp.color_epoch = self.raster.color_epoch;
                 for slot in masks {
                     if slot.get().state() == MASK_COLOR {
                         slot.set(PackedMask::UNKNOWN);
@@ -123,20 +131,20 @@ impl TextSystem {
         }
 
         let quarters = self.quarter_pens();
-        let glyphs = layout.broken_glyphs.as_slice();
-        let runs = layout.broken_runs.as_slice();
+        let glyphs = inline.broken_glyphs.as_slice();
+        let runs = inline.broken_runs.as_slice();
         let shaped = &layout.shaped;
         let mut cursor = 0usize;
 
         for li in start..end {
-            let (g_start, g_end) = layout.line_glyph_ranges[li];
+            let (g_start, g_end) = inline.line_glyph_ranges[li];
             let g_start_u = g_start as usize;
             let g_end_u = g_end as usize;
             if g_start_u >= g_end_u {
                 continue;
             }
             #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-            if self.glyph_effect.is_none() {
+            if self.raster.glyph_effect.is_none() {
                 let mut gi = g_start_u;
                 while gi < g_end_u {
                     let rm_idx = glyphs[gi].run_meta;
@@ -156,7 +164,7 @@ impl TextSystem {
                         while gi < g_end_u && glyphs[gi].run_meta == rm_idx {
                             let g = glyphs[gi];
                             let x = if k == 1.0 { origin[0] + g.pen_x } else { origin[0] + g.pen_x * k };
-                            reqs.push((layout.inline_glyph_id(gi), x));
+                            reqs.push((inline.glyph_id(gi), x));
                             gi += 1;
                         }
                         self.prewarm_platform_glyphs(&face, k, &reqs);
@@ -189,7 +197,7 @@ impl TextSystem {
                 } else {
                     [origin[0] + g.pen_x * k, baseline + g.y * k]
                 };
-                let ink = if self.ink_spans.is_empty() {
+                let ink = if self.raster.ink_spans.is_empty() {
                     0
                 } else {
                     self.ink_at(g.byte, &mut cursor)
@@ -202,13 +210,13 @@ impl TextSystem {
                     self.touch_color_glyph(c.index);
                     #[cfg(test)]
                     {
-                        self.color_replays += 1;
+                        self.raster.color_replays += 1;
                     }
-                    out.push(c.quad(at[0], at[1], self.glide, ink, out_byte));
+                    out.push(c.quad(at[0], at[1], self.raster.glide, ink, out_byte));
                     continue;
                 }
-                let ([fx, fy], sub) = place(at, size, self.glide, quarters);
-                let inks = if skia { self.windows.inks() } else { self.apple.inks() };
+                let ([fx, fy], sub) = place(at, size, self.raster.glide, quarters);
+                let inks = if skia { self.raster.windows.inks() } else { self.raster.apple.inks() };
                 let bucket = inks.get(ink as usize).or(inks.first()).copied().unwrap_or(0);
                 if let Some(bs_key) = PackedMask::bucket_sub_key(bucket, sub)
                     && pm.matches_bucket_sub(bs_key)
@@ -237,7 +245,7 @@ impl TextSystem {
                     }
                 });
                 let coords = shaped.run_coords(meta.run_index as usize);
-                let gid = layout.inline_glyph_id(gi);
+                let gid = inline.glyph_id(gi);
                 let placed = self.push_glyph(face, coords, gid, at, k, ink, out_byte, out);
                 if stamp.atlas_clock != self.atlas.clock {
                     invalidate_stale_pages(&mut stamp, masks, &self.atlas);

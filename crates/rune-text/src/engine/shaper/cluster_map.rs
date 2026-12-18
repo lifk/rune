@@ -1,14 +1,13 @@
-//! Grapheme-cluster font fallback selector (`icu_normalizer` NFC/NFD + UTS #51 presentation)
-//! over `&[FamilyId]` ([`FontCollection`]) and `harfrust` → [`ShapedCluster`] emitter.
+//! Grapheme-cluster font fallback selector (`rune-unicode` NFC/NFD + UTS #51 presentation)
+//! over `&[FamilyId]` ([`FontCollection`]) and `rune-font` → [`ShapedCluster`] emitter.
 
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use icu_normalizer::properties::{
-    CanonicalCompositionBorrowed, CanonicalDecompositionBorrowed, Decomposed,
-};
+use rune_font::{F2Dot14, GlyphInfo, GlyphPosition, is_default_ignorable};
+use rune_unicode::{Decomposed, compose_canonical, decompose_canonical_one};
 
 use crate::fonts::collection::{Charmap, FaceInfo, FamilyId};
 use crate::fonts::locale::Synthesis;
@@ -18,7 +17,7 @@ use super::super::ascii_table::AsciiShapeTable;
 use super::super::shaped::{Glyph, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, RUN_FLAG_HAS_MULTI_SPAN, RUN_FLAG_IS_EMOJI, ShapedCluster, ShapedFace, ShapedParagraphBuilder, ShapedRun};
 use super::super::spans::SpanInput;
 use super::super::unicode::{
-    EmojiDFA, EmojiPresentationStyle, UnicodeData, Whitespace, contributes_to_shaping,
+    EmojiDFA, EmojiPresentationStyle, Whitespace, contributes_to_shaping,
     is_zero_width_format_control,
 };
 use super::super::BidiLevel;
@@ -139,7 +138,7 @@ impl GraphemeCluster {
     pub fn coverage(&self, charmap: &Charmap<'_>) -> Coverage {
         let map = |ch: char| charmap.map(ch).is_some_and(|g| g != 0);
         if self.force_normalize && self.chars.len() == 2 {
-            if let Some(comp) = CanonicalCompositionBorrowed::new().compose(self.chars[0].0, self.chars[1].0) {
+            if let Some(comp) = compose_canonical(self.chars[0].0, self.chars[1].0) {
                 if map(comp) {
                     return Coverage::COMPLETE;
                 }
@@ -159,7 +158,7 @@ impl GraphemeCluster {
         }
         // Try pairwise NFC composition (2 -> 1)
         if !self.force_normalize && self.chars.len() == 2 {
-            if let Some(comp) = CanonicalCompositionBorrowed::new().compose(self.chars[0].0, self.chars[1].0) {
+            if let Some(comp) = compose_canonical(self.chars[0].0, self.chars[1].0) {
                 let c = Coverage { covered: u8::from(map(comp)), total: 1, direct: true };
                 if c > best { best = c; }
                 if best.is_complete() { return best; }
@@ -167,12 +166,12 @@ impl GraphemeCluster {
         }
         // Try pairwise NFD decomposition (1 -> 2) as lower-priority fallback than direct cmap hits.
         if self.chars.len() == 1 {
-            if let Decomposed::Expansion(a, b) = CanonicalDecompositionBorrowed::new().decompose(self.chars[0].0) {
-                let data = UnicodeData::new();
+            if let Decomposed::Expansion(a, b) = decompose_canonical_one(self.chars[0].0) {
                 let mut dc = 0_u8;
                 let mut dt = 0_u8;
                 for ch in [a, b] {
-                    if contributes_to_shaping(data.general_category(ch), data.script(ch)) {
+                    let props = rune_unicode::lookup(ch);
+                    if contributes_to_shaping(props.general_category(), props.script()) {
                         dt += 1;
                         if map(ch) { dc += 1; }
                     }
@@ -188,12 +187,12 @@ impl GraphemeCluster {
 pub use super::face_select::{face_covers_ascii, select_face_for_cluster};
 pub(super) use super::face_select::{FaceBucketCache, select_face_for_cluster_cached};
 
-/// Emits a `harfrust`-shaped run into `builder`, splitting multi-grapheme ligatures in both LTR
+/// Emits a `rune-font`-shaped run into `builder`, splitting multi-grapheme ligatures in both LTR
 /// and RTL (cluster `0` owns glyphs; clusters `0..g` share `1/g` advance; `1..g` carry
 /// `LIGATURE_CONT`), preserving zero-glyph ignorable runs, applying `letter_spacing` (skipping
 /// zero-width format controls) and `word_spacing`, and zeroing newlines.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_harfrust_run(
+pub fn emit_shaped_run(
     builder: &mut ShapedParagraphBuilder,
     text: &str,
     byte_range: Range<usize>,
@@ -207,9 +206,9 @@ pub fn emit_harfrust_run(
     units_per_em: f32,
     bidi_level: BidiLevel,
     is_emoji: bool,
-    glyph_infos: &[harfrust::GlyphInfo],
-    glyph_positions: &[harfrust::GlyphPosition],
-    normalized_coords: &[harfrust::NormalizedCoord],
+    glyph_infos: &[GlyphInfo],
+    glyph_positions: &[GlyphPosition],
+    normalized_coords: &[F2Dot14],
     char_byte_offsets: &mut Vec<u32>,
 ) {
     let run_text = &text[byte_range.clone()];
@@ -229,7 +228,7 @@ pub fn emit_harfrust_run(
 
     let mut run_advance = 0.0_f32;
     let mut run_multi_span = false;
-    emit_harfrust_slice(
+    emit_shaped_slice(
         builder,
         text,
         char_range.start,
@@ -273,10 +272,10 @@ pub fn emit_harfrust_run(
     });
 }
 
-/// Zero-allocation logical group walker emitting one `harfrust`-shaped slice directly into
-/// `builder` (shared by [`emit_harfrust_run`] and [`emit_segmented_ascii_run`]).
+/// Zero-allocation logical group walker emitting one `rune-font`-shaped slice directly into
+/// `builder` (shared by [`emit_shaped_run`] and [`emit_segmented_ascii_run`]).
 #[allow(clippy::too_many_arguments)]
-fn emit_harfrust_slice(
+fn emit_shaped_slice(
     builder: &mut ShapedParagraphBuilder,
     text: &str,
     char_start_abs: usize,
@@ -287,14 +286,23 @@ fn emit_harfrust_slice(
     run_style_idx: u32,
     scale: f32,
     is_rtl: bool,
-    glyph_infos: &[harfrust::GlyphInfo],
-    glyph_positions: &[harfrust::GlyphPosition],
+    glyph_infos: &[GlyphInfo],
+    glyph_positions: &[GlyphPosition],
     char_byte: impl Fn(usize) -> u32,
     run_advance: &mut f32,
     run_multi_span: &mut bool,
 ) {
     let total_glyphs = glyph_infos.len();
-    let mut emit_group = |c_start: usize, c_end: usize, lg_start: usize, lg_end: usize, raw_adv: f32| {
+    let next_grapheme = |s: usize, end: usize| -> usize {
+        let mut ge = s + 1;
+        while ge < end && !infos[char_start_abs + ge].is_grapheme_start() { ge += 1; }
+        ge
+    };
+    let is_ignorable_span = |s: usize, e: usize| -> bool {
+        let (b0, b1) = (char_byte(s) as usize, char_byte(e) as usize);
+        b0 < b1 && text[b0..b1].chars().all(|c| is_default_ignorable(c) || is_zero_width_format_control(c))
+    };
+    let mut emit_raw_group = |c_start: usize, c_end: usize, lg_start: usize, lg_end: usize, raw_adv: f32| {
         let mut grapheme_count = 1_usize;
         for c in (c_start + 1)..c_end {
             if infos[char_start_abs + c].is_grapheme_start() {
@@ -310,7 +318,10 @@ fn emit_harfrust_slice(
             0.0
         } else {
             let mut extra = 0.0_f32;
-            if style.letter_spacing != 0.0 && !is_zero_width_format_control(first_ch) {
+            if style.letter_spacing != 0.0
+                && !is_zero_width_format_control(first_ch)
+                && !(lg_start == lg_end && is_default_ignorable(first_ch))
+            {
                 extra += style.letter_spacing;
             }
             if style.word_spacing != 0.0 && first_info.whitespace.is_space_or_nbsp() {
@@ -355,17 +366,26 @@ fn emit_harfrust_slice(
             }
         }
 
-        let per_grapheme = if grapheme_count > 1 { atom_adv / (grapheme_count as f32) } else { atom_adv };
+        let mut visible_graphemes = 0_usize;
+        if grapheme_count > 1 {
+            let mut gs = c_start;
+            while gs < c_end {
+                let ge = next_grapheme(gs, c_end);
+                visible_graphemes += usize::from(!is_ignorable_span(gs, ge));
+                gs = ge;
+            }
+        }
+        let has_interior_ignorable =
+            grapheme_count > 1 && visible_graphemes > 0 && visible_graphemes < grapheme_count;
+        let denom = if has_interior_ignorable { visible_graphemes } else { grapheme_count };
+        let per_grapheme = if grapheme_count > 1 { atom_adv / (denom as f32) } else { atom_adv };
         if grapheme_count > 1 {
             builder.ligature_advances.push((builder.clusters.len() as u32, atom_adv));
         }
 
         let mut gs_c = c_start;
         for gi in 0..grapheme_count {
-            let mut ge_c = gs_c + 1;
-            while ge_c < c_end && !infos[char_start_abs + ge_c].is_grapheme_start() {
-                ge_c += 1;
-            }
+            let ge_c = next_grapheme(gs_c, c_end);
             let b_start = char_byte(gs_c);
             let full_b_len = char_byte(ge_c) - b_start;
             let cluster_idx = builder.clusters.len() as u32;
@@ -395,10 +415,11 @@ fn emit_harfrust_slice(
             } else {
                 (out_g_start as u32, 0, false)
             };
+            let cluster_adv = if has_interior_ignorable && is_ignorable_span(gs_c, ge_c) { 0.0 } else { per_grapheme };
             builder.clusters.push(ShapedCluster::new(
                 b_start,
                 b_len,
-                per_grapheme,
+                cluster_adv,
                 glyph_data,
                 glyph_len,
                 is_inline,
@@ -408,14 +429,57 @@ fn emit_harfrust_slice(
                 gi > 0,
                 true,
             ));
-            builder.cluster_style_indices.push(c_style);
+            if !char_style_indices.is_empty() {
+                builder.cluster_style_indices.push(c_style);
+            }
             gs_c = ge_c;
         }
     };
 
-    if total_glyphs == 0 {
-        emit_group(0, char_len, 0, 0, 0.0);
-        return;
+    // Split trailing deleted default-ignorable / zero-width control graphemes (omitted by
+    // `rune-font` when unmapped) into standalone zero-glyph, zero-advance, non-ligature clusters
+    // so they neither divide the preceding glyph's advance nor record spurious `LIGATURE_CONT`.
+    let mut emit_group = |cs: usize, ce: usize, ls: usize, le: usize, adv: f32| {
+        if ce - cs <= 1 {
+            emit_raw_group(cs, ce, ls, le, adv);
+            return;
+        }
+        let mut core_end = ce;
+        while core_end > cs {
+            let mut gs = core_end - 1;
+            while gs > cs && !infos[char_start_abs + gs].is_grapheme_start() { gs -= 1; }
+            if !is_ignorable_span(gs, core_end) { break; }
+            if gs == cs {
+                if ls == le { core_end = gs; }
+                break;
+            }
+            core_end = gs;
+        }
+        if core_end > cs { emit_raw_group(cs, core_end, ls, le, adv); }
+        let mut s = core_end;
+        while s < ce {
+            let ge = next_grapheme(s, ce);
+            emit_raw_group(s, ge, le, le, 0.0);
+            s = ge;
+        }
+    };
+
+    if total_glyphs == 0 { emit_group(0, char_len, 0, 0, 0.0); return; }
+
+    let mut cur_id = if is_rtl { glyph_infos[total_glyphs - 1].cluster } else { glyph_infos[0].cluster };
+    let mut cur_char_start = 0_usize;
+    // Emit every complete leading all-ignorable grapheme strictly before the grapheme containing
+    // `first_id` (even when `first_id` falls mid-grapheme, e.g. a dropped leading `\u{200C}`).
+    let first_id = (cur_id as usize).min(char_len);
+    let mut lead_end = 0_usize;
+    while lead_end < first_id {
+        let ge = next_grapheme(lead_end, char_len);
+        if ge > first_id || !is_ignorable_span(lead_end, ge) { break; }
+        lead_end = ge;
+    }
+    if lead_end > 0 {
+        emit_group(0, lead_end, 0, 0, 0.0);
+        cur_char_start = lead_end;
     }
 
     let mut pending: Option<(usize, usize, usize, usize, f32)> = None;
@@ -435,9 +499,6 @@ fn emit_harfrust_slice(
             pending = Some((rc_start, rc_end, rg_start, rg_end, rc_adv));
         }
     };
-
-    let mut cur_id = if is_rtl { glyph_infos[total_glyphs - 1].cluster } else { glyph_infos[0].cluster };
-    let mut cur_char_start = 0_usize;
     let mut cur_g_start = 0_usize;
     let mut cur_adv = 0.0_f32;
     for idx in 0..total_glyphs {
@@ -461,7 +522,7 @@ fn emit_harfrust_slice(
 }
 
 /// Records UAX #9 Rule L1 classification and isolate depth events for one emitted cluster
-/// outside the `Whitespace` fast path (shared by HarfRust and browser platform-font emitters).
+/// outside the `Whitespace` fast path (shared by `rune-font` and browser platform-font emitters).
 #[inline]
 pub(super) fn record_cluster_l1(
     builder: &mut ShapedParagraphBuilder,
@@ -483,7 +544,7 @@ pub(super) fn record_cluster_l1(
     }
 }
 
-/// Fast single-pass emitter for HarfRust-verified plain-ASCII LTR runs via [`AsciiShapeTable`].
+/// Fast single-pass emitter for `rune-font`-verified plain-ASCII LTR runs via [`AsciiShapeTable`].
 #[allow(clippy::too_many_arguments)]
 pub fn emit_ascii_run(
     builder: &mut ShapedParagraphBuilder,
@@ -513,7 +574,9 @@ pub fn emit_ascii_run(
     let mut run_multi_span = false;
 
     builder.clusters.reserve(bytes.len());
-    builder.cluster_style_indices.reserve(bytes.len());
+    if !char_style_indices.is_empty() {
+        builder.cluster_style_indices.reserve(bytes.len());
+    }
 
     emit_clean_ascii_slice(
         builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos,
@@ -562,11 +625,12 @@ fn emit_clean_ascii_slice(
     run_advance: &mut f32,
     run_multi_span: &mut bool,
 ) {
+    let track_styles = !char_style_indices.is_empty();
     let mut i = clean_start;
     while i < clean_end {
         let b = bytes[i];
         let info = infos[char_base + i];
-        let c_style = if char_style_indices.is_empty() { 0 } else { char_style_indices[char_base + i] };
+        let c_style = if track_styles { char_style_indices[char_base + i] } else { 0 };
         if c_style != run_style_idx {
             *run_multi_span = true;
             builder.has_multi_span_cluster = true;
@@ -576,7 +640,9 @@ fn emit_clean_ascii_slice(
                 (byte_base + i) as u32, 2, 0.0, builder.glyphs.len() as u32, 0, false,
                 Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
             ));
-            builder.cluster_style_indices.push(c_style);
+            if track_styles {
+                builder.cluster_style_indices.push(c_style);
+            }
             i += 2;
             continue;
         }
@@ -585,7 +651,9 @@ fn emit_clean_ascii_slice(
                 (byte_base + i) as u32, 1, 0.0, builder.glyphs.len() as u32, 0, false,
                 Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
             ));
-            builder.cluster_style_indices.push(c_style);
+            if track_styles {
+                builder.cluster_style_indices.push(c_style);
+            }
             i += 1;
             continue;
         }
@@ -607,13 +675,15 @@ fn emit_clean_ascii_slice(
             (byte_base + i) as u32, 1, adv, gid, 1, true,
             info.whitespace, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
         ));
-        builder.cluster_style_indices.push(c_style);
+        if track_styles {
+            builder.cluster_style_indices.push(c_style);
+        }
         i += 1;
     }
 }
 
 /// Emits a mixed clean+dirty plain-ASCII LTR run, stitching `AsciiShapeTable` clean slices with
-/// `harfrust`-shaped dirty spans left-to-right for 0-ULP parity.
+/// `rune-font`-shaped dirty spans left-to-right for 0-ULP parity.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_segmented_ascii_run(
     builder: &mut ShapedParagraphBuilder,
@@ -631,8 +701,8 @@ pub fn emit_segmented_ascii_run(
     table: &AsciiShapeTable,
     used_mask: u128,
     span_glyphs: &[(u32, u32, u32)],
-    glyph_infos: &[harfrust::GlyphInfo],
-    glyph_positions: &[harfrust::GlyphPosition],
+    glyph_infos: &[GlyphInfo],
+    glyph_positions: &[GlyphPosition],
 ) {
     let bytes = &text.as_bytes()[byte_range.clone()];
     if bytes.is_empty() { return; }
@@ -646,7 +716,9 @@ pub fn emit_segmented_ascii_run(
     let mut run_multi_span = false;
 
     builder.clusters.reserve(bytes.len());
-    builder.cluster_style_indices.reserve(bytes.len());
+    if !char_style_indices.is_empty() {
+        builder.cluster_style_indices.reserve(bytes.len());
+    }
 
     let mut cursor = 0_usize;
     let mut glyph_cursor = 0_usize;
@@ -659,7 +731,7 @@ pub fn emit_segmented_ascii_run(
                 &mut run_advance, &mut run_multi_span,
             );
         }
-        emit_harfrust_slice(
+        emit_shaped_slice(
             builder,
             text,
             char_range.start + d_start,

@@ -3,16 +3,16 @@ name = "rune-core"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Zero-GPU, zero-windowing foundation primitives for Rune: colour, design tokens, themes, vector shapes, state machines, clocks, off-UI tasks, tracked reads, growth curves, live values, latest-wins requests, launch marks, app directories, and preferences."
+description = "Zero-GPU, zero-windowing foundation primitives for Rune: colour, design tokens, themes, state machines, clocks, off-UI tasks, tracked reads, growth curves, live values, latest-wins requests, launch marks, app directories, and preferences."
 
 [features]
 default = ["jspi", "json"]
-# JSON serialization and parsing (`serde` + `serde_json`): `prefs::Prefs`, `Theme::from_json` /
-# `Theme::from_value`, `Tracked<T>` serde impls, and Bodymovin/dotLottie JSON parsing.
+# JSON serialization and parsing (`rune-json`): `prefs::Prefs`, `Theme::from_json`, and
+# `Theme::from_value`.
 # On by default; disable with `default-features = false` so lower-level crates (`rune-gpu`,
-# `rune-image`, `rune-paint`, `rune-present`, `rune-render`, `rune-spell`, `rune-text`) build
-# without `serde` or `serde_json` (`handoff::ReadyReceipt` keeps working either way).
-json = ["dep:serde", "dep:serde_json"]
+# `rune-image`, `rune-paint`, `rune-present`, `rune-render-core`, `rune-render-fx`, `rune-spell`, `rune-text`) build
+# without `rune-json` (`handoff::ReadyReceipt` keeps working either way).
+json = ["dep:rune-json"]
 # Web (`wasm32`): run `task::start_runners` on JS Promise Integration (JSPI) fibers so `task::wait`
 # and `task::sleep` can suspend task work on a `js_sys::Promise` without blocking the page.
 # Automatically compiled out under `target_feature = "atomics"` (where `js-sys` omits
@@ -22,35 +22,20 @@ json = ["dep:serde", "dep:serde_json"]
 jspi = []
 
 [dependencies]
+rune-json = { workspace = true, optional = true }
 rune-motion = { workspace = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Ole",
-    "Win32_System_Registry",
-    "Win32_System_Threading",
-    "Win32_System_Time",
-    "Win32_System_Variant",
-] }
+rune-win32 = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
+rune-time = { workspace = true }
 wasm-bindgen = { workspace = true }
-wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = ["Storage", "Window"] }
-web-time = "1"
 
 [[test]]
 name = "handoff_scrub"

@@ -1,6 +1,6 @@
 //! Scalar oracle for Rune's device-pixel instance stream, not a vector rasterizer.
 //! Basic operations use strict Rust f32 semantics (no mul_add or fast-math); all
-//! transcendentals use pinned libm. The canonical output is sRGB RGBA8, quantized
+//! transcendentals use `rune-libm`. The canonical output is sRGB RGBA8, quantized
 //! after each source-over operation, including clear. See research/24.
 
 #![forbid(unsafe_code)]
@@ -15,6 +15,7 @@ pub mod generate;
 pub mod gpu;
 #[cfg(all(test, feature = "gpu"))]
 mod gpu_tests;
+pub mod json;
 mod layer;
 mod shader;
 mod validate;
@@ -25,13 +26,11 @@ pub use blame::{
 };
 pub use compare::{Difference, PixelBlame, compare};
 
-use serde::{Deserialize, Serialize};
-
 pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 
 /// Same payload as rune::render::Instance; independent so the CPU lane has no
 /// window, GPU, system-font or platform dependency. Source metadata is a sidecar.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Primitive {
     pub node: u32,
     pub source: String,
@@ -44,19 +43,16 @@ pub struct Primitive {
     pub uv: [f32; 4],
     pub clip: [f32; 4],
     pub fade: [f32; 4],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_origin: Option<[f32; 4]>,
     /// For a layer (kind 8), `[turn, pivot_x, pivot_y]`: the composite turns `turn` radians
     /// clockwise about the pivot (device pixels).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<[f32; 3]>,
     /// Signed per-corner rounded-clip radii `[tl, tr, br, bl]` (`Instance::fade[3]`). Layers
     /// also carry theirs in `border` for saved replays.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_radii: Option<[f32; 4]>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Atlas {
     pub width: u32,
     pub height: u32,
@@ -64,14 +60,22 @@ pub struct Atlas {
 }
 impl Atlas {
     pub(crate) fn load(&self, x: i32, y: i32) -> f32 {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+        if x < 0 || y < 0 {
             return 0.0;
         }
-        self.data[(y as u32 * self.width + x as u32) as usize] as f32 / 255.0
+        let (x, y) = (x as u32, y as u32);
+        if x >= self.width || y >= self.height {
+            return 0.0;
+        }
+        (y as usize)
+            .checked_mul(self.width as usize)
+            .and_then(|o| o.checked_add(x as usize))
+            .and_then(|i| self.data.get(i))
+            .map_or(0.0, |&v| v as f32 / 255.0)
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Scene {
     pub width: u32,
     pub height: u32,
@@ -81,6 +85,8 @@ pub struct Scene {
 }
 /// The deepest nesting of layer scopes `validate` accepts.
 const MAX_LAYER_DEPTH: usize = 16;
+/// Maximum width or height (in device pixels) of a single offscreen layer target.
+pub(crate) const MAX_LAYER_TARGET_DIM: u32 = 8192;
 
 pub struct Frame {
     pub width: u32,
@@ -142,17 +148,7 @@ impl Frame {
             let p = &scene.primitives[cursor];
             if p.params[1] == 8.0 {
                 let close = layer::find_layer_close(&scene.primitives, cursor, end);
-                let clip_radii = if matches!(p.params[3], 3.0 | 5.0) { p.clip_radii.unwrap_or([0.0; 4]) } else { p.clip_radii.unwrap_or(p.border) };
-                let inline = !additive
-                    && p.params[3] == 0.0
-                    && p.fill[3] == 1.0
-                    && p.params[0] == 0.0
-                    && p.params[2] == 0.0
-                    && shader::pack_clip_radii(p.clip, clip_radii) == 0
-                    && layer::is_scissor_clip(p.clip, p.fade)
-                    && p.radii[3] == 0.0
-                    && p.turn.is_none();
-                if inline {
+                if layer::is_inline_layer(p, additive) {
                     let sub_scissor = if p.clip == NO_CLIP {
                         scissor
                     } else {
@@ -170,14 +166,13 @@ impl Frame {
                     }
                 } else if p.fill[3] > 0.0 {
                     let scope = layer::plan_scope(&scene.primitives, cursor, close, ctx);
-                    if scope.visible {
-                        let [lx, ly, rx, ry] = scope.target;
-                        let (lw, lh) = ((rx - lx) as u32, (ry - ly) as u32);
+                    if let Some(([lx, ly, rx, ry], lw, lh)) = checked_layer_target(&scope) {
+                        let len = lw as usize * lh as usize;
                         // Isolated layers accumulate in linear float (matching GPU Rgba16Float);
                         // PlusLighter blends children additively inside and saturates before compositing.
                         let layer_additive = p.params[0] == 1.0;
-                        let mut layer_buf = vec![[0.0f32; 4]; (lw * lh) as usize];
-                        let mut layer_owners = owners.as_ref().map(|_| vec![None; (lw * lh) as usize]);
+                        let mut layer_buf = vec![[0.0f32; 4]; len];
+                        let mut layer_owners = owners.as_ref().map(|_| vec![None; len]);
                         Self::render_range(
                             Target {
                                 origin: [lx, ly],
@@ -198,7 +193,7 @@ impl Frame {
                         let turn = if affine.is_some() || perspective.is_some() {
                             None
                         } else {
-                            p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, libm::sinf(a), libm::cosf(a), [px, py]))
+                            p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, rune_libm::sinf(a), rune_libm::cosf(a), [px, py]))
                         };
                         let [x0, y0, x1, y1] = match (perspective, affine, turn) {
                             (Some(h), _, _) => {
@@ -224,10 +219,10 @@ impl Frame {
                                 pixel_box(quad, [ox, oy], (tw, th), scissor)
                             }
                             (None, None, None) => [
-                                ((lx - ox).max(0) as u32).max(scissor[0]),
-                                ((ly - oy).max(0) as u32).max(scissor[1]),
-                                ((rx - ox).max(0) as u32).min(scissor[2]),
-                                ((ry - oy).max(0) as u32).min(scissor[3]),
+                                ((i64::from(lx) - i64::from(ox)).clamp(0, i64::from(tw)) as u32).max(scissor[0]),
+                                ((i64::from(ly) - i64::from(oy)).clamp(0, i64::from(th)) as u32).max(scissor[1]),
+                                ((i64::from(rx) - i64::from(ox)).clamp(0, i64::from(tw)) as u32).min(scissor[2]),
+                                ((i64::from(ry) - i64::from(oy)).clamp(0, i64::from(th)) as u32).min(scissor[3]),
                             ],
                         };
                         let alpha = p.fill[3].clamp(0.0, 1.0);
@@ -239,7 +234,7 @@ impl Frame {
                                 if cov <= 0.0 {
                                     continue;
                                 }
-                                let at = (y * tw + x) as usize;
+                                let at = y as usize * tw as usize + x as usize;
                                 let sample_uv = match (perspective, affine, turn) {
                                     (Some(_), _, _) => {
                                         let Some(inv) = persp_inv else { continue };
@@ -272,41 +267,46 @@ impl Frame {
                                 };
                                 let (src, src_owner) = match sample_uv {
                                     Some((ux, uy)) => {
-                                        let (bx, by) = (libm::floorf(ux), libm::floorf(uy));
-                                        let (fx, fy) = (ux - bx, uy - by);
-                                        let texel = |tx: i32, ty: i32| -> [f32; 4] {
-                                            if tx < 0 || ty < 0 || tx >= lw as i32 || ty >= lh as i32 {
-                                                return [0.0; 4];
-                                            }
-                                            let c = layer_buf[(ty as u32 * lw + tx as u32) as usize];
-                                            if layer_additive { c.map(|v| v.clamp(0.0, 1.0)) } else { c }
-                                        };
-                                        let (ix, iy) = (bx as i32, by as i32);
-                                        let (a, b) = (texel(ix, iy), texel(ix + 1, iy));
-                                        let (c, d) = (texel(ix, iy + 1), texel(ix + 1, iy + 1));
-                                        let color = std::array::from_fn(|k| {
-                                            let top = a[k] * (1.0 - fx) + b[k] * fx;
-                                            let bottom = c[k] * (1.0 - fx) + d[k] * fx;
-                                            top * (1.0 - fy) + bottom * fy
-                                        });
-                                        let owner = layer_owners.as_ref().and_then(|l_ids| {
-                                            let pick = |tx: i32, ty: i32| -> Option<usize> {
+                                        let (bx, by) = (rune_libm::floorf(ux), rune_libm::floorf(uy));
+                                        if !(bx >= -1.0 && by >= -1.0 && bx < lw as f32 && by < lh as f32) {
+                                            ([0.0; 4], None)
+                                        } else {
+                                            let (fx, fy) = (ux - bx, uy - by);
+                                            let texel = |tx: i32, ty: i32| -> [f32; 4] {
                                                 if tx < 0 || ty < 0 || tx >= lw as i32 || ty >= lh as i32 {
-                                                    return None;
+                                                    return [0.0; 4];
                                                 }
-                                                l_ids[(ty as u32 * lw + tx as u32) as usize]
+                                                let c = layer_buf[ty as usize * lw as usize + tx as usize];
+                                                if layer_additive { c.map(|v| v.clamp(0.0, 1.0)) } else { c }
                                             };
-                                            let (nx, ny) = (libm::roundf(ux) as i32, libm::roundf(uy) as i32);
-                                            pick(nx, ny)
-                                                .or_else(|| pick(ix, iy))
-                                                .or_else(|| pick(ix + 1, iy))
-                                                .or_else(|| pick(ix, iy + 1))
-                                                .or_else(|| pick(ix + 1, iy + 1))
-                                        });
-                                        (color, owner)
+                                            let (ix, iy) = (bx as i32, by as i32);
+                                            let (a, b) = (texel(ix, iy), texel(ix + 1, iy));
+                                            let (c, d) = (texel(ix, iy + 1), texel(ix + 1, iy + 1));
+                                            let color = std::array::from_fn(|k| {
+                                                let top = a[k] * (1.0 - fx) + b[k] * fx;
+                                                let bottom = c[k] * (1.0 - fx) + d[k] * fx;
+                                                top * (1.0 - fy) + bottom * fy
+                                            });
+                                            let owner = layer_owners.as_ref().and_then(|l_ids| {
+                                                let pick = |tx: i32, ty: i32| -> Option<usize> {
+                                                    if tx < 0 || ty < 0 || tx >= lw as i32 || ty >= lh as i32 {
+                                                        return None;
+                                                    }
+                                                    l_ids[ty as usize * lw as usize + tx as usize]
+                                                };
+                                                let (nx, ny) = (rune_libm::roundf(ux) as i32, rune_libm::roundf(uy) as i32);
+                                                pick(nx, ny)
+                                                    .or_else(|| pick(ix, iy))
+                                                    .or_else(|| pick(ix + 1, iy))
+                                                    .or_else(|| pick(ix, iy + 1))
+                                                    .or_else(|| pick(ix + 1, iy + 1))
+                                            });
+                                            (color, owner)
+                                        }
                                     }
                                     None => {
-                                        let l_at = (((oy + y as i32 - ly) as u32) * lw + ((ox + x as i32 - lx) as u32)) as usize;
+                                        let l_at = (i64::from(oy) + i64::from(y) - i64::from(ly)) as usize * lw as usize
+                                            + (i64::from(ox) + i64::from(x) - i64::from(lx)) as usize;
                                         let c = layer_buf[l_at];
                                         let color = if layer_additive { c.map(|v| v.clamp(0.0, 1.0)) } else { c };
                                         let owner = layer_owners.as_ref().and_then(|l_ids| l_ids[l_at]);
@@ -340,7 +340,7 @@ impl Frame {
                     if col[3] <= 0.0 {
                         continue;
                     }
-                    let at = (y * tw + x) as usize;
+                    let at = y as usize * tw as usize + x as usize;
                     target.blend(at, col, additive);
                     if let Some(ids) = owners.as_deref_mut() {
                         ids[at] = Some(cursor);
@@ -360,9 +360,30 @@ impl Frame {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let index = self.owners.as_ref()?[(y * self.width + x) as usize]?;
+        let index = self.owners.as_ref()?[y as usize * self.width as usize + x as usize]?;
         scene.primitives.get(index)
     }
+}
+
+fn checked_layer_target(scope: &layer::PlannedScope) -> Option<([i32; 4], u32, u32)> {
+    if !scope.visible {
+        return None;
+    }
+    let [te_x0, te_y0, te_x1, te_y1] = scope.target_edges;
+    let tw = f64::from(te_x1) - f64::from(te_x0);
+    let th = f64::from(te_y1) - f64::from(te_y0);
+    let max_f = f64::from(MAX_LAYER_TARGET_DIM);
+    if !tw.is_finite() || !th.is_finite() || tw <= 0.0 || th <= 0.0 || tw > max_f || th > max_f {
+        return None;
+    }
+    let [lx, ly, rx, ry] = scope.target;
+    let lw = i64::from(rx) - i64::from(lx);
+    let lh = i64::from(ry) - i64::from(ly);
+    let max_dim = i64::from(MAX_LAYER_TARGET_DIM);
+    if lw <= 0 || lh <= 0 || lw > max_dim || lh > max_dim {
+        return None;
+    }
+    Some(([lx, ly, rx, ry], lw as u32, lh as u32))
 }
 
 /// Device-pixel bounds `[x0, y0, x1, y1]` of `quad` in a target at `origin` of `size`, floored
@@ -372,10 +393,10 @@ impl Frame {
 fn pixel_box(quad: [f32; 4], [ox, oy]: [i32; 2], (tw, th): (u32, u32), scissor: [u32; 4]) -> [u32; 4] {
     let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
     [
-        edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
-        edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
-        edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
-        edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
+        edge(rune_libm::floorf(quad[0]), ox, tw).max(scissor[0]),
+        edge(rune_libm::floorf(quad[1]), oy, th).max(scissor[1]),
+        edge(rune_libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
+        edge(rune_libm::ceilf(quad[3]), oy, th).min(scissor[3]),
     ]
 }
 
@@ -432,9 +453,9 @@ pub(crate) fn encode(c: [f32; 4]) -> [u8; 4] {
         } else if v <= 0.0031308 {
             v * 12.92
         } else {
-            1.055 * libm::powf(v, 1.0 / 2.4) - 0.055
+            1.055 * rune_libm::powf(v, 1.0 / 2.4) - 0.055
         };
-        libm::roundf(v * 255.0) as u8
+        rune_libm::roundf(v * 255.0) as u8
     })
 }
 pub(crate) fn decode(c: [u8; 4]) -> [f32; 4] {
@@ -445,7 +466,7 @@ pub(crate) fn decode(c: [u8; 4]) -> [f32; 4] {
         } else if v <= 0.04045 {
             v / 12.92
         } else {
-            libm::powf((v + 0.055) / 1.055, 2.4)
+            rune_libm::powf((v + 0.055) / 1.055, 2.4)
         }
     })
 }

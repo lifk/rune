@@ -9,7 +9,7 @@ use crate::platform::embed_frame::{EmbedDamage, EmbedSurfaceEvent};
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::{AppSpec, runtime_for_configured};
+use crate::app::{AppSpec, runtime_for_configured};
 
 use super::{AttachedSurface, EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
@@ -95,7 +95,7 @@ impl LayerHostCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn from_core_animation_layer_with(
+    pub(super) unsafe fn from_core_animation_layer_with(
         layer: *mut c_void,
         viewport: (f32, f32),
         scale: f32,
@@ -117,7 +117,7 @@ impl LayerHostCore {
         )
     }
 
-    unsafe fn attach_core_animation_layer(
+    pub(super) unsafe fn attach_core_animation_layer(
         &mut self,
         rt: &mut RuntimeCore,
         layer: *mut c_void,
@@ -356,7 +356,7 @@ impl<S: 'static> LayerHost<S> {
         .map_err(String::from)
     }
 
-    #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
+    #[cfg(all(test, target_os = "macos"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn from_core_animation_layer_configured_with(
         layer: *mut c_void,
@@ -535,31 +535,9 @@ impl<S: 'static> LayerHost<S> {
         now: Instant,
     ) -> Self {
         let host_wake = wake.clone();
-        #[cfg(target_os = "ios")]
-        let (text_scale_wake, hour_cycle_wake) = (wake.clone(), wake.clone());
         let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
         #[cfg(target_os = "ios")]
-        {
-            rt.set_touch_controls(true);
-            rt.core_mut().host.open_urls_natively = true;
-            rt.core_mut().host.text_menus = true;
-            let text_scale = crate::platform::text_scale::current();
-            core.last_system_text_scale = text_scale;
-            rt.set_system_text_scale(text_scale);
-            let hc = crate::platform::hour_cycle::current();
-            core.last_system_hour_cycle = hc;
-            rt.core_mut().sync_os_hour_cycle(hc);
-            rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
-            rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
-            rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
-            rt.set_bold_text(crate::platform::preferences::bold_text());
-            rt.set_button_shapes(crate::platform::preferences::button_shapes());
-            rt.set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
-            rt.set_invert_colors(crate::platform::preferences::invert_colors());
-            rt.set_system_accent(crate::system_accent());
-            crate::platform::text_scale::follow_waker(text_scale_wake);
-            crate::platform::hour_cycle::follow_waker(hour_cycle_wake);
-        }
+        configure_ios_runtime(&mut core, rt.core_mut(), host_wake.clone());
         rt.set_wide_color_depth(wide_color_depth);
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
@@ -591,6 +569,31 @@ impl<S: 'static> LayerHost<S> {
             )
         }
     }
+
+}
+
+#[cfg(target_os = "ios")]
+pub(super) fn configure_ios_runtime(core: &mut LayerHostCore, rt: &mut RuntimeCore, wake: Waker) {
+    let (text_scale_wake, hour_cycle_wake) = (wake.clone(), wake);
+    rt.set_touch_controls(true);
+    rt.host.open_urls_natively = true;
+    rt.host.text_menus = true;
+    let text_scale = crate::platform::text_scale::current();
+    core.last_system_text_scale = text_scale;
+    rt.set_system_text_scale(text_scale);
+    let hc = crate::platform::hour_cycle::current();
+    core.last_system_hour_cycle = hc;
+    rt.sync_os_hour_cycle(hc);
+    rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
+    rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+    rt.set_bold_text(crate::platform::preferences::bold_text());
+    rt.set_button_shapes(crate::platform::preferences::button_shapes());
+    rt.set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
+    rt.set_invert_colors(crate::platform::preferences::invert_colors());
+    rt.set_system_accent(crate::system_accent());
+    crate::platform::text_scale::follow_waker(text_scale_wake);
+    crate::platform::hour_cycle::follow_waker(hour_cycle_wake);
 }
 
 pub(super) fn sync_embed_copy_src(

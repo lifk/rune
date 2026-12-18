@@ -6,7 +6,7 @@
 use core::time::Duration;
 use std::sync::{Arc, Mutex, Weak};
 
-use ash::{khr, vk};
+use super::vk_ffi as vk;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use super::{VulkanError, lock_unpoison};
@@ -56,11 +56,11 @@ impl Drop for VulkanSurfaceHandle {
     fn drop(&mut self) {
         match &mut self.destroy {
             SurfaceDestroyer::Live { instance } => {
-                if let Some(loader) = instance.surface_loader.as_ref() {
+                if instance.raw.has_surface() {
                     // SAFETY: all swapchain generations and retired swapchains referencing this
                     // surface have already destroyed their `VkSwapchainKHR` and dropped their
                     // `Arc<VulkanSurfaceHandle>`; `instance` stays alive until after this call.
-                    unsafe { loader.destroy_surface(self.raw, None) };
+                    unsafe { instance.raw.destroy_surface(self.raw) };
                 }
             }
             #[cfg(test)]
@@ -73,11 +73,47 @@ impl Drop for VulkanSurfaceHandle {
     }
 }
 
-/// Direct Vulkan window surface (`VkSurfaceKHR`) with an optional active `VulkanSwapchain`.
+enum SurfaceState {
+    Unconfigured,
+    Occluded {
+        device: Arc<VulkanDeviceShared>,
+        config: SurfaceConfiguration,
+    },
+    Active(Arc<VulkanSwapchain>),
+}
+
+impl SurfaceState {
+    fn into_active(self) -> Option<Arc<VulkanSwapchain>> {
+        match self {
+            Self::Active(sc) => Some(sc),
+            Self::Unconfigured | Self::Occluded { .. } => None,
+        }
+    }
+
+    fn as_active(&self) -> Option<&Arc<VulkanSwapchain>> {
+        match self {
+            Self::Active(sc) => Some(sc),
+            Self::Unconfigured | Self::Occluded { .. } => None,
+        }
+    }
+}
+
+enum PromoteStep {
+    Ready(Arc<VulkanSwapchain>),
+    Status(SurfaceStatus),
+    Create(Arc<VulkanDeviceShared>, SurfaceConfiguration),
+}
+
+/// Direct Vulkan window surface (`VkSurfaceKHR`) with its current lifecycle state.
 pub struct VulkanSurface {
     instance: Arc<VulkanInstanceShared>,
     surface_handle: Arc<VulkanSurfaceHandle>,
-    swapchain: Mutex<Option<VulkanSwapchain>>,
+    /// Serializes swapchain creation, reconfiguration, unconfiguration, and `Occluded -> Active`
+    /// promotion so competing `VkSwapchainKHR`s cannot be created for the same `VkSurfaceKHR`
+    /// (`VUID-VkSwapchainCreateInfoKHR-surface-01270`). Strictly ordered outside `state` and never
+    /// held across `acquire`, `present`, `discard`, or `retire_displaced_swapchain`.
+    config_lock: Mutex<()>,
+    state: Mutex<SurfaceState>,
     configured_devices: Mutex<Vec<Weak<VulkanDeviceShared>>>,
 }
 
@@ -96,7 +132,7 @@ impl VulkanInstance {
         display: Option<RawDisplayHandle>,
         window: RawWindowHandle,
     ) -> Result<VulkanSurface, CreateSurfaceError> {
-        if self.shared.surface_loader.is_none() {
+        if !self.supports_extension(vk::KHR_SURFACE_NAME) || !self.shared.raw.has_surface() {
             return Err(CreateSurfaceError::from_message(
                 "VK_KHR_surface is not enabled on this Vulkan instance",
             ));
@@ -105,20 +141,18 @@ impl VulkanInstance {
         let raw = match (display, window) {
             #[cfg(target_os = "linux")]
             (Some(RawDisplayHandle::Wayland(d)), RawWindowHandle::Wayland(w)) => {
-                if !self.supports_extension(khr::wayland_surface::NAME) {
+                if !self.supports_extension(vk::KHR_WAYLAND_SURFACE_NAME) {
                     return Err(CreateSurfaceError::from_message(
                         "VK_KHR_wayland_surface is not supported by the Vulkan driver",
                     ));
                 }
-                let loader = khr::wayland_surface::Instance::new(
-                    &self.shared.entry,
-                    &self.shared.raw,
-                );
-                let info = vk::WaylandSurfaceCreateInfoKHR::default()
-                    .display(d.display.as_ptr())
-                    .surface(w.surface.as_ptr());
+                let info = vk::WaylandSurfaceCreateInfoKHR {
+                    display: d.display.as_ptr(),
+                    surface: w.surface.as_ptr(),
+                    ..Default::default()
+                };
                 // SAFETY: caller guarantees `display` and `surface` are live Wayland pointers.
-                unsafe { loader.create_wayland_surface(&info, None) }.map_err(|e| {
+                unsafe { self.shared.raw.create_wayland_surface(&info) }.map_err(|e| {
                     CreateSurfaceError::from_message(format!(
                         "vkCreateWaylandSurfaceKHR failed: {e:?}"
                     ))
@@ -126,7 +160,7 @@ impl VulkanInstance {
             }
             #[cfg(target_os = "linux")]
             (Some(RawDisplayHandle::Xcb(d)), RawWindowHandle::Xcb(w)) => {
-                if !self.supports_extension(khr::xcb_surface::NAME) {
+                if !self.supports_extension(vk::KHR_XCB_SURFACE_NAME) {
                     return Err(CreateSurfaceError::from_message(
                         "VK_KHR_xcb_surface is not supported by the Vulkan driver",
                     ));
@@ -136,13 +170,13 @@ impl VulkanInstance {
                         "XCB display handle has null connection pointer",
                     ));
                 };
-                let loader =
-                    khr::xcb_surface::Instance::new(&self.shared.entry, &self.shared.raw);
-                let info = vk::XcbSurfaceCreateInfoKHR::default()
-                    .connection(conn.as_ptr())
-                    .window(w.window.get());
+                let info = vk::XcbSurfaceCreateInfoKHR {
+                    connection: conn.as_ptr(),
+                    window: w.window.get(),
+                    ..Default::default()
+                };
                 // SAFETY: caller guarantees `connection` and `window` are valid live XCB handles.
-                unsafe { loader.create_xcb_surface(&info, None) }.map_err(|e| {
+                unsafe { self.shared.raw.create_xcb_surface(&info) }.map_err(|e| {
                     CreateSurfaceError::from_message(format!(
                         "vkCreateXcbSurfaceKHR failed: {e:?}"
                     ))
@@ -150,7 +184,7 @@ impl VulkanInstance {
             }
             #[cfg(target_os = "linux")]
             (Some(RawDisplayHandle::Xlib(d)), RawWindowHandle::Xlib(w)) => {
-                if !self.supports_extension(khr::xlib_surface::NAME) {
+                if !self.supports_extension(vk::KHR_XLIB_SURFACE_NAME) {
                     return Err(CreateSurfaceError::from_message(
                         "VK_KHR_xlib_surface is not supported by the Vulkan driver",
                     ));
@@ -160,13 +194,13 @@ impl VulkanInstance {
                         "Xlib display handle has null Display pointer",
                     ));
                 };
-                let loader =
-                    khr::xlib_surface::Instance::new(&self.shared.entry, &self.shared.raw);
-                let info = vk::XlibSurfaceCreateInfoKHR::default()
-                    .dpy(dpy.as_ptr())
-                    .window(w.window);
+                let info = vk::XlibSurfaceCreateInfoKHR {
+                    dpy: dpy.as_ptr(),
+                    window: w.window,
+                    ..Default::default()
+                };
                 // SAFETY: caller guarantees `dpy` and `window` are valid live Xlib handles.
-                unsafe { loader.create_xlib_surface(&info, None) }.map_err(|e| {
+                unsafe { self.shared.raw.create_xlib_surface(&info) }.map_err(|e| {
                     CreateSurfaceError::from_message(format!(
                         "vkCreateXlibSurfaceKHR failed: {e:?}"
                     ))
@@ -174,17 +208,17 @@ impl VulkanInstance {
             }
             #[cfg(target_os = "android")]
             (_, RawWindowHandle::AndroidNdk(w)) => {
-                if !self.supports_extension(khr::android_surface::NAME) {
+                if !self.supports_extension(vk::KHR_ANDROID_SURFACE_NAME) {
                     return Err(CreateSurfaceError::from_message(
                         "VK_KHR_android_surface is not supported by the Vulkan driver",
                     ));
                 }
-                let loader =
-                    khr::android_surface::Instance::new(&self.shared.entry, &self.shared.raw);
-                let info =
-                    vk::AndroidSurfaceCreateInfoKHR::default().window(w.a_native_window.as_ptr());
+                let info = vk::AndroidSurfaceCreateInfoKHR {
+                    window: w.a_native_window.as_ptr(),
+                    ..Default::default()
+                };
                 // SAFETY: caller guarantees `a_native_window` is a valid live `ANativeWindow*`.
-                unsafe { loader.create_android_surface(&info, None) }.map_err(|e| {
+                unsafe { self.shared.raw.create_android_surface(&info) }.map_err(|e| {
                     CreateSurfaceError::from_message(format!(
                         "vkCreateAndroidSurfaceKHR failed: {e:?}"
                     ))
@@ -200,7 +234,8 @@ impl VulkanInstance {
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
             surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw)),
-            swapchain: Mutex::new(None),
+            config_lock: Mutex::new(()),
+            state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
         })
     }
@@ -214,7 +249,7 @@ impl VulkanInstance {
         &self,
         raw: vk::SurfaceKHR,
     ) -> Result<VulkanSurface, CreateSurfaceError> {
-        if self.shared.surface_loader.is_none() {
+        if !self.supports_extension(vk::KHR_SURFACE_NAME) || !self.shared.raw.has_surface() {
             return Err(CreateSurfaceError::from_message(
                 "VK_KHR_surface is not enabled on this Vulkan instance",
             ));
@@ -222,13 +257,28 @@ impl VulkanInstance {
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
             surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw)),
-            swapchain: Mutex::new(None),
+            config_lock: Mutex::new(()),
+            state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
         })
     }
 }
 
 impl VulkanSurface {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        instance: Arc<VulkanInstanceShared>,
+        surface_handle: Arc<VulkanSurfaceHandle>,
+    ) -> Self {
+        Self {
+            instance,
+            surface_handle,
+            config_lock: Mutex::new(()),
+            state: Mutex::new(SurfaceState::Unconfigured),
+            configured_devices: Mutex::new(Vec::new()),
+        }
+    }
+
     #[must_use]
     pub fn raw(&self) -> vk::SurfaceKHR {
         self.surface_handle.raw
@@ -237,13 +287,13 @@ impl VulkanSurface {
     /// Checks whether `adapter`'s graphics queue family supports presenting to this surface.
     #[must_use]
     pub fn is_adapter_supported(&self, adapter: &VulkanAdapter) -> bool {
-        let Some(loader) = self.instance.surface_loader.as_ref() else {
+        if !self.instance.raw.has_surface() {
             return false;
-        };
+        }
         let raw = self.surface_handle.raw;
         // SAFETY: `adapter.physical_device` and `raw` belong to the same `VkInstance`.
         unsafe {
-            loader.get_physical_device_surface_support(
+            self.instance.raw.get_physical_device_surface_support(
                 adapter.physical_device,
                 adapter.graphics_queue_family,
                 raw,
@@ -257,25 +307,23 @@ impl VulkanSurface {
         &self,
         adapter: &VulkanAdapter,
     ) -> Result<SurfaceCapabilities, VulkanError> {
-        let loader = self
-            .instance
-            .surface_loader
-            .as_ref()
-            .ok_or(VulkanError::Unsupported("VK_KHR_surface"))?;
+        if !self.instance.raw.has_surface() {
+            return Err(VulkanError::Unsupported("VK_KHR_surface"));
+        }
         let raw = self.surface_handle.raw;
         // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
         let caps = unsafe {
-            loader.get_physical_device_surface_capabilities(adapter.physical_device, raw)
+            self.instance.raw.get_physical_device_surface_capabilities(adapter.physical_device, raw)
         }
         .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
         // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
         let vk_formats = unsafe {
-            loader.get_physical_device_surface_formats(adapter.physical_device, raw)
+            self.instance.raw.get_physical_device_surface_formats(adapter.physical_device, raw)
         }
         .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?;
         // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
         let vk_modes = unsafe {
-            loader.get_physical_device_surface_present_modes(adapter.physical_device, raw)
+            self.instance.raw.get_physical_device_surface_present_modes(adapter.physical_device, raw)
         }
         .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
 
@@ -373,46 +421,160 @@ impl VulkanSurface {
     }
 
     /// Configures or reconfigures the active `VkSwapchainKHR` on `device`.
+    ///
+    /// When the surface currently reports a zero extent (minimized or occluded), stores the
+    /// requested configuration in `Occluded` state so [`Self::acquire_next_texture`] returns
+    /// [`SurfaceStatus::Occluded`] and lazily promotes back to active once non-zero.
     pub fn configure(
         &self,
         device: &VulkanDevice,
         config: &SurfaceConfiguration,
     ) -> Result<(), VulkanError> {
-        if !Arc::ptr_eq(&self.instance, &device.shared.instance) {
+        self.configure_with(&device.shared, config, |dev, cfg, old| {
+            VulkanSwapchain::create(dev, &self.surface_handle, cfg, old)
+        })
+    }
+
+    pub(crate) fn configure_with<F>(
+        &self,
+        device: &Arc<VulkanDeviceShared>,
+        config: &SurfaceConfiguration,
+        create: F,
+    ) -> Result<(), VulkanError>
+    where
+        F: FnOnce(
+            &Arc<VulkanDeviceShared>,
+            &SurfaceConfiguration,
+            Option<&VulkanSwapchain>,
+        ) -> Result<Option<VulkanSwapchain>, VulkanError>,
+    {
+        if !Arc::ptr_eq(&self.instance, &device.instance) {
             return Err(VulkanError::InvalidArgument("surface and device belong to different Vulkan instances"));
         }
-        self.record_configured_device(&device.shared);
-        let mut slot = lock_unpoison(&self.swapchain);
-        let old = slot.take();
-        drop(slot);
-
-        let created = VulkanSwapchain::create(&device.shared, &self.surface_handle, config, old)?;
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        let displaced = slot.replace(created);
-        drop(slot);
-        drop(displaced);
-        Ok(())
-    }
-
-    /// Unconfigures and destroys the active swapchain outside the surface lock.
-    pub fn unconfigure(&self) {
-        let old = {
-            let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-            slot.take()
+        if config.width == 0 || config.height == 0 {
+            return Err(VulkanError::InvalidArgument("swapchain extent must be non-zero"));
+        }
+        self.record_configured_device(device);
+        let _cfg = lock_unpoison(&self.config_lock);
+        let old = lock_unpoison(&self.state).as_active().cloned();
+        let create_res = {
+            let _old_op = old.as_ref().map(|sc| sc.lock_for_retire());
+            let res = create(device, config, old.as_deref());
+            if let Some(sc) = old.as_ref() {
+                sc.mark_retired();
+            }
+            res
         };
+        let (result, next) = match create_res {
+            Ok(Some(sc)) => (Ok(()), SurfaceState::Active(Arc::new(sc))),
+            Ok(None) => (
+                Ok(()),
+                SurfaceState::Occluded {
+                    device: Arc::clone(device),
+                    config: config.clone(),
+                },
+            ),
+            Err(err) => (Err(err), SurfaceState::Unconfigured),
+        };
+        let displaced = {
+            let mut state = lock_unpoison(&self.state);
+            core::mem::replace(&mut *state, next)
+        }
+        .into_active();
+        drop(_cfg);
         drop(old);
+        retire_displaced_swapchain(displaced);
+        result
     }
 
-    /// Acquires the next swapchain image, honoring any one-shot timeout cap.
+    /// Unconfigures and safely retires any active swapchain outside the surface locks.
+    pub fn unconfigure(&self) {
+        let _cfg = lock_unpoison(&self.config_lock);
+        let old = {
+            let mut state = lock_unpoison(&self.state);
+            core::mem::replace(&mut *state, SurfaceState::Unconfigured)
+        }
+        .into_active();
+        if let Some(sc) = old.as_ref() {
+            sc.retire_now();
+        }
+        drop(_cfg);
+        retire_displaced_swapchain(old);
+    }
+
+    /// Acquires the next swapchain image, honoring any one-shot timeout cap and lazily promoting an
+    /// occluded surface back to active once it reports a non-zero extent.
+    ///
+    /// Clones `Arc<VulkanSwapchain>` and drops `state` (and `config_lock` after promotion) before
+    /// invoking [`VulkanSwapchain::acquire`] so reentrant callbacks fired while polling fences can
+    /// never deadlock on the surface locks.
     pub fn acquire_next_texture(
         &self,
         timeout: Option<Duration>,
     ) -> Result<AcquireOutcome, VulkanError> {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sc) = slot.as_mut() else {
-            return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
+        let active = {
+            let state = lock_unpoison(&self.state);
+            match &*state {
+                SurfaceState::Active(sc) => Some(Arc::clone(sc)),
+                SurfaceState::Unconfigured => {
+                    return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
+                }
+                SurfaceState::Occluded { device, .. } => {
+                    if device.is_lost() {
+                        return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
+                    }
+                    None
+                }
+            }
+        };
+        let sc = match active {
+            Some(sc) => sc,
+            None => match self.promote_occluded_with(|device, config| {
+                VulkanSwapchain::create(device, &self.surface_handle, config, None)
+            })? {
+                Ok(sc) => sc,
+                Err(status) => return Ok(AcquireOutcome::Status(status)),
+            },
         };
         sc.acquire(timeout)
+    }
+
+    pub(crate) fn promote_occluded_with<F>(
+        &self,
+        create: F,
+    ) -> Result<Result<Arc<VulkanSwapchain>, SurfaceStatus>, VulkanError>
+    where
+        F: FnOnce(
+            &Arc<VulkanDeviceShared>,
+            &SurfaceConfiguration,
+        ) -> Result<Option<VulkanSwapchain>, VulkanError>,
+    {
+        let _cfg = lock_unpoison(&self.config_lock);
+        let step = {
+            let state = lock_unpoison(&self.state);
+            match &*state {
+                SurfaceState::Active(sc) => PromoteStep::Ready(Arc::clone(sc)),
+                SurfaceState::Unconfigured => PromoteStep::Status(SurfaceStatus::Lost),
+                SurfaceState::Occluded { device, .. } if device.is_lost() => {
+                    PromoteStep::Status(SurfaceStatus::Lost)
+                }
+                SurfaceState::Occluded { device, config } => {
+                    PromoteStep::Create(Arc::clone(device), config.clone())
+                }
+            }
+        };
+        match step {
+            PromoteStep::Ready(sc) => Ok(Ok(sc)),
+            PromoteStep::Status(status) => Ok(Err(status)),
+            PromoteStep::Create(device, config) => {
+                let Some(created) = create(&device, &config)? else {
+                    return Ok(Err(SurfaceStatus::Occluded));
+                };
+                let arc = Arc::new(created);
+                *lock_unpoison(&self.state) = SurfaceState::Active(Arc::clone(&arc));
+                Ok(Ok(arc))
+            }
+        }
     }
 
     /// Presents `texture` on `queue`, forwarding clamped `VK_KHR_incremental_present` rectangles
@@ -422,8 +584,9 @@ impl VulkanSurface {
         queue: &VulkanQueue,
         texture: VulkanSurfaceTexture,
     ) -> Result<SurfaceStatus, VulkanError> {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sc) = slot.as_mut() else {
+        let sc = lock_unpoison(&self.state).as_active().cloned();
+        let Some(sc) = sc else {
+            drop(texture);
             return Ok(SurfaceStatus::Lost);
         };
         sc.present(queue, texture)
@@ -431,36 +594,50 @@ impl VulkanSurface {
 
     /// Discards an acquired surface texture without presenting and clears staged present rects.
     pub fn discard(&self, texture: VulkanSurfaceTexture) {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sc) = slot.as_mut() {
+        let sc = lock_unpoison(&self.state).as_active().cloned();
+        if let Some(sc) = sc {
             sc.discard(texture);
+        } else {
+            drop(texture);
         }
     }
 
     /// Stages partial present damage rectangles (`[left, top, right, bottom]` px) for the next
     /// present via `VK_KHR_incremental_present`.
     pub fn set_present_rects(&self, rects: &[[i32; 4]]) {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sc) = slot.as_mut() {
+        if let Some(sc) = lock_unpoison(&self.state).as_active() {
             sc.set_present_rects(rects);
         }
     }
 
     #[must_use]
     pub fn presents_rects(&self) -> bool {
-        let slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().is_some_and(VulkanSwapchain::presents_rects)
+        lock_unpoison(&self.state).as_active().is_some_and(|sc| sc.presents_rects())
     }
 
     /// Sets a one-shot timeout cap on the next `acquire_next_texture` call.
     pub fn set_next_acquire_timeout(&self, timeout: Option<Duration>) -> bool {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sc) = slot.as_mut() {
+        if let Some(sc) = lock_unpoison(&self.state).as_active() {
             sc.set_next_acquire_timeout(timeout);
             true
         } else {
             false
         }
+    }
+}
+
+/// Safely retires a displaced swapchain strictly outside `VulkanSurface::state` and `config_lock`.
+///
+/// When `sc` has ever run `vkQueuePresentKHR`, waits for `graphics_queue` idle before dropping so
+/// `SwapchainGeneration::drop` cannot destroy the swapchain or its present semaphores while a
+/// queued present is still reading them; if waiting fails without device loss, marks the
+/// generation for deferred retirement (honored even if another `Arc<VulkanSwapchain>` exits later).
+fn retire_displaced_swapchain(old: Option<Arc<VulkanSwapchain>>) {
+    if let Some(sc) = old {
+        if sc.has_presented() && !wait_graphics_queue_idle(sc.device()) {
+            sc.defer_retirement();
+        }
+        drop(sc);
     }
 }
 
@@ -504,9 +681,10 @@ pub(crate) fn wait_graphics_queue_idle(shared: &VulkanDeviceShared) -> bool {
 impl Drop for VulkanSurface {
     fn drop(&mut self) {
         let old = {
-            let mut slot = lock_unpoison(&self.swapchain);
-            slot.take()
-        };
+            let mut state = lock_unpoison(&self.state);
+            core::mem::replace(&mut *state, SurfaceState::Unconfigured)
+        }
+        .into_active();
         let mut live_devices: Vec<Arc<VulkanDeviceShared>> = {
             let mut devs = lock_unpoison(&self.configured_devices);
             core::mem::take(&mut *devs)

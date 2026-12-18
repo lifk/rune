@@ -10,7 +10,7 @@ pub(super) use piece::{inside, move_line_columns, no_wrap_ranges_in, pills_in, s
 pub(crate) use pool::clear_paragraph_vec_pool;
 pub(super) use pool::{recycle_paragraph_vec, reserve_paragraph_growth, take_paragraph_vec};
 pub use shifts::{ResolvedParagraph, ResolvedParagraphs};
-pub(super) use shifts::{ShiftCursor, ShiftDelta, ShiftTable, materialize_prefix};
+pub(super) use shifts::{SAFE_F32_MONO_LIMIT, ShiftCursor, ShiftDelta, ShiftTable, fill_anchor, fill_band, materialize_prefix, pick_in_fill_band};
 
 /// A text node's layout: one paragraph layout, a multi-column flow over one layout, or a
 /// by-paragraph field's stack of them.
@@ -107,15 +107,15 @@ thread_local! {
 /// `max`) so shrinking the widest paragraph on Backspace resolves the new document max in O(1)
 /// without scanning every paragraph.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Top2Width {
-    pub(super) max: f32,
-    pub(super) second: f32,
-    pub(super) max_count: u32,
+pub(crate) struct Top2Width {
+    pub(crate) max: f32,
+    pub(crate) second: f32,
+    pub(crate) max_count: u32,
 }
 
 impl Top2Width {
     #[inline]
-    pub(super) fn push(&mut self, w: f32) {
+    pub(crate) fn push(&mut self, w: f32) {
         if w > self.max {
             self.second = self.max;
             self.max = w;
@@ -138,7 +138,7 @@ impl Top2Width {
 
     pub(super) fn scan_paragraphs(paragraphs: &[Paragraph]) -> (Self, Self) { note_top2_scan(); Self::scan_paragraphs_uncounted(paragraphs) }
 
-    pub(super) fn try_update(
+    pub(crate) fn try_update(
         self,
         old_max_hits: u32,
         old_touched_second: bool,
@@ -359,9 +359,9 @@ impl ParagraphLayout {
         self.span_proof
     }
 
-    /// Character advances for waiting start-aligned ASCII paragraphs (`a11y::text::lines`).
+    /// Character advances for waiting ASCII paragraphs (`a11y::text::lines`).
     pub fn waiting_ascii(&self) -> Option<&AsciiLine> {
-        self.lazy.as_deref().filter(|_| self.align == Alignment::Start).map(|l| &*l.ascii)
+        self.lazy.as_deref().map(|l| &*l.ascii)
     }
 
     /// Widest line width (device px) when this layout is unwrapped (`max_width.is_none()`),
@@ -575,7 +575,8 @@ pub struct Paragraph {
     raw_start: u32,
     raw_end: u32,
     raw_y: f32,
-    /// Fractional vertical phase (`y - y.floor()`) a wrapped paragraph's lines were broken from.
+    /// Fractional vertical phase (`y - y.floor()`) a wrapped shaped paragraph's lines were broken
+    /// from, or signed rounding remainder (`y - y.round()`) for an unshaped waiting record.
     pub(crate) y_frac: f32,
     pub height: f32,
     /// Its layout's width and full width, so a later edit that keeps it reads neither from it.
@@ -602,6 +603,7 @@ impl Paragraph {
     const FLAG_SHAPED: u8 = 1 << 1;
     const FLAG_RUN: u8 = 1 << 2;
     const FLAG_BASE_CLEAN: u8 = 1 << 3;
+    const FLAG_FIXED_WRAP: u8 = 1 << 4;
     const VISUAL_LINES_OVERFLOW: u16 = u16::MAX;
 
     #[inline] fn sat_u32(n: usize) -> u32 { u32::try_from(n).unwrap_or(u32::MAX) }
@@ -617,6 +619,9 @@ impl Paragraph {
     }
     #[inline] pub(super) const fn is_base_clean(&self) -> bool { self.flags & Self::FLAG_BASE_CLEAN != 0 }
     #[inline] pub(super) fn set_base_clean(&mut self, clean: bool) { if clean { self.flags |= Self::FLAG_BASE_CLEAN; } else { self.flags &= !Self::FLAG_BASE_CLEAN; } }
+    #[inline] pub(super) const fn is_fixed_wrap(&self) -> bool { self.flags & Self::FLAG_FIXED_WRAP != 0 }
+    #[inline] pub(super) fn set_fixed_wrap(&mut self, wrapped: bool) { if wrapped { self.flags |= Self::FLAG_FIXED_WRAP; } else { self.flags &= !Self::FLAG_FIXED_WRAP; } }
+    #[inline] pub(super) fn with_waiting_meta(mut self, full_width: f32, fixed_wrap: bool) -> Self { self.widths[1] = full_width; self.set_fixed_wrap(fixed_wrap); self }
 
     #[inline]
     fn compute_visual_lines_cap(shaped: bool, is_blank: bool, layout_len: usize, lines: u32) -> u16 {
@@ -667,6 +672,14 @@ impl Paragraph {
         }
     }
 
+    /// Splits unrounded vertical cursor `y` into `(raw_y, signed_remainder)` for a waiting record.
+    #[inline]
+    pub(super) fn waiting_y_parts(y: f64) -> (f32, f32) {
+        let py = y.round() as f32;
+        let rem = (y - f64::from(py)) as f32;
+        (py, if rem == 0.0 { 0.0 } else { rem })
+    }
+
     /// Constructs an unshaped waiting paragraph or packed waiting run at vertical cursor `y`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -675,8 +688,9 @@ impl Paragraph {
         extra: Option<Box<ParagraphExtra>>, layout: Rc<BrokenParagraph>, lines: u32, line_offset: u32, flow: Flow, run: bool,
     ) -> Self {
         let visual_lines_cap = Self::compute_visual_lines_cap(false, false, 0, lines);
+        let (raw_y, y_frac) = Self::waiting_y_parts(y);
         Self {
-            raw_start: Self::sat_u32(start), raw_end: Self::sat_u32(end), raw_y: y.round() as f32, y_frac: 0.0, height,
+            raw_start: Self::sat_u32(start), raw_end: Self::sat_u32(end), raw_y, y_frac, height,
             widths: [width, width], key, extra, layout, lines, raw_line_offset: line_offset, flags: Self::pack_flags(flow, false, run), visual_lines_cap,
         }
     }
@@ -691,7 +705,7 @@ impl Paragraph {
     #[inline] pub const fn is_shaped(&self) -> bool { self.flags & Self::FLAG_SHAPED != 0 }
     #[inline] pub(super) fn set_shaped(&mut self, shaped: bool) { if shaped { self.flags |= Self::FLAG_SHAPED; } else { self.flags &= !Self::FLAG_SHAPED; } self.refresh_visual_lines(); }
     /// Whether this record is a compact waiting run of lines (`keying` / `lazy`).
-    #[inline] pub(super) const fn is_run(&self) -> bool { self.flags & Self::FLAG_RUN != 0 }
+    #[doc(hidden)] #[inline] pub const fn is_run(&self) -> bool { self.flags & Self::FLAG_RUN != 0 }
     #[cfg(test)] #[inline] pub(super) fn set_run(&mut self, run: bool) { if run { self.flags |= Self::FLAG_RUN; } else { self.flags &= !Self::FLAG_RUN; } }
     /// Its pills' labels, as bytes from `self.raw_start`, each shaped between FSI and PDI.
     #[inline] pub(super) fn isolates(&self) -> &[(u32, u32)] { self.extra.as_deref().map_or(&[], |e| &e.isolates) }

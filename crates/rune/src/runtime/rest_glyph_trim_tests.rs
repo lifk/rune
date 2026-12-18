@@ -1,3 +1,7 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, el, text};
 
 #[test]
@@ -125,7 +129,7 @@ fn text_quads_per_page_validation_keeps_page0_warm_across_page1_reclaim() {
     rt.frame(0.0);
 
     // Warm TextQuads on page 0.
-    rt.paint.keep.off_once = true;
+    rt.paint.keep.or_insert().off_once = true;
     rt.frame(1.0 / 60.0);
     let hits_before = rt.paint.quads_copied();
     assert!(hits_before >= 2, "expected page-0 TextQuads hits, got {hits_before}");
@@ -140,7 +144,7 @@ fn text_quads_per_page_validation_keeps_page0_warm_across_page1_reclaim() {
 
     // Two frames touching only page 0 leave overflow page 1 `Use::Idle`.
     for _ in 0..2 {
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 60.0);
     }
     let hits_before_trim = rt.paint.quads_copied();
@@ -153,7 +157,7 @@ fn text_quads_per_page_validation_keeps_page0_warm_across_page1_reclaim() {
         "ColdTrim must evict and pop trailing Use::Idle overflow page 1"
     );
 
-    rt.paint.keep.off_once = true;
+    rt.paint.keep.or_insert().off_once = true;
     rt.frame(1.0 / 60.0);
     assert!(
         rt.paint.quads_copied() >= hits_before_trim + 2,
@@ -198,13 +202,24 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
     drain_atlas(&mut rt);
     rt.invalidate();
     rt.frame(1.0 / 60.0);
-    assert!(rt.core().paint.fast.idle_stamp.is_some(), "idle_stamp arms on steady frame");
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some(), "idle_stamp arms on steady frame");
 
-    // 1. ColdTrim with no reclaimable idle page leaves `cycles.paint` and `commit.dirty` untouched.
+    // 1. ColdTrim and active `trim_unused` with no reclaimable idle page leave `cycles.paint`,
+    // `idle_stamp`, and `commit.dirty` untouched so quiet follow-up frames skip rebuilding.
     let paint_cycle_before_noop = rt.paint_count();
+    let skips_before_noop = rt.core().paint.fast.or_init().idle_build_skips;
     rt.core_mut().trim_after_view_close();
     assert_eq!(rt.paint_count(), paint_cycle_before_noop);
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some(), "no-op ColdTrim must preserve IdlePaintStamp");
     assert!(!rt.core().commit.dirty);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_count(), paint_cycle_before_noop);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, skips_before_noop + 1);
+    rt.core_mut().trim_unused();
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some(), "active trim_unused must preserve IdlePaintStamp");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_count(), paint_cycle_before_noop);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, skips_before_noop + 2);
 
     // 2. Open an overflow page (`page 1`), drain dirty rects, let 2 builds mark page 1 `Use::Idle`.
     assert!(rt.text.icon_quad(&BIG_ICON, 1030, [0.0, 0.0]).is_some());
@@ -215,22 +230,22 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
         rt.invalidate();
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some());
     assert!(!rt.core().commit.dirty);
 
     // ColdTrim evicts & pops page 1 -> invalidates PaintKeep, cycles.paint, idle_stamp, and dirty.
     let paint_cycle_before = rt.paint_count();
-    let skips_before = rt.core().paint.fast.idle_build_skips;
+    let skips_before = rt.core().paint.fast.or_init().idle_build_skips;
     rt.core_mut().trim_after_view_close();
     assert_eq!(rt.text.atlas.page_count(), 1);
     assert_ne!(rt.paint_count(), paint_cycle_before, "reclaim must bump cycles.paint");
-    assert!(rt.core().paint.keep.off_once && !rt.core().paint.keep.has_key(), "reclaim must invalidate PaintKeep");
-    assert!(rt.core().paint.fast.idle_stamp.is_none(), "reclaim must invalidate IdlePaintStamp");
+    assert!(rt.core().paint.keep.or_init().off_once && !rt.core().paint.keep.or_init().has_key(), "reclaim must invalidate PaintKeep");
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_none(), "reclaim must invalidate IdlePaintStamp");
     assert!(rt.core().commit.dirty, "reclaim must mark runtime dirty so LoopOnly rebuilds UVs");
 
     // Next frame must rebuild instead of taking the idle skip path.
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.core().paint.fast.idle_build_skips, skips_before);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, skips_before);
     assert_eq!(rt.paint_keep_mismatches(), 0);
 
     // 3. Repeat for `RuntimeCore::rest()` reclaiming an idle overflow page.
@@ -242,19 +257,22 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
         rt.invalidate();
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some());
     assert!(!rt.core().commit.dirty);
 
     let paint_cycle_before_rest = rt.paint_count();
-    let skips_before_rest = rt.core().paint.fast.idle_build_skips;
+    let skips_before_rest = rt.core().paint.fast.or_init().idle_build_skips;
     rt.core_mut().rest();
     assert_eq!(rt.text.atlas.page_count(), 1);
     assert_ne!(rt.paint_count(), paint_cycle_before_rest, "rest reclaim must bump cycles.paint");
-    assert!(rt.core().paint.keep.off_once && !rt.core().paint.keep.has_key());
-    assert!(rt.core().paint.fast.idle_stamp.is_none());
+    assert!(rt.core().paint.keep.or_init().off_once && !rt.core().paint.keep.or_init().has_key());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_none());
     assert!(rt.core().commit.dirty);
 
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.core().paint.fast.idle_build_skips, skips_before_rest);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, skips_before_rest);
     assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some());
+    rt.core_mut().rest();
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_none(), "idle rest must clear IdlePaintStamp");
 }

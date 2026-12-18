@@ -352,7 +352,7 @@ fn measure_inline_matches_layout_to_the_bit() {
             masked_display: false,
             by_line: false,
             by_paragraph: false,
-            dir: crate::TextDir::Auto,
+            dir: crate::TextDir::Auto, language: None,
         };
         let laid = ts.layout_for_spec(&input, 1.0, max_w, Alignment::Start);
         let w = text_width(if max_w.is_some() { laid.width() } else { laid.full_width() });
@@ -456,7 +456,7 @@ fn lay_spec(
         masked_display: false,
         by_line: false,
         by_paragraph: false,
-        dir,
+        dir, language: None,
     };
     ts.layout_for_spec(&input, 1.0, max_width, alignment)
 }
@@ -793,7 +793,7 @@ fn zero_width_caret_adjacent_to_positive_width_box_and_keep_with_shaping() {
             crate::TextDir::Auto,
         );
         let placed = positioned_boxes(&after);
-        let b_pos = placed.iter().find(|(_, b)| b.id == (INLINE_BOX | 0)).expect("badge").1;
+        let b_pos = placed.iter().find(|(_, b)| b.id == INLINE_BOX).expect("badge").1;
         let c_pos = placed.iter().find(|(_, b)| b.id == (INLINE_BOX | 1)).expect("caret").1;
         assert!(
             (c_pos.x - (b_pos.x + b_pos.width)).abs() < 0.01,
@@ -821,7 +821,7 @@ fn zero_width_caret_adjacent_to_positive_width_box_and_keep_with_shaping() {
             crate::TextDir::Auto,
         );
         let placed_b = positioned_boxes(&before);
-        let c_before = placed_b.iter().find(|(_, b)| b.id == (INLINE_BOX | 0)).expect("caret").1;
+        let c_before = placed_b.iter().find(|(_, b)| b.id == INLINE_BOX).expect("caret").1;
         let b_after = placed_b.iter().find(|(_, b)| b.id == (INLINE_BOX | 1)).expect("badge").1;
         assert!(
             (c_before.x - b_after.x).abs() < 0.01,
@@ -887,7 +887,7 @@ fn zero_width_caret_adjacent_to_positive_width_box_and_keep_with_shaping() {
         crate::TextDir::Auto,
     );
     let placed_two = positioned_boxes(&two_badges);
-    let (l_b0, _) = placed_two.iter().copied().find(|(_, b)| b.id == (INLINE_BOX | 0)).expect("badge 0");
+    let (l_b0, _) = placed_two.iter().copied().find(|(_, b)| b.id == INLINE_BOX).expect("badge 0");
     let (l_b1, b1) = placed_two.iter().copied().find(|(_, b)| b.id == (INLINE_BOX | 1)).expect("badge 1");
     let (l_c, c) = placed_two.iter().copied().find(|(_, b)| b.id == (INLINE_BOX | 2)).expect("caret");
     assert_eq!(l_b0, 0, "badge 0 stays on line 0");

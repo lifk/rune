@@ -510,7 +510,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     ));
     let prev = rt.instances.clone();
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert!(!renderer.layers.in_place(), "active El::shader layer must not report in_place");
+    assert!(!renderer.layers_fx().in_place(), "active El::shader layer must not report in_place");
     assert_eq!(renderer.redraws_in_place(false), Err("layer"));
     assert_rgba_near(
         pixel_at(&target.read(&gpu.device), size.0, 48, 16),

@@ -1,8 +1,6 @@
 //! Shared `libxkbcommon` keyboard translation, modifier resolution, and dead-key compose.
 //!
-//! Dynamically loads `libxkbcommon.so.0` (falling back to `libxkbcommon.so`) via `xkbcommon-dl`
-//! plus `libc::dlopen`/`dlsym` for the few symbols `xkbcommon-dl` omits (`xkb_keymap_led_get_index`,
-//! `xkb_state_led_index_is_active`, `xkb_compose_table_ref`, `xkb_compose_table_new_from_buffer`).
+//! Dynamically loads `libxkbcommon.so.0` (falling back to `libxkbcommon.so`) via `rune-xkb`.
 
 #![allow(unsafe_code)]
 
@@ -12,21 +10,20 @@ pub(crate) mod state;
 #[cfg(test)]
 mod tests;
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int};
 use std::ops::Deref;
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 use std::os::fd::OwnedFd;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use xkbcommon_dl::keysyms;
-pub use xkbcommon_dl::{
+pub use rune_xkb::keysyms;
+pub use rune_xkb::{
     XKB_LED_INVALID as LED_INVALID, XKB_MOD_INVALID as MOD_INVALID, xkb_state_component,
 };
-use xkbcommon_dl::{
-    self as xkb, XkbCommon, XkbCommonCompose, xkb_compose_compile_flags, xkb_compose_format,
-    xkb_compose_status, xkb_compose_table, xkb_context, xkb_context_flags, xkb_keymap, xkb_state,
+use rune_xkb::{
+    self as xkb, XkbCommon, XkbCommonCompose, xkb_compose_status, xkb_context, xkb_context_flags,
     xkbcommon_compose_handle, xkbcommon_handle,
 };
 
@@ -36,6 +33,9 @@ use crate::keyboard::{Key, KeyEvent, KeyLocation, SmolStr, scancode};
 use self::compose::{ComposeStatus, XkbComposeState, XkbComposeTable};
 pub use self::keymap::XkbKeymap;
 pub use self::keymap::XkbKeymap as Keymap;
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
+#[doc(hidden)]
+pub use self::keymap::read_keymap_fd_at;
 pub use self::state::XkbState;
 pub use self::state::XkbState as State;
 
@@ -47,68 +47,6 @@ pub const MOD_NAME_CAPS: &CStr = c"Lock";
 pub const MOD_NAME_CTRL: &CStr = c"Control";
 pub const MOD_NAME_NUM: &CStr = c"Mod2";
 pub const LED_NAME_SCROLL: &CStr = c"Scroll Lock";
-
-const SONAMES: &[&CStr] = &[c"libxkbcommon.so.0", c"libxkbcommon.so"];
-
-pub(crate) type KeymapLedGetIndexFn = unsafe extern "C" fn(*mut xkb_keymap, *const c_char) -> u32;
-pub(crate) type StateLedIndexIsActiveFn = unsafe extern "C" fn(*mut xkb_state, u32) -> c_int;
-pub(crate) type ComposeTableRefFn =
-    unsafe extern "C" fn(*mut xkb_compose_table) -> *mut xkb_compose_table;
-pub(crate) type ComposeTableNewFromBufferFn = unsafe extern "C" fn(
-    *mut xkb_context,
-    *const c_char,
-    usize,
-    *const c_char,
-    xkb_compose_format,
-    xkb_compose_compile_flags,
-) -> *mut xkb_compose_table;
-
-pub(crate) struct ExtraSymbols {
-    pub(crate) keymap_led_get_index: Option<KeymapLedGetIndexFn>,
-    pub(crate) state_led_index_is_active: Option<StateLedIndexIsActiveFn>,
-    pub(crate) compose_table_ref: Option<ComposeTableRefFn>,
-    pub(crate) compose_table_new_from_buffer: Option<ComposeTableNewFromBufferFn>,
-}
-
-/// # Safety
-/// `handle` must be a live handle returned by `libc::dlopen`, and `T` must match the C symbol's
-/// exact ABI signature.
-unsafe fn dlsym_opt<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
-    // SAFETY: Caller guarantees `handle` is live and `name` is NUL-terminated.
-    let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
-    if sym.is_null() {
-        return None;
-    }
-    // SAFETY: Caller guarantees `T` is a function pointer matching `name`.
-    Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) })
-}
-
-pub(crate) fn extra_symbols() -> Option<&'static ExtraSymbols> {
-    static EXTRA: OnceLock<Option<ExtraSymbols>> = OnceLock::new();
-    EXTRA
-        .get_or_init(|| {
-            let handle = SONAMES.iter().find_map(|soname| {
-                // SAFETY: `soname` is a static NUL-terminated shared-library name; handle stays
-                // mapped for the process lifetime so resolved function pointers stay valid.
-                let ptr = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-                (!ptr.is_null()).then_some(ptr)
-            })?;
-            // SAFETY: `handle` stays loaded for `'static`; signatures match `xkbcommon.h` and
-            // `xkbcommon-compose.h`.
-            unsafe {
-                Some(ExtraSymbols {
-                    keymap_led_get_index: dlsym_opt(handle, c"xkb_keymap_led_get_index"),
-                    state_led_index_is_active: dlsym_opt(handle, c"xkb_state_led_index_is_active"),
-                    compose_table_ref: dlsym_opt(handle, c"xkb_compose_table_ref"),
-                    compose_table_new_from_buffer: dlsym_opt(
-                        handle,
-                        c"xkb_compose_table_new_from_buffer",
-                    ),
-                })
-            }
-        })
-        .as_ref()
-}
 
 /// XKB keycode (Wayland evdev scancode + 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,20 +275,56 @@ impl KeyboardContext {
         self.state.as_mut()
     }
 
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub(crate) fn keymap_mut(&mut self) -> Option<&mut XkbKeymap> {
         self.keymap.as_mut()
     }
 
-    #[cfg(feature = "wayland")]
-    pub(crate) fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) {
-        let keymap = XkbKeymap::from_fd(&self.context, fd, size);
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
+    pub(crate) fn set_default_keymap(&mut self) -> bool {
+        let keymap = XkbKeymap::new_default(&self.context);
         let state = keymap.as_ref().and_then(XkbState::new_wayland);
-        if keymap.is_none() || state.is_none() {
-            log::warn!("failed to update Wayland XKB keymap");
+        if let (Some(keymap), Some(state)) = (keymap, state) {
+            self.state = Some(state);
+            self.keymap = Some(keymap);
+            true
+        } else {
+            crate::diag_log!(warn, "failed to compile default Wayland XKB keymap");
+            false
         }
-        self.state = state;
-        self.keymap = keymap;
+    }
+
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
+    pub(crate) fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) {
+        let err = match XkbKeymap::from_fd_result(&self.context, fd, size) {
+            Ok(keymap) => {
+                if let Some(state) = XkbState::new_wayland(&keymap) {
+                    self.state = Some(state);
+                    self.keymap = Some(keymap);
+                    return;
+                }
+                keymap::KeymapLoadError::State
+            }
+            Err(err) => err,
+        };
+        let had_keymap = self.keymap.is_some() && self.state.is_some();
+        let action = if had_keymap {
+            "keeping previous keymap"
+        } else if self.set_default_keymap() {
+            "fell back to default XKB keymap"
+        } else {
+            "keyboard input may be unavailable"
+        };
+        crate::diag_log!(
+            warn,
+            "failed to update Wayland XKB keymap (size={size}): {err}; {action}"
+        );
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "[rune-window warn] failed to load Wayland XKB keymap (size={size}): {err}; {action}"
+            );
+        });
     }
 
     #[cfg(feature = "x11")]
@@ -358,7 +332,7 @@ impl KeyboardContext {
         let keymap = XkbKeymap::from_x11_keymap(&self.context, xcb, self.core_keyboard_id);
         let state = keymap.as_ref().and_then(|km| XkbState::new_x11(xcb, km));
         if keymap.is_none() || state.is_none() {
-            log::warn!("failed to update X11 XKB keymap");
+            crate::diag_log!(warn, "failed to update X11 XKB keymap");
         }
         self.state = state;
         self.keymap = keymap;
@@ -598,6 +572,6 @@ where
 fn byte_slice_to_smol_str(bytes: &[u8]) -> Option<SmolStr> {
     std::str::from_utf8(bytes)
         .map(SmolStr::new)
-        .map_err(|e| log::warn!("UTF-8 received from libxkbcommon ({bytes:?}) was invalid: {e}"))
+        .map_err(|e| crate::diag_log!(warn, "UTF-8 received from libxkbcommon ({bytes:?}) was invalid: {e}"))
         .ok()
 }

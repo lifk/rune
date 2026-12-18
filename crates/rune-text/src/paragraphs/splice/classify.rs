@@ -183,6 +183,7 @@ pub(super) fn can_splice_waiting_old_mid(
 pub(super) struct SplicedLazyCtx<'a, 'b> {
     pub(super) spec: &'a TextInput<'b>,
     pub(super) scale: f32,
+    pub(super) max_width: Option<f32>,
     pub(super) whole: u64,
     pub(super) cache_key: u64,
     pub(super) style_key: u64,
@@ -209,6 +210,12 @@ pub(super) struct SplicedLazyCtx<'a, 'b> {
     pub(super) any_tail_rebroken: bool,
     pub(super) still_waiting: bool,
     pub(super) next_waiting: Option<usize>,
+    pub(super) new_mid_has_fw: bool,
+    pub(super) allow_fw: bool,
+    pub(super) wrap_edit: (usize, usize, usize),
+    pub(super) epoch_start: u64,
+    pub(super) stamped_epoch: u64,
+    pub(super) family_features_hash: u64,
 }
 
 /// Computes exact `(old_bytes, old_count, new_bytes, new_count, ambiguous)` for replacing
@@ -352,6 +359,7 @@ pub(super) fn finish_spliced_lazy(
     prev_lazy_rc: Option<Rc<Lazy>>,
     verified_lazy_content: Option<lazy::LazyContent>,
     probe_ascii: Option<Rc<AsciiLine>>,
+    wrap_stage: lazy::WrapStage,
 ) -> Option<Rc<Lazy>> {
     let content = ctx.spec.content;
     let can_o1_cost = !ctx.mid_has_blank && !ctx.any_tail_rebroken && content.len() <= u32::MAX as usize;
@@ -400,6 +408,9 @@ pub(super) fn finish_spliced_lazy(
             lz_mut.cache_key = ctx.cache_key;
             lz_mut.cost_stats = next_cost_stats;
             lz_mut.waiting_stats = next_waiting_stats;
+            lz_mut.has_fixed_wrap_runs |= ctx.new_mid_has_fw;
+            let prev_wc = lz_mut.wrap_cache.take();
+            lz_mut.wrap_cache = lazy::finish_spliced_wrap_cache(prev_wc, &lz_mut.ascii, ctx.spec, ctx.scale, ctx.max_width, ctx.style_key, ctx.allow_fw && ctx.layout_spans.is_empty(), ctx.old_len, ctx.wrap_edit, ctx.epoch_start, ctx.stamped_epoch, ctx.family_features_hash, wrap_stage);
             return Some(lz);
         }
         let ascii = probe_ascii.expect("Settled -> Lazy splice requires probe_ascii");
@@ -417,6 +428,7 @@ pub(super) fn finish_spliced_lazy(
         let spans = keyed.spans.clone().unwrap_or_else(|| {
             if ctx.layout_spans.is_empty() { Rc::from(&[][..]) } else { Rc::from(ctx.layout_spans) }
         });
+        let wrap_cache = lazy::finish_spliced_wrap_cache(None, &ascii, ctx.spec, ctx.scale, ctx.max_width, ctx.style_key, ctx.allow_fw && ctx.layout_spans.is_empty(), ctx.old_len, ctx.wrap_edit, ctx.epoch_start, ctx.stamped_epoch, ctx.family_features_hash, wrap_stage);
         return Some(Rc::new(Lazy {
             content: lazy_content,
             spans,
@@ -431,9 +443,12 @@ pub(super) fn finish_spliced_lazy(
             element_features: Box::from(ctx.spec.element_features),
             mono_tab_columns: ctx.spec.mono_tab_columns,
             byte_order: ctx.spec.is_byte_order(),
+            redacted: ctx.spec.redacted,
+            has_fixed_wrap_runs: ctx.new_mid_has_fw,
             ascii,
             cost_stats: next_cost_stats,
             waiting_stats: next_waiting_stats,
+            wrap_cache,
         }));
     }
 

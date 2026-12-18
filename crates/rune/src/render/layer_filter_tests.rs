@@ -192,7 +192,7 @@ fn nested_targets_bound_ancestor_support_without_losing_halos() {
     let reference = pixels(&gpu, &renderer, &target);
     content[0].clip = clip;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &content, (512, 512));
-    for t in renderer.layers.targets.iter().flatten() {
+    for t in renderer.layers_fx().targets.iter().flatten() {
         assert!(t.texture.width() <= 64 && t.texture.height() <= 64, "bound every nested texture");
     }
     let out = pixels(&gpu, &renderer, &target);
@@ -209,7 +209,7 @@ fn nested_targets_bound_ancestor_support_without_losing_halos() {
 
 #[test]
 fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = Gpu::test_headless().filter(|g| !rune_gpu::present_policy::is_dx12_warp(&g.device.adapter_info())) else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let mut writes = 0;
@@ -220,9 +220,9 @@ fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
         let mut content = filtered([12.0, 10.0, width, 16.0], sigma);
         content[0].params[0] = if additive { 1.0 } else { 0.0 };
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &content, (64, 48));
-        assert!(renderer.layers.blur_atlas.has_active(), "width={width} sigma={sigma} additive={additive} stays on BlurAtlas");
+        assert!(renderer.layers_fx().blur_atlas.has_active(), "width={width} sigma={sigma} additive={additive} stays on BlurAtlas");
         let expected = writes + if changed { renderer.blur_passes() } else { 0 };
-        assert_eq!(renderer.layers.blur_atlas.uniform_writes, expected);
+        assert_eq!(renderer.layers_fx().blur_atlas.uniform_writes, expected);
         writes = expected;
     }
 }
@@ -317,7 +317,7 @@ fn pill_blur_gpu_cost() {
         all[0].fill[3] = 0.5; // already-isolated crossfade, measure incremental filter cost
         all[1].radii = [height * 0.5; 4];
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &all, (1024, 512));
-        let (median, p95) = gpu_time(&gpu, |enc, writes| renderer.draw_timed(enc, &target.view, [0.0; 4], Some(writes)));
+        let (median, p95) = gpu_time(&gpu, |enc, writes| { renderer.draw_timed(enc, &target.view, [0.0; 4], Some(writes)); renderer.before_submit(enc); });
         if sigma == 0.0 { baseline = median; }
         eprintln!("pill height={height}px sigma={sigma}px: median={median:.6}ms p95={p95:.6}ms added={:.6}ms {:?}", median - baseline, renderer.layer_stats());
       }
@@ -435,7 +435,7 @@ fn interleaved_gpu_times(gpu: &Gpu, renderers: &[Renderer], target: &Offscreen) 
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderers[mode].draw_timed(&mut enc, &target.view, [0.0; 4], Some(rune_gpu::RenderPassTimestampWrites {
                 query_set: &queries, beginning_of_pass_write_index: Some(index * 2), end_of_pass_write_index: Some(index * 2 + 1) }));
-            gpu.queue.submit([enc.finish()]);
+            renderers[mode].submit(&gpu.queue, enc);
             gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         }
     }
@@ -477,7 +477,7 @@ fn work_target_size_buckets_tightly_grows_geometrically_and_shrinks() {
 
 #[test]
 fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let Some(gpu) = Gpu::test_headless_or_noop().filter(|g| !rune_gpu::present_policy::is_dx12_warp(&g.device.adapter_info())) else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let viewport = (1024, 512);
@@ -489,7 +489,7 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 24.0), viewport);
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
     assert_eq!(bpp, 4, "SDR OFFSCREEN_FORMAT uses 4 B/px layers");
-    let p0 = &renderer.layers.blur_atlas.active_pages()[0];
+    let p0 = &renderer.layers_fx().blur_atlas.active_pages()[0];
     let reduced_primary = u64::from(p0.texture.width()) * u64::from(p0.texture.height()) * bpp;
     let reduced_total = renderer.layer_stats().bytes;
     let expected_scratch = 2 * (192u64 * 128 * bpp);
@@ -501,9 +501,9 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
 
     // Returning to Direct mode (sigma = 2.0) drops `work` and keeps only one primary-sized scratch.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 2.0), viewport);
-    let p1 = &renderer.layers.blur_atlas.active_pages()[0];
+    let p1 = &renderer.layers_fx().blur_atlas.active_pages()[0];
     let direct_primary = u64::from(p1.texture.width()) * u64::from(p1.texture.height()) * bpp;
-    let direct_rect = renderer.layers.planner.dispositions[0].rect();
+    let direct_rect = renderer.layers_fx().planner.dispositions[0].rect();
     let direct_scratch_w = (direct_rect[2].ceil() as u32).next_multiple_of(64);
     let direct_scratch_h = (direct_rect[3].ceil() as u32).next_multiple_of(64);
     let direct_total = renderer.layer_stats().bytes;

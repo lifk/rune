@@ -1,4 +1,4 @@
-//! X11 `x11rb::protocol::Event` processor, IME generation gating, XDND, XSync, and XI2 dispatch.
+//! X11 `Event` processor, IME generation gating, XDND, XSync, and XI2 dispatch.
 
 pub(crate) mod input;
 
@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
-use x11rb::connection::Connection;
-use x11rb::protocol::Event as XrbEvent;
-use x11rb::protocol::sync;
-use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
+use rune_x11::{
+    self as x11, Event as XrbEvent, sync,
+    xproto::{self, EventMask},
+};
 
 use crate::event::{
     DeviceEvent, DeviceEvents, DeviceId, ElementState, Ime, Modifiers, RawKeyEvent, TouchPhase,
@@ -24,17 +24,27 @@ use crate::unix::EventSink;
 use crate::unix::xkb;
 
 use super::connection::XConnection;
-use super::dnd::{Dnd, DndState};
+use super::dnd::{Dnd, DndDataParseError, DndState};
 use super::input::DeviceValuators;
 use super::make_window_id;
 use super::window::{X11WindowInner, X11WindowState};
 use super::xim::{ImeEvent, ImeRequest, XimDrainedEvent, XimManager};
+
+/// In-flight `XdndSelection` conversion request awaiting a matching `SelectionNotify`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingDndRequest {
+    pub(crate) requestor: xproto::Window,
+    pub(crate) source: xproto::Window,
+    pub(crate) target: xproto::Atom,
+    pub(crate) time: xproto::Timestamp,
+}
 
 /// Stateful X11 event translator owning XKB, XDND, XI2 valuators, and XIM generation gating.
 pub(crate) struct X11EventProcessor {
     pub(crate) xconn: Arc<XConnection>,
     pub(crate) xkb: xkb::KeyboardContext,
     pub(crate) dnd: Dnd,
+    pub(crate) pending_dnd_request: Option<PendingDndRequest>,
     pub(crate) valuators: DeviceValuators,
     pub(crate) xim: Option<XimManager>,
     pub(crate) ime_rx: Receiver<ImeRequest>,
@@ -42,7 +52,7 @@ pub(crate) struct X11EventProcessor {
     pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
     pub(crate) composing_windows: HashSet<u32>,
     pub(crate) ime_generations: HashMap<u32, u64>,
-    pub(crate) pressed_keys: HashSet<u8>,
+    pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) active_window: Option<u32>,
     pub(crate) device_events: DeviceEvents,
     pub(crate) events_sink: EventSink,
@@ -62,6 +72,7 @@ impl X11EventProcessor {
             xconn,
             xkb,
             dnd,
+            pending_dnd_request: None,
             valuators,
             xim,
             ime_rx,
@@ -77,7 +88,9 @@ impl X11EventProcessor {
     }
 
     pub(crate) fn has_pending_ime_events(&self) -> bool {
-        !self.pending_ime_events.is_empty() || !self.pending_xim_drained.is_empty()
+        !self.pending_ime_events.is_empty()
+            || !self.pending_xim_drained.is_empty()
+            || self.xim.as_ref().is_some_and(XimManager::has_queued_events)
     }
 
     pub(crate) fn allows_raw_device_events(&self) -> bool {
@@ -265,8 +278,14 @@ impl X11EventProcessor {
                 }
             }
             XrbEvent::DestroyNotify(ev) => {
-                self.composing_windows.remove(&ev.window);
+                self.on_window_destroyed(ev.window);
                 self.ime_generations.remove(&ev.window);
+                if self
+                    .pending_dnd_request
+                    .is_some_and(|req| req.requestor == ev.window || req.source == ev.window)
+                {
+                    self.pending_dnd_request = None;
+                }
                 if let Some(xim) = self.xim.as_mut() {
                     xim.remove_context(ev.window);
                 }
@@ -359,6 +378,11 @@ impl X11EventProcessor {
             }
             XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => {
                 self.xkb.set_keymap_from_x11(self.xconn.xcb().get_raw_xcb_connection());
+                input::sync_active_window_modifiers(
+                    &mut self.xkb,
+                    self.active_window,
+                    &mut self.events_sink,
+                );
             }
             XrbEvent::XkbStateNotify(ev) => {
                 if let Some(st) = self.xkb.state_mut() {
@@ -368,7 +392,7 @@ impl X11EventProcessor {
                         u32::from(u16::from(ev.locked_mods)),
                         u32::from(ev.base_group.max(0) as u16),
                         u32::from(ev.latched_group.max(0) as u16),
-                        u32::from(u8::from(ev.locked_group)),
+                        u32::from(ev.locked_group),
                     );
                     if let Some(active) = self.active_window {
                         self.events_sink.push_window_event(
@@ -386,6 +410,11 @@ impl X11EventProcessor {
         self.collect_xim_queue();
     }
 
+    fn reset_dnd(&mut self) {
+        self.dnd.reset();
+        self.pending_dnd_request = None;
+    }
+
     fn on_client_message(
         &mut self,
         ev: &xproto::ClientMessageEvent,
@@ -396,8 +425,10 @@ impl X11EventProcessor {
 
         if ev.type_ == atoms.WM_PROTOCOLS && ev.format == 32 {
             if data[0] == atoms.WM_DELETE_WINDOW {
-                self.events_sink
-                    .push_window_event(WindowEvent::CloseRequested, make_window_id(ev.window));
+                if windows.contains_key(&ev.window) {
+                    self.events_sink
+                        .push_window_event(WindowEvent::CloseRequested, make_window_id(ev.window));
+                }
                 return;
             }
             if data[0] == atoms._NET_WM_PING {
@@ -428,11 +459,18 @@ impl X11EventProcessor {
             }
         }
 
+        if ev.format != 32 || !windows.contains_key(&ev.window) {
+            return;
+        }
+
         if ev.type_ == atoms.XdndEnter {
-            self.dnd.reset();
             let source = data[0];
             let flags = data[1];
             let version = flags >> 24;
+            if version > 5 || source == x11::NONE {
+                return;
+            }
+            self.reset_dnd();
             self.dnd.version = Some(version);
             let has_type_list = (flags & 1) != 0;
             let types = if has_type_list {
@@ -444,7 +482,14 @@ impl X11EventProcessor {
             self.dnd.source_window = Some(source);
         } else if ev.type_ == atoms.XdndPosition {
             let source = data[0];
-            let time = if self.dnd.version.unwrap_or(0) >= 1 { data[3] } else { x11rb::CURRENT_TIME };
+            if self.dnd.source_window != Some(source) {
+                if source != x11::NONE {
+                    self.dnd.send_status(ev.window, source, DndState::Rejected);
+                    self.xconn.xcb().flush().ok();
+                }
+                return;
+            }
+            let time = if self.dnd.version.unwrap_or(0) >= 1 { data[3] } else { x11::CURRENT_TIME };
             let wants_uri = self
                 .dnd
                 .type_list
@@ -452,6 +497,12 @@ impl X11EventProcessor {
                 .is_some_and(|list| list.contains(&atoms.TextUriList));
             if wants_uri {
                 if self.dnd.result.is_none() {
+                    self.pending_dnd_request = Some(PendingDndRequest {
+                        requestor: ev.window,
+                        source,
+                        target: atoms.TextUriList,
+                        time,
+                    });
                     self.dnd.convert_selection(ev.window, time);
                 }
                 let status = Dnd::status_state(self.dnd.result.as_ref());
@@ -461,26 +512,34 @@ impl X11EventProcessor {
             }
             self.xconn.xcb().flush().ok();
         } else if ev.type_ == atoms.XdndDrop {
-            let wid = make_window_id(ev.window);
-            let (source, state) = if let Some(source) = self.dnd.source_window {
-                let state = Dnd::finish_state(self.dnd.result.as_ref());
-                if let Some(Ok(ref paths)) = self.dnd.result {
-                    for path in paths {
-                        self.events_sink
-                            .push_window_event(WindowEvent::DroppedFile(path.clone()), wid);
-                    }
+            let source = data[0];
+            if self.dnd.source_window != Some(source) {
+                if source != x11::NONE {
+                    self.dnd.send_finished(ev.window, source, DndState::Rejected);
+                    self.xconn.xcb().flush().ok();
                 }
-                (source, state)
-            } else {
-                (data[0], DndState::Rejected)
-            };
+                return;
+            }
+            let wid = make_window_id(ev.window);
+            let state = Dnd::finish_state(self.dnd.result.as_ref());
+            if let Some(Ok(ref paths)) = self.dnd.result {
+                for path in paths {
+                    self.events_sink
+                        .push_window_event(WindowEvent::DroppedFile(path.clone()), wid);
+                }
+            }
             self.dnd.send_finished(ev.window, source, state);
-            self.dnd.reset();
+            self.reset_dnd();
             self.xconn.xcb().flush().ok();
         } else if ev.type_ == atoms.XdndLeave {
-            self.dnd.reset();
-            self.events_sink
-                .push_window_event(WindowEvent::HoveredFileCancelled, make_window_id(ev.window));
+            let source = data[0];
+            if self.dnd.source_window == Some(source) {
+                self.reset_dnd();
+                self.events_sink.push_window_event(
+                    WindowEvent::HoveredFileCancelled,
+                    make_window_id(ev.window),
+                );
+            }
         }
     }
 
@@ -489,21 +548,40 @@ impl X11EventProcessor {
         ev: &xproto::SelectionNotifyEvent,
         windows: &HashMap<u32, Weak<X11WindowInner>>,
     ) {
-        if ev.property != self.xconn.atoms().XdndSelection || !windows.contains_key(&ev.requestor) {
+        let atoms = self.xconn.atoms();
+        if ev.selection != atoms.XdndSelection
+            || !windows.contains_key(&ev.requestor)
+            || !matches_pending_dnd_request(
+                self.pending_dnd_request,
+                self.dnd.source_window,
+                ev.requestor,
+                ev.target,
+                ev.time,
+            )
+            || (ev.property != x11::NONE && ev.property != atoms.XdndSelection)
+        {
             return;
         }
-        self.dnd.result = None;
-        if let Some(data) = self.dnd.read_data(ev.requestor) {
-            let parsed = Dnd::parse_data(&data);
-            if let Ok(ref paths) = parsed {
-                let wid = make_window_id(ev.requestor);
-                for path in paths {
-                    self.events_sink
-                        .push_window_event(WindowEvent::HoveredFile(path.clone()), wid);
-                }
-            }
-            self.dnd.result = Some(parsed);
+        self.pending_dnd_request = None;
+        if ev.property == x11::NONE {
+            self.dnd.result = Some(Err(DndDataParseError::EmptyData));
+            return;
         }
+        let parsed = match self.dnd.read_data(ev.requestor) {
+            Some(data) => {
+                let parsed = Dnd::parse_data(&data);
+                if let Ok(ref paths) = parsed {
+                    let wid = make_window_id(ev.requestor);
+                    for path in paths {
+                        self.events_sink
+                            .push_window_event(WindowEvent::HoveredFile(path.clone()), wid);
+                    }
+                }
+                parsed
+            }
+            None => Err(DndDataParseError::EmptyData),
+        };
+        self.dnd.result = Some(parsed);
     }
 
     fn on_configure_notify(
@@ -640,3 +718,28 @@ pub(crate) fn apply_map_notify_state(
     }
     Some(X11WindowInner::apply_mapped_or_visible_state(state))
 }
+
+/// Returns `true` when a `SelectionNotify` reply matches the pending `XdndSelection` conversion
+/// request for the active drag source window.
+///
+/// Per ICCCM §2.2, owners echo the requested `target` and `time` from `SelectionRequest`, so
+/// non-zero timestamps must match strictly; when the request used `CURRENT_TIME` (e.g. XDND v0),
+/// any reply timestamp is accepted in case a source substitutes its own timestamp instead of `0`.
+fn matches_pending_dnd_request(
+    pending: Option<PendingDndRequest>,
+    source_window: Option<xproto::Window>,
+    requestor: xproto::Window,
+    target: xproto::Atom,
+    time: xproto::Timestamp,
+) -> bool {
+    let Some(req) = pending else {
+        return false;
+    };
+    source_window == Some(req.source)
+        && requestor == req.requestor
+        && target == req.target
+        && (req.time == x11::CURRENT_TIME || time == req.time)
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,12 +6,12 @@
 
 use std::fmt::Write as _;
 
-use zeno::{Cap, Join, Transform};
+use crate::geom::{Cap, Join, Transform};
 
 use crate::aaa::Rule;
 use crate::blit::pixmap::BlendMode;
 use crate::compile::defs::{GradientDef, GradientStop, Units, bbox_to_user_tf};
-use crate::compile::shapes::{concat_tf, map_pt};
+use crate::compile::shapes::{concat_tf, invert_tf, map_pt, transform_rect_aabb, viewport_diag};
 use crate::compile::{ClipPlan, DrawCmd, IconPlan, MaskPlan, Paint};
 use crate::path_stroke::{PathBuf, Segment};
 
@@ -98,6 +98,20 @@ pub struct CanvasDrawOp {
     pub stroke: Option<CanvasStroke>,
 }
 
+/// Maximum cumulative expanded gradient stops across one exported [`CanvasIconPlan`].
+///
+/// Compiled gradients share `Arc<[GradientStop]>`, while Canvas 2D owns a formatted
+/// `Vec<CanvasGradientStop>` per paint op; capping the total bounds worst-case expansion
+/// when many shapes reference the same many-stop gradient.
+pub(crate) const MAX_EXPORT_GRADIENT_STOPS: usize = 65_536;
+
+struct StopBudgetExceeded;
+
+#[inline]
+fn tf_is_finite(t: Transform) -> bool {
+    [t.xx, t.xy, t.yx, t.yy, t.x, t.y].iter().all(|v| v.is_finite())
+}
+
 struct LayerState {
     opacity: f64,
     clips_len: usize,
@@ -106,8 +120,9 @@ struct LayerState {
 
 /// Exports `plan` into a flat [`CanvasIconPlan`] for synchronous Canvas 2D execution.
 ///
-/// Returns `None` when the icon produces no visible draw ops or uses a feature not expressible
-/// as a flat Canvas 2D pass (such as filters, patterns, embedded images, or non-normal blend modes).
+/// Returns `None` when the icon produces no visible draw ops, uses a feature not expressible
+/// as a flat Canvas 2D pass (such as filters, patterns, embedded images, or non-normal blend modes),
+/// or exceeds [`MAX_EXPORT_GRADIENT_STOPS`] cumulative expanded gradient stops.
 pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> {
     let (_, _, root_tf) = plan
         .compiled
@@ -118,12 +133,16 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
             stroke_scale: plan.stroke_scale,
         })
         .ok()?;
+    if !tf_is_finite(root_tf) {
+        return None;
+    }
     let vp = plan.compiled.viewport_size;
     let mut ops = Vec::new();
     let mut clips: Vec<CanvasClipOp> = Vec::new();
     let mut layers: Vec<LayerState> = Vec::new();
     let mut cur_opacity = 1.0f64;
     let mut suppressed = false;
+    let mut remaining_stops = MAX_EXPORT_GRADIENT_STOPS;
 
     for cmd in &plan.compiled.cmds {
         match cmd {
@@ -152,6 +171,9 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
                 if !suppressed {
                     if let Some((r, tf)) = rect_clip {
                         let dev_tf = concat_tf(root_tf, *tf);
+                        if !tf_is_finite(dev_tf) {
+                            return None;
+                        }
                         let path = rect_path_d(*r, dev_tf)?;
                         clips.push(CanvasClipOp {
                             path,
@@ -159,13 +181,13 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
                         });
                     }
                     if let Some(cp) = clip {
-                        if !push_clip_plan(cp, root_tf, &mut clips) {
+                        if !push_clip_plan(cp, root_tf, &mut clips)? {
                             suppressed = true;
                         }
                     }
                     if !suppressed
                         && let Some(m) = mask
-                        && !push_silhouette_mask(m, root_tf, &mut clips)
+                        && !push_silhouette_mask(m, root_tf, plan.current_color, &mut clips)?
                     {
                         suppressed = true;
                     }
@@ -191,31 +213,39 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
                     continue;
                 }
                 let dev_tf = concat_tf(root_tf, *ctm);
+                if !tf_is_finite(dev_tf) {
+                    return None;
+                }
                 let Some(path_d) = format_path_d(path, None) else {
                     continue;
                 };
                 if path_d.is_empty() {
                     continue;
                 }
-                let c_fill = fill.as_ref().and_then(|f| {
+                let c_fill = if let Some(f) = fill {
                     let alpha = cur_opacity * f64::from(f.opacity.clamp(0.0, 1.0));
                     if alpha <= 0.0 {
-                        return None;
+                        None
+                    } else {
+                        resolve_canvas_paint(
+                            &f.paint,
+                            *object_bbox,
+                            vp,
+                            plan.current_color,
+                            None,
+                            &mut remaining_stops,
+                        )
+                        .ok()?
+                        .map(|paint| CanvasFill {
+                            paint,
+                            rule: f.rule,
+                            alpha,
+                        })
                     }
-                    let paint = resolve_canvas_paint(
-                        &f.paint,
-                        *object_bbox,
-                        vp,
-                        plan.current_color,
-                        None,
-                    )?;
-                    Some(CanvasFill {
-                        paint,
-                        rule: f.rule,
-                        alpha,
-                    })
-                });
-                let c_stroke = stroke.as_ref().and_then(|s| {
+                } else {
+                    None
+                };
+                let c_stroke = if let Some(s) = stroke {
                     let alpha = cur_opacity * f64::from(s.opacity.clamp(0.0, 1.0));
                     let width = if s.non_scaling {
                         f64::from(s.width)
@@ -223,32 +253,35 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
                         f64::from(s.width * plan.stroke_scale)
                     };
                     if alpha <= 0.0 || !width.is_finite() || width <= 0.0 {
-                        return None;
-                    }
-                    let paint = resolve_canvas_paint(
-                        &s.paint,
-                        *object_bbox,
-                        vp,
-                        plan.current_color,
-                        s.non_scaling.then_some(dev_tf),
-                    )?;
-                    let non_scaling_path = if s.non_scaling {
-                        format_path_d(path, Some(dev_tf))
-                    } else {
                         None
-                    };
-                    Some(CanvasStroke {
-                        paint,
-                        width,
-                        cap: s.cap,
-                        join: s.join,
-                        miter_limit: f64::from(s.miter_limit),
-                        dash: s.dasharray.iter().copied().map(f64::from).collect(),
-                        dash_offset: f64::from(s.dashoffset),
-                        alpha,
-                        non_scaling_path,
-                    })
-                });
+                    } else {
+                        resolve_canvas_paint(
+                            &s.paint,
+                            *object_bbox,
+                            vp,
+                            plan.current_color,
+                            s.non_scaling.then_some(dev_tf),
+                            &mut remaining_stops,
+                        )
+                        .ok()?
+                        .map(|paint| CanvasStroke {
+                            paint,
+                            width,
+                            cap: s.cap,
+                            join: s.join,
+                            miter_limit: f64::from(s.miter_limit),
+                            dash: s.dasharray.iter().copied().map(f64::from).collect(),
+                            dash_offset: f64::from(s.dashoffset),
+                            alpha,
+                            non_scaling_path: s
+                                .non_scaling
+                                .then(|| format_path_d(path, Some(dev_tf)))
+                                .flatten(),
+                        })
+                    }
+                } else {
+                    None
+                };
                 if c_fill.is_none() && c_stroke.is_none() {
                     continue;
                 }
@@ -276,24 +309,24 @@ pub(crate) fn build_canvas_icon_plan(plan: &IconPlan) -> Option<CanvasIconPlan> 
     Some(CanvasIconPlan { px: plan.px, ops })
 }
 
-fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipOp>) -> bool {
+fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipOp>) -> Option<bool> {
     if let Some(parent) = &plan.parent_clip
-        && !push_clip_plan(parent, root_tf, out)
+        && !push_clip_plan(parent, root_tf, out)?
     {
-        return false;
+        return Some(false);
     }
     if plan.shapes.is_empty() {
-        return false;
+        return Some(false);
     }
     let clip_base = match plan.units {
         Units::ObjectBoundingBox => {
             let Some(bbox) = plan.owner_bbox else {
-                return false;
+                return Some(false);
             };
             let bw = bbox[2] - bbox[0];
             let bh = bbox[3] - bbox[1];
-            if bw <= 0.0 || bh <= 0.0 {
-                return false;
+            if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+                return Some(false);
             }
             concat_tf(
                 concat_tf(root_tf, plan.owner_ctm),
@@ -302,13 +335,24 @@ fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipO
         }
         Units::UserSpaceOnUse => concat_tf(concat_tf(root_tf, plan.owner_ctm), plan.clip_tf),
     };
+    if !tf_is_finite(clip_base) {
+        return None;
+    }
+    let rule = plan.shapes[0].rule;
+    if plan.shapes.len() > 1
+        && plan
+            .shapes
+            .iter()
+            .any(|sh| sh.rule == Rule::EvenOdd || sh.rule != rule || sh.child_clip.is_some())
+    {
+        return None;
+    }
     let mut combined = String::new();
-    let mut rule = Rule::NonZero;
-    for (idx, shape) in plan.shapes.iter().enumerate() {
-        if idx == 0 {
-            rule = shape.rule;
-        }
+    for shape in &plan.shapes {
         let tf = concat_tf(clip_base, shape.ctm);
+        if !tf_is_finite(tf) {
+            return None;
+        }
         if let Some(seg) = format_path_d(&shape.path, Some(tf)) {
             if !combined.is_empty() && !seg.is_empty() {
                 combined.push(' ');
@@ -317,7 +361,7 @@ fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipO
         }
     }
     if combined.is_empty() {
-        return false;
+        return Some(false);
     }
     out.push(CanvasClipOp {
         path: combined,
@@ -325,19 +369,44 @@ fn push_clip_plan(plan: &ClipPlan, root_tf: Transform, out: &mut Vec<CanvasClipO
     });
     if plan.shapes.len() == 1
         && let Some(sub) = plan.shapes[0].child_clip.as_deref()
-        && !push_clip_plan(sub, root_tf, out)
+        && !push_clip_plan(sub, root_tf, out)?
     {
-        return false;
+        return Some(false);
     }
-    true
+    Some(true)
 }
 
-fn push_silhouette_mask(plan: &MaskPlan, root_tf: Transform, out: &mut Vec<CanvasClipOp>) -> bool {
+fn push_silhouette_mask(
+    plan: &MaskPlan,
+    root_tf: Transform,
+    current_color: [u8; 4],
+    out: &mut Vec<CanvasClipOp>,
+) -> Option<bool> {
     if let Some(parent) = &plan.parent_mask
-        && !push_silhouette_mask(parent, root_tf, out)
+        && !push_silhouette_mask(parent, root_tf, current_color, out)?
     {
-        return false;
+        return Some(false);
     }
+    let rect_bounds = match plan.rect_user {
+        Some([rx, ry, rw, rh]) => {
+            let (x1, y1) = (rx + rw, ry + rh);
+            if !(rx.is_finite()
+                && ry.is_finite()
+                && rw.is_finite()
+                && rh.is_finite()
+                && x1.is_finite()
+                && y1.is_finite()
+                && rw > 0.0
+                && rh > 0.0)
+            {
+                return Some(false);
+            }
+            Some([rx, ry, x1, y1])
+        }
+        None => None,
+    };
+    let inv_owner = rect_bounds.and_then(|_| invert_tf(plan.owner_ctm));
+    let mut needs_rect_clip = rect_bounds.is_some() && inv_owner.is_none();
     let mut combined = String::new();
     let mut rule = Rule::NonZero;
     for cmd in &plan.cmds {
@@ -351,25 +420,49 @@ fn push_silhouette_mask(plan: &MaskPlan, root_tf: Transform, out: &mut Vec<Canva
             if fill.opacity <= 0.0 {
                 continue;
             }
-            let bright = match &fill.paint {
-                Paint::Solid([r, g, b, a]) => {
-                    if *a == 0 {
+            let color = match &fill.paint {
+                Paint::Solid(c) => Some(*c),
+                Paint::CurrentColor => Some(current_color),
+                _ => None,
+            };
+            let bright = match color {
+                Some([r, g, b, a]) => {
+                    if a == 0 {
                         false
                     } else if matches!(plan.mask_type, crate::compile::defs::MaskType::Alpha) {
                         true
                     } else {
-                        u16::from(*r) + u16::from(*g) + u16::from(*b) > 0
+                        u16::from(r) + u16::from(g) + u16::from(b) > 0
                     }
                 }
-                _ => true,
+                None => true,
             };
             if !bright {
                 continue;
+            }
+            if !needs_rect_clip
+                && let (Some(rb), Some(inv)) = (rect_bounds, inv_owner)
+            {
+                let local_tf = concat_tf(inv, *ctm);
+                let pb = path.bounds();
+                let bb = transform_rect_aabb(local_tf, [pb.left(), pb.top(), pb.right(), pb.bottom()]);
+                if !tf_is_finite(local_tf)
+                    || !bb.iter().all(|v| v.is_finite())
+                    || bb[0] < rb[0]
+                    || bb[1] < rb[1]
+                    || bb[2] > rb[2]
+                    || bb[3] > rb[3]
+                {
+                    needs_rect_clip = true;
+                }
             }
             if combined.is_empty() {
                 rule = fill.rule;
             }
             let tf = concat_tf(root_tf, *ctm);
+            if !tf_is_finite(tf) {
+                return None;
+            }
             if let Some(seg) = format_path_d(path, Some(tf)) {
                 if !combined.is_empty() && !seg.is_empty() {
                     combined.push(' ');
@@ -379,13 +472,23 @@ fn push_silhouette_mask(plan: &MaskPlan, root_tf: Transform, out: &mut Vec<Canva
         }
     }
     if combined.is_empty() {
-        return false;
+        return Some(false);
+    }
+    if needs_rect_clip && let Some(rb) = rect_bounds {
+        let rect_tf = concat_tf(root_tf, plan.owner_ctm);
+        if !tf_is_finite(rect_tf) {
+            return None;
+        }
+        out.push(CanvasClipOp {
+            path: rect_path_d(rb, rect_tf)?,
+            rule: Rule::NonZero,
+        });
     }
     out.push(CanvasClipOp {
         path: combined,
         rule,
     });
-    true
+    Some(true)
 }
 
 fn resolve_canvas_paint(
@@ -394,18 +497,19 @@ fn resolve_canvas_paint(
     vp: [f32; 2],
     current_color: [u8; 4],
     extra_tf: Option<Transform>,
-) -> Option<CanvasPaint> {
+    remaining_stops: &mut usize,
+) -> Result<Option<CanvasPaint>, StopBudgetExceeded> {
     match paint {
-        Paint::CurrentColor => Some(CanvasPaint::Color(format_rgba(current_color, 1.0))),
-        Paint::Solid(c) => Some(CanvasPaint::Color(format_rgba(*c, 1.0))),
-        Paint::Pattern(_) => None,
+        Paint::CurrentColor => Ok(Some(CanvasPaint::Color(format_rgba(current_color, 1.0)))),
+        Paint::Solid(c) => Ok(Some(CanvasPaint::Color(format_rgba(*c, 1.0)))),
+        Paint::Pattern(_) => Ok(None),
         Paint::Gradient(GradientDef::Linear(g)) => {
             let base_tf = match g.units {
                 Units::ObjectBoundingBox => {
                     let bw = object_bbox[2] - object_bbox[0];
                     let bh = object_bbox[3] - object_bbox[1];
                     if bw <= 0.0 || bh <= 0.0 {
-                        return None;
+                        return Ok(None);
                     }
                     bbox_to_user_tf(object_bbox, g.transform)
                 }
@@ -422,19 +526,19 @@ fn resolve_canvas_paint(
             let (x0, y0) = map_pt(grad_to_user, g.x1.resolve(rw, 12.0), g.y1.resolve(rh, 12.0));
             let (x1, y1) = map_pt(grad_to_user, g.x2.resolve(rw, 12.0), g.y2.resolve(rh, 12.0));
             if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-                return None;
+                return Ok(None);
             }
-            let stops = build_canvas_stops(&g.stops, current_color);
+            let stops = build_canvas_stops(&g.stops, current_color, remaining_stops)?;
             if stops.is_empty() {
-                return None;
+                return Ok(None);
             }
-            Some(CanvasPaint::LinearGradient(CanvasLinearGradient {
+            Ok(Some(CanvasPaint::LinearGradient(CanvasLinearGradient {
                 x0: f64::from(x0),
                 y0: f64::from(y0),
                 x1: f64::from(x1),
                 y1: f64::from(y1),
                 stops,
-            }))
+            })))
         }
         Paint::Gradient(GradientDef::Radial(g)) => {
             let base_tf = match g.units {
@@ -442,7 +546,7 @@ fn resolve_canvas_paint(
                     let bw = object_bbox[2] - object_bbox[0];
                     let bh = object_bbox[3] - object_bbox[1];
                     if bw <= 0.0 || bh <= 0.0 {
-                        return None;
+                        return Ok(None);
                     }
                     bbox_to_user_tf(object_bbox, g.transform)
                 }
@@ -455,7 +559,7 @@ fn resolve_canvas_paint(
             let (rw, rh, rdiag) = match g.units {
                 Units::ObjectBoundingBox => (1.0, 1.0, 1.0),
                 Units::UserSpaceOnUse => {
-                    (vp[0], vp[1], ((vp[0] * vp[0] + vp[1] * vp[1]) * 0.5).sqrt())
+                    (vp[0], vp[1], viewport_diag(vp))
                 }
             };
             let cx = g.cx.resolve(rw, 12.0);
@@ -478,13 +582,13 @@ fn resolve_canvas_paint(
                 && r0.is_finite()
                 && r1.is_finite())
             {
-                return None;
+                return Ok(None);
             }
-            let stops = build_canvas_stops(&g.stops, current_color);
+            let stops = build_canvas_stops(&g.stops, current_color, remaining_stops)?;
             if stops.is_empty() {
-                return None;
+                return Ok(None);
             }
-            Some(CanvasPaint::RadialGradient(CanvasRadialGradient {
+            Ok(Some(CanvasPaint::RadialGradient(CanvasRadialGradient {
                 x0: f64::from(x0),
                 y0: f64::from(y0),
                 r0: f64::from(r0),
@@ -492,13 +596,21 @@ fn resolve_canvas_paint(
                 y1: f64::from(y1),
                 r1: f64::from(r1),
                 stops,
-            }))
+            })))
         }
     }
 }
 
-fn build_canvas_stops(stops: &[GradientStop], current_color: [u8; 4]) -> Vec<CanvasGradientStop> {
-    stops
+fn build_canvas_stops(
+    stops: &[GradientStop],
+    current_color: [u8; 4],
+    remaining_stops: &mut usize,
+) -> Result<Vec<CanvasGradientStop>, StopBudgetExceeded> {
+    let Some(next) = remaining_stops.checked_sub(stops.len()) else {
+        return Err(StopBudgetExceeded);
+    };
+    *remaining_stops = next;
+    Ok(stops
         .iter()
         .map(|s| {
             let op = if s.stop_opacity.is_finite() {
@@ -526,7 +638,7 @@ fn build_canvas_stops(stops: &[GradientStop], current_color: [u8; 4]) -> Vec<Can
                 color,
             }
         })
-        .collect()
+        .collect())
 }
 
 fn format_rgba([r, g, b, a]: [u8; 4], extra_opacity: f32) -> String {
@@ -643,8 +755,16 @@ fn format_path_d(path: &PathBuf, tf: Option<Transform>) -> Option<String> {
 
 fn push_num(out: &mut String, v: f32) {
     let clean = if v.abs() < 1e-6 { 0.0 } else { v };
+    if !clean.is_finite() {
+        out.push('0');
+        return;
+    }
     if (clean - clean.round()).abs() < 1e-4 {
-        write!(out, "{}", clean.round() as i64).ok();
+        if clean.abs() < 9.0e18 {
+            write!(out, "{}", clean.round() as i64).ok();
+        } else {
+            write!(out, "{clean:.0}").ok();
+        }
     } else {
         write!(out, "{clean:.4}").ok();
         while out.ends_with('0') {

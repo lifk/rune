@@ -2,6 +2,10 @@
 //! half-pixel retarget convergence, observer-independent user-scroll detection, and one-shot
 //! `give_way` final-step `AnchorShift` scoping.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::{Glides, RIGID_EPS};
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::{Color, Cx, El, Env, Runtime, WheelEvent, col, el, row, text};
@@ -435,11 +439,11 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
 
     let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
     let scroll_id = rt.tree.nodes[scroll_idx].id;
-    assert!(rt.core().paint.pixel_snap.has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
+    assert!(rt.core().paint.pixel_snap.or_init().has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
 
-    // Interrupt with a non-notched direct wheel scroll of 80.0 pt (exact 100.0 px @ 1.25x,
+    // Interrupt with a non-notched direct wheel scroll of 160.0 pt (exact 200.0 px @ 1.25x,
     // preserving the sub-pixel phase) while unpinning the viewport: direct_hint keeps it gliding.
-    rt.wheel(150.0, 160.0, 80.0);
+    rt.wheel(150.0, 160.0, 160.0);
     rt.frame(1.0 / 60.0);
     let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
     assert!(!st.pinned(), "upward wheel delta must unpin stick_bottom");
@@ -447,7 +451,7 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
     let (y_driven, reflow_only_y, hold_corr_y, _) = rt.core().debug_scroll_rigid_motion_y(scroll_idx, st);
     assert!(!y_driven && !reflow_only_y && !hold_corr_y, "direct wheel clears hold_corr_y without setting y_driven");
     assert!(
-        rt.core().paint.pixel_snap.has_active_rigid(scroll_id),
+        rt.core().paint.pixel_snap.or_init().has_active_rigid(scroll_id),
         "matching-phase direct wheel interrupting held collapse must keep RigidGlide active"
     );
 }
@@ -560,7 +564,7 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
         let final_offset = rt.core().scroll.scrolls[&scroll_id].offset;
         assert!((final_offset - 489.0).abs() < 0.05, "scale={scale}: landed at {final_offset}");
         assert!(
-            !rt.core().paint.pixel_snap.easing(),
+            !rt.core().paint.pixel_snap.or_init().easing(),
             "scale={scale}: target-locked bottom-clamped settle must not schedule RIGID_SETTLE easing"
         );
     }
@@ -761,7 +765,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 if settle_frame.is_none() && !rt.animating && f > 5 {
                     settle_frame = Some(f);
                     assert!(
-                        !rt.core().paint.pixel_snap.easing(),
+                        !rt.core().paint.pixel_snap.or_init().easing(),
                         "scale={scale} hz={hz} f={f}: settle must not schedule RIGID_SETTLE"
                     );
                 }
@@ -879,5 +883,118 @@ fn glides_under_subpixel_rigid_shift_stay_bit_exact_without_double_phase_ease() 
         let (out, _) = g.glide(id_fb, m, r0, super::RigidSnap::with_shift([0.0, rigid_y], [0.0, eff_y]), None);
         assert_eq!(out[1], 35.0, "fallback step={step} by_y={by_y}: top edge drifted to {}", out[1]);
         assert_eq!(out[3], 70.0, "fallback step={step} by_y={by_y}: bottom edge drifted to {}", out[3]);
+    }
+}
+
+#[test]
+fn keep_deadband_scales_with_device_quantum_and_preserves_unit_floor() {
+    use crate::runtime::scroll::sticky::keeps::keep_deadband_pt;
+
+    let unit = 1.0_f32 / 64.0;
+    for scale in [
+        f32::NAN,
+        f32::NEG_INFINITY,
+        -1.0,
+        0.0,
+        0.5,
+        0.75,
+        1.0,
+        f32::INFINITY,
+    ] {
+        assert_eq!(
+            keep_deadband_pt(scale).to_bits(),
+            unit.to_bits(),
+            "scale={scale}"
+        );
+    }
+    let max_db = keep_deadband_pt(f32::MAX);
+    assert!(
+        max_db.is_finite() && max_db > 0.0,
+        "max scale deadband must be finite positive: {max_db}"
+    );
+
+    for scale in [
+        1.1_f32, 1.25, 1.333, 1.5, 1.667, 1.75, 1.8, 1.8125, 2.0, 3.0,
+    ] {
+        let db = keep_deadband_pt(scale);
+        let q = 64.0 * scale;
+        assert!(
+            db > 0.5 / q && db < 1.0 / q,
+            "scale={scale}: db={db} outside (0.5/q, 1/q)"
+        );
+        for vp in [0.0_f32, 54.0] {
+            let vp_drawn = (vp * q).round() / 64.0 / scale;
+            for inset in [0.0_f32, 28.0, 100.0] {
+                let base_q = ((vp + inset) * q).round();
+                let was = base_q / 64.0 / scale - vp_drawn;
+                for step in [-1.0_f32, 1.0] {
+                    let next_drawn = (base_q + step) / 64.0 / scale;
+                    let delta = (next_drawn - vp_drawn - was).abs();
+                    assert!(
+                        delta >= db,
+                        "scale={scale} vp={vp} inset={inset} step={step}: {delta} < {db}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_growth_row_in_animating_scroll_keeps_scaled_height() {
+    use crate::render::KIND_RECT;
+    use crate::Live;
+
+    struct State {
+        lead_h: f32,
+        open: bool,
+        frac: Live<f32>,
+    }
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut fold = col().key("fold").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0))
+            .child(el().key("hdr").w_full().h(20.0));
+        if s.open {
+            fold = fold.child(el().key("body").w_full().h(40.0));
+        }
+        let target = el().key("frac-row").w_full().h(100.0).live_h_frac(&s.frac).fill(RED);
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([fold, target]);
+        let content = col().w_full().child(el().key("lead").w_full().h(s.lead_h)).child(stack);
+        col().key("scroll").size(200.0, 400.0).scroll(ScrollSpec::stick_bottom()).child(content)
+    }
+
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        let mut rt = Runtime::new(
+            State { lead_h: 20.0, open: true, frac: Live::new(0.5) },
+            view,
+            (200.0, 400.0),
+            Env::new(true, scale),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.lead_h = 80.0;
+            s.open = false;
+            tx.animated();
+        });
+        let mut saw_moving_growth_row = false;
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            let row_idx = rt.tree.nodes.iter().position(|n| n.named("frac-row")).unwrap();
+            let row_id = rt.tree.nodes[row_idx].id;
+            if rt.core().paint.row_h_at(row_idx) >= 0.0 && rt.core().scene.rest(row_id).is_some() {
+                saw_moving_growth_row = true;
+            }
+            let rect = rt.instances.iter().find(|i| {
+                i.params[1] == KIND_RECT && i.fill[0] > 0.99 && i.fill[1] < 0.01 && i.fill[2] < 0.01
+            }).unwrap_or_else(|| panic!("scale={scale}: missing frac-row rect instance"));
+            let want_h_px = 50.0 * scale;
+            assert!(
+                (rect.rect[3] - want_h_px).abs() <= 1.0 + 1e-3,
+                "scale={scale}: expected painted height ~{want_h_px} px (50 pt), got {} px",
+                rect.rect[3]
+            );
+        }
+        assert!(saw_moving_growth_row, "scale={scale}: expected animating growth_row in scroll");
     }
 }

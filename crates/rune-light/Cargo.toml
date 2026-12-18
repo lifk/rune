@@ -15,13 +15,13 @@ rune-gpu = { workspace = true }
 rune-staging = { workspace = true }
 bytemuck = { workspace = true }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-rune-gpu = { workspace = true, features = ["metal-ray-query"] }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
 rune-fx = { workspace = true }
+rune-gpu = { workspace = true, features = ["test-shader-archives"] }
 rune-core = { workspace = true }
+rune-wgsl = { workspace = true }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rune-window = { workspace = true, features = ["macos"] }
 

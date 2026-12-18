@@ -619,7 +619,7 @@ pub fn power_rank(device: crate::DeviceType) -> u8 {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub fn display_devices() -> Vec<(u32, u32)> {
-    use windows_sys::Win32::Graphics::Gdi::{DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    use rune_win32::Win32::Graphics::Gdi::{DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, EnumDisplayDevicesW};
     let mut found = Vec::new();
     for index in 0.. {
         // SAFETY: `DISPLAY_DEVICEW` is a plain Win32 C struct where all-zero bytes are valid.
@@ -787,11 +787,11 @@ fn driver_name(link: &std::path::Path) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 mod dmabuf {
-    use wayland_client::globals::{GlobalListContents, registry_queue_init};
-    use wayland_client::protocol::wl_registry::WlRegistry;
-    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-    use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1};
-    use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+    use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+    use rune_wayland::protocol::wl_registry::WlRegistry;
+    use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+    use rune_wayland::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1};
+    use rune_wayland::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 
     #[derive(Default)]
     struct State {

@@ -1,6 +1,5 @@
 use super::*;
-use winit::dpi::PhysicalPosition;
-use winit::event::MouseScrollDelta::{LineDelta, PixelDelta};
+use WheelScrollDelta::{Line, Pixel};
 
 fn wide_strip(s: &(f32, crate::Direction), _: &mut Cx<(f32, crate::Direction)>) -> El {
     crate::col().key("page").size(300.0, 300.0).scroll(crate::ScrollSpec { stick_bottom: false })
@@ -446,7 +445,7 @@ fn wheel_walk(acts: &[WAct]) {
             WAct::Ended { gap } => {
                 now += gap;
                 lock.ended_at(now, false);
-                dev.ended = Some(now);
+                if dev.ended.is_none() { dev.ended = Some(now); }
             }
             WAct::Lost { queued } => {
                 let pending = (*queued).then_some(running(&lock));
@@ -518,16 +517,16 @@ fn wheel_walk_all(acts: &[WAct], len: usize, prefix: &mut Vec<WAct>) {
 #[test]
 fn shift_turns_only_a_purely_vertical_wheel() {
     let wheel_delta = |delta, scale, shift| wheel_delta(delta, scale, shift, LINE_POINTS);
-    assert_eq!(wheel_delta(LineDelta(0.0, -1.0), 2.0, false), (0.0, -LINE_POINTS));
-    assert_eq!(wheel_delta(LineDelta(0.0, -1.0), 2.0, true), (-LINE_POINTS, 0.0), "Shift + mouse wheel");
-    assert_eq!(wheel_delta(LineDelta(0.5, 0.0), 2.0, false), (LINE_POINTS / 2.0, 0.0), "a fractional horizontal scroll increment");
-    let trackpad = PixelDelta(PhysicalPosition::new(-8.0, 20.0));
+    assert_eq!(wheel_delta(Line(0.0, -1.0), 2.0, false), (0.0, -LINE_POINTS));
+    assert_eq!(wheel_delta(Line(0.0, -1.0), 2.0, true), (-LINE_POINTS, 0.0), "Shift + mouse wheel");
+    assert_eq!(wheel_delta(Line(0.5, 0.0), 2.0, false), (LINE_POINTS / 2.0, 0.0), "a fractional horizontal scroll increment");
+    let trackpad = Pixel(-8.0, 20.0);
     assert_eq!(wheel_delta(trackpad, 2.0, true), (-4.0, 10.0), "a delta with a horizontal part stays as it is");
     assert!(SHIFT_TURNS_WHEEL != cfg!(target_os = "macos"));
-    assert_eq!(wheel_delta_routed(LineDelta(0.0, -1.0), 2.0, false, LINE_POINTS), (0.0, -LINE_POINTS, None));
-    assert_eq!(wheel_delta_routed(LineDelta(0.0, -1.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, Some(-LINE_POINTS)));
-    assert_eq!(wheel_delta_routed(LineDelta(-1.0, 0.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, None));
-    assert_eq!(wheel_delta_routed(LineDelta(0.0, 0.0), 2.0, true, LINE_POINTS), (0.0, 0.0, None));
+    assert_eq!(wheel_delta_routed(Line(0.0, -1.0), 2.0, false, LINE_POINTS), (0.0, -LINE_POINTS, None));
+    assert_eq!(wheel_delta_routed(Line(0.0, -1.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, Some(-LINE_POINTS)));
+    assert_eq!(wheel_delta_routed(Line(-1.0, 0.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, None));
+    assert_eq!(wheel_delta_routed(Line(0.0, 0.0), 2.0, true, LINE_POINTS), (0.0, 0.0, None));
     assert_eq!(wheel_delta_routed(trackpad, 2.0, true, LINE_POINTS), (-4.0, 10.0, None));
 }
 

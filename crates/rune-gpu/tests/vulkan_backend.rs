@@ -16,11 +16,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ash::vk;
+use rune_gpu::vk;
 use rune_gpu::vulkan::descriptors::{VulkanBindGroupEntry, VulkanBindResource};
 use rune_gpu::vulkan::device::supports_dedicated_allocation;
 use rune_gpu::vulkan::pipeline::is_valid_pipeline_cache_blob;
-use rune_gpu::vulkan::swapchain::select_present_mode;
+use rune_gpu::vulkan::swapchain::{
+    compute_swapchain_extent_for, select_pre_transform, select_present_mode,
+};
 use rune_gpu::vulkan::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
     DeviceDescriptor, Extent3d, InstanceFlags, LoadOp, MapMode, Operations, Origin3d, PollType,
@@ -31,7 +33,7 @@ use rune_gpu::vulkan::{
     BufferMapState, COMMAND_SHRINK_FACTOR, COMMAND_SPIKE_MIN, COOLDOWN_RESETS, ColorAttachment,
     ComputePipelineDesc, DEDICATED_THRESHOLD, MAX_DEDICATED_DEVICE_IMAGES,
     MAX_DEDICATED_HOST_BUFFERS, PoolTrimEffect, PoolTrimEvent, PoolTrimState, PresentRects,
-    PresentRectsMode, RenderPassDesc, RetainedObject, RetainedResources, TimelineSource, TlsfPool,
+    PresentRectsMode, RenderPassDesc, RetainedObject, RetainedResources, TlsfPool,
     VulkanError, VulkanInstance, VulkanPhysicalProperties, VulkanSync, clamp_present_rect,
     compute_non_coherent_range, dedicated_device_image_cap, dedicated_host_buffer_cap,
     with_direct_drivers,
@@ -131,7 +133,7 @@ fn dedicated_allocation_caps_and_support_matrix() {
     assert_eq!(dedicated_device_image_cap(4096), MAX_DEDICATED_DEVICE_IMAGES);
     assert!(dedicated_host_buffer_cap(4096) + dedicated_device_image_cap(4096) < 4096);
 
-    let with_ext = [ash::khr::dedicated_allocation::NAME];
+    let with_ext = [vk::KHR_DEDICATED_ALLOCATION_NAME];
     assert!(supports_dedicated_allocation(&with_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_0));
     assert!(supports_dedicated_allocation(&[], vk::API_VERSION_1_1, vk::API_VERSION_1_1));
     assert!(!supports_dedicated_allocation(&[], vk::API_VERSION_1_0, vk::API_VERSION_1_1));
@@ -228,6 +230,154 @@ fn retained_resources_fifo_serial_retirement_and_present_modes() {
     assert_eq!(select_present_mode(PresentMode::Mailbox, &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]), vk::PresentModeKHR::MAILBOX);
     assert_eq!(select_present_mode(PresentMode::Immediate, &[vk::PresentModeKHR::FIFO]), vk::PresentModeKHR::FIFO);
     with_direct_drivers(vec![PathBuf::from("/nonexistent/icd.so")], || {});
+}
+
+#[test]
+fn select_pre_transform_prefers_identity_and_preserves_vuid_01279() {
+    type T = vk::SurfaceTransformFlagsKHR;
+
+    // Android rotated surface: request IDENTITY so the compositor rotates on present.
+    let android_all = T::IDENTITY | T::ROTATE_90 | T::ROTATE_180 | T::ROTATE_270 | T::INHERIT;
+    for current in [T::IDENTITY, T::ROTATE_90, T::ROTATE_180, T::ROTATE_270] {
+        assert_eq!(select_pre_transform(android_all, current), T::IDENTITY);
+    }
+
+    // Surface without IDENTITY support: keep a valid single-bit current transform.
+    let rotated_only = T::ROTATE_90 | T::ROTATE_270;
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_270), T::ROTATE_270);
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_90), T::ROTATE_90);
+
+    // Malformed multi-bit or empty current without IDENTITY: isolate lowest supported bit.
+    let picked_multi = select_pre_transform(rotated_only, T::ROTATE_90 | T::ROTATE_270);
+    assert_eq!(picked_multi, T::ROTATE_90);
+    assert_eq!(picked_multi.as_raw().count_ones(), 1);
+    assert!(rotated_only.contains(picked_multi));
+
+    let picked_empty_cur = select_pre_transform(T::ROTATE_180 | T::HORIZONTAL_MIRROR, T::empty());
+    assert_eq!(picked_empty_cur, T::ROTATE_180);
+    assert_eq!(picked_empty_cur.as_raw().count_ones(), 1);
+
+    // Unsupported single-bit current without IDENTITY: isolate lowest supported bit.
+    let supported_hi = T::ROTATE_180 | T::INHERIT;
+    let picked_unsup = select_pre_transform(supported_hi, T::ROTATE_90);
+    assert_eq!(picked_unsup, T::ROTATE_180);
+    assert_eq!(picked_unsup.as_raw().count_ones(), 1);
+    assert!(supported_hi.contains(picked_unsup));
+
+    // Degenerate empty or high-bit-only supported mask: never panic, always single bit.
+    let picked_empty = select_pre_transform(T::empty(), T::ROTATE_90);
+    assert_eq!(picked_empty, T::IDENTITY);
+    assert_eq!(picked_empty.as_raw().count_ones(), 1);
+    let high_bit = T::from_raw(0x8000_0000);
+    assert_eq!(select_pre_transform(high_bit, T::ROTATE_90), high_bit);
+}
+
+#[test]
+fn compute_swapchain_extent_for_honors_android_rotation_and_vuid_01274() {
+    let ext = |width, height| vk::Extent2D { width, height };
+    let portrait_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(1200, 2670),
+        min_image_extent: ext(1, 1),
+        max_image_extent: ext(4096, 4096),
+        ..Default::default()
+    };
+
+    // Android in-place portrait -> landscape over stale portrait `current_extent` (Adreno 750).
+    assert_eq!(
+        compute_swapchain_extent_for(2670, 1200, &portrait_caps, true).unwrap(),
+        Some(ext(2670, 1200)),
+    );
+
+    // Android in-place landscape -> portrait over stale landscape `current_extent`.
+    let landscape_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(2670, 1200),
+        ..portrait_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(1200, 2670, &landscape_caps, true).unwrap(),
+        Some(ext(1200, 2670)),
+    );
+
+    // Desktop (`honor_requested_extent = false`) keeps a fixed non-sentinel `current_extent`.
+    assert_eq!(
+        compute_swapchain_extent_for(2670, 1200, &portrait_caps, false).unwrap(),
+        Some(ext(1200, 2670)),
+    );
+    let desktop_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(800, 600),
+        ..portrait_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(1280, 720, &desktop_caps, false).unwrap(),
+        Some(ext(800, 600)),
+    );
+
+    // `VUID-VkSwapchainCreateInfoKHR-imageExtent-01274` clamping below min and above max.
+    let bounded_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(1200, 2670),
+        min_image_extent: ext(64, 32),
+        max_image_extent: ext(1920, 1080),
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(16, 4000, &bounded_caps, true).unwrap(),
+        Some(ext(64, 1080)),
+    );
+    let portrait_capped = vk::SurfaceCapabilitiesKHR {
+        max_image_extent: ext(1200, 2670),
+        ..portrait_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(2670, 1200, &portrait_capped, true).unwrap(),
+        Some(ext(1200, 1200)),
+    );
+    let sentinel_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(u32::MAX, u32::MAX),
+        ..bounded_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(16, 4000, &sentinel_caps, false).unwrap(),
+        Some(ext(64, 1080)),
+    );
+
+    // Inverted `min_image_extent > max_image_extent` and zero `min_image_extent` never panic.
+    let inverted_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(1200, 2670),
+        min_image_extent: ext(2048, 0),
+        max_image_extent: ext(1024, 512),
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(500, 1, &inverted_caps, true).unwrap(),
+        Some(ext(1024, 1)),
+    );
+
+    // Zero `current_extent` or `max_image_extent` reports an occluded surface (`Ok(None)`).
+    for honor in [false, true] {
+        for occluded in [
+            vk::SurfaceCapabilitiesKHR { current_extent: ext(0, 0), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { current_extent: ext(0, 2670), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { current_extent: ext(1200, 0), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { max_image_extent: ext(0, 2670), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { max_image_extent: ext(1200, 0), ..portrait_caps },
+        ] {
+            assert_eq!(compute_swapchain_extent_for(2670, 1200, &occluded, honor).unwrap(), None);
+        }
+
+        // Zero requested dimensions are rejected with `InvalidArgument`.
+        assert!(matches!(
+            compute_swapchain_extent_for(0, 1200, &portrait_caps, honor),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            compute_swapchain_extent_for(2670, 0, &portrait_caps, honor),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            compute_swapchain_extent_for(0, 0, &portrait_caps, honor),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+    }
 }
 
 #[test]
@@ -442,13 +592,13 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         view_formats: &[],
     }).expect("rt");
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
     {
         let mut abandoned = device.create_command_encoder().expect("abandoned");
         abandoned.transition_texture(&tex, vk::ImageLayout::TRANSFER_SRC_OPTIMAL).expect("trans");
         drop(abandoned);
     }
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
 
     // P2-2: mismatched render-pass attachment extents must be rejected.
     let small_tex = device.create_texture(&TextureDescriptor {
@@ -464,8 +614,8 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
         let mut bad_rp = device.create_command_encoder().expect("bad_rp");
         let res = bad_rp.begin_render_pass(&RenderPassDesc {
             color_attachments: &[
-                ColorAttachment { view: &view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } },
-                ColorAttachment { view: &small_view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } },
+                Some(ColorAttachment { view: &view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } }),
+                Some(ColorAttachment { view: &small_view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } }),
             ],
             depth_stencil_attachment: None,
         });
@@ -480,10 +630,10 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
     let mut enc = device.create_command_encoder().expect("enc");
     {
         let _rp = enc.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("begin_render_pass");
     }
@@ -514,7 +664,7 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
     for h in handles { h.join().expect("thread ok"); }
 
     // P0-8: FenceRing fallback initializes cleanly without timeline semaphores.
-    let fence_sync = VulkanSync::new(device.raw(), TimelineSource::None).expect("fence sync");
+    let fence_sync = VulkanSync::new_fence_ring();
     assert!(!fence_sync.uses_timeline_semaphore());
 
     // Shader header validation + typed CreateSurfaceError + raw swizzle drop callback.
@@ -560,14 +710,24 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
 fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let Some((_inst, _adapter, device, queue)) = try_open_device() else { return };
     let extent = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
-    let tex = device.create_texture(&TextureDescriptor {
+    let desc: TextureDescriptor<_, &[TextureFormat]> = TextureDescriptor {
         label: Some("reordered_undef"),
         size: extent,
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
         format: TextureFormat::Rgba8Unorm,
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
         view_formats: &[],
-    }).expect("tex");
+    };
+    let backing = device.create_texture(&desc).expect("backing");
+    queue.submit(vec![]).expect("flush init");
+    device.poll(PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(5)) }).expect("poll init");
+    // SAFETY: `backing` stays alive for this test and is idle after the poll above.
+    #[allow(unsafe_code)]
+    let tex = unsafe {
+        device.texture_from_raw_with_layout(
+            backing.raw(), &desc, None, vk::ComponentMapping::default(), vk::ImageLayout::UNDEFINED,
+        )
+    };
     let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
     let readback = device.create_buffer(&BufferDescriptor {
         label: Some("reordered_rb"), size: 16 * 16 * 4,
@@ -579,10 +739,10 @@ fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let mut enc_later = device.create_command_encoder().expect("enc_later");
     {
         let _rp = enc_later.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::GREEN), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("rp_later");
     }
@@ -595,10 +755,10 @@ fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let mut enc_earlier = device.create_command_encoder().expect("enc_earlier");
     {
         let _rp = enc_earlier.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("rp_earlier");
     }
@@ -644,10 +804,10 @@ fn live_vulkan_interleaved_multi_cb_batch_layout_fixups() {
     let mut enc0 = device.create_command_encoder().expect("enc0");
     {
         let _rp = enc0.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("rp0");
     }
@@ -669,4 +829,125 @@ fn live_vulkan_interleaved_multi_cb_batch_layout_fixups() {
         assert!(px.chunks_exact(4).all(|c| c == [255, 0, 0, 255]));
     }
     readback.unmap().expect("unmap");
+}
+
+#[test]
+fn live_vulkan_staging_batch_coalesced_uploads_and_hazard_controls() {
+    let instance =
+        rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(
+        instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+    ) else {
+        return;
+    };
+    let Ok((device, queue)) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let mk = |size, usage| {
+        device.create_buffer(&BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let arm_readback = |enc: &mut rune_gpu::CommandEncoder, rb: &rune_gpu::Buffer| {
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = Arc::clone(&done);
+        enc.map_buffer_on_submit(rb, MapMode::Read, .., move |res| {
+            assert!(res.is_ok(), "readback map failed");
+            done2.store(true, Ordering::Release);
+        });
+        done
+    };
+    let finish_readback =
+        |rb: &rune_gpu::Buffer, idx: rune_gpu::SubmissionIndex, done: &AtomicBool| {
+            device
+                .poll(PollType::Wait {
+                    submission_index: Some(idx),
+                    timeout: Some(Duration::from_secs(5)),
+                })
+                .expect("poll wait");
+            device.poll(PollType::Poll).expect("poll callbacks");
+            assert!(done.load(Ordering::Acquire), "map callback must fire");
+            let bytes = rb.slice(..).get_mapped_range().expect("mapped view").to_vec();
+            rb.unmap();
+            bytes
+        };
+
+    assert!(rune_gpu::direct::try_direct().is_none(), "expected staged Vulkan path");
+    let staging = rune_staging::Staging::new(&device, &queue);
+    let uniform = BufferUsages::COPY_DST | BufferUsages::COPY_SRC | BufferUsages::UNIFORM;
+    let rw = BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
+
+    // Three independent 64-byte staged writes to distinct COPY_DST | UNIFORM buffers.
+    let (u0, u1, u2) = (mk(64, uniform), mk(64, uniform), mk(64, uniform));
+    let (p0, p1, p2) = ([0x11u8; 64], [0x22u8; 64], [0x33u8; 64]);
+    let mut batch = staging.write_batch();
+    batch.write_buffer(&u0, 0, &p0);
+    batch.write_buffer(&u1, 0, &p1);
+    batch.write_buffer(&u2, 0, &p2);
+    drop(batch);
+
+    let rb = mk(192, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+    let mut enc = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+        label: Some("staged_coalesced"),
+    });
+    staging.flush(&mut enc);
+    enc.copy_buffer_to_buffer(&u0, 0, &rb, 0, Some(64));
+    enc.copy_buffer_to_buffer(&u1, 0, &rb, 64, Some(64));
+    enc.copy_buffer_to_buffer(&u2, 0, &rb, 128, Some(64));
+    let done = arm_readback(&mut enc, &rb);
+    let out = finish_readback(&rb, queue.submit([enc.finish()]), &done);
+    assert_eq!(&out[0..64], &p0);
+    assert_eq!(&out[64..128], &p1);
+    assert_eq!(&out[128..192], &p2);
+
+    // Overlapping-write (WAW) and dependent-copy (RAW) ordering controls.
+    let ov = mk(64, uniform);
+    let (a, b, c) = (mk(64, rw), mk(64, rw), mk(64, rw));
+    let (wa, wb, wd) = (mk(64, rw), mk(64, rw), mk(64, rw));
+    let mut seed = staging.write_batch();
+    seed.write_buffer(&ov, 0, &[0xAAu8; 64]);
+    seed.write_buffer(&ov, 16, &[0x55u8; 32]);
+    seed.write_buffer(&a, 0, &[0x12u8; 64]);
+    seed.write_buffer(&b, 0, &[0x34u8; 64]);
+    seed.write_buffer(&c, 0, &[0x56u8; 64]);
+    seed.write_buffer(&wa, 0, &[0x9Au8; 64]);
+    seed.write_buffer(&wb, 0, &[0xBCu8; 64]);
+    seed.write_buffer(&wd, 0, &[0xDEu8; 64]);
+    drop(seed);
+
+    let mut enc2 = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+        label: Some("waw_raw_controls"),
+    });
+    staging.flush(&mut enc2);
+    enc2.copy_buffer_to_buffer(&a, 0, &b, 0, Some(64));
+    enc2.copy_buffer_to_buffer(&b, 0, &c, 0, Some(64));
+    enc2.copy_buffer_to_buffer(&ov, 0, &rb, 0, Some(64));
+    enc2.copy_buffer_to_buffer(&b, 0, &rb, 64, Some(64));
+    enc2.copy_buffer_to_buffer(&c, 0, &rb, 128, Some(64));
+    let done2 = arm_readback(&mut enc2, &rb);
+    let out2 = finish_readback(&rb, queue.submit([enc2.finish()]), &done2);
+    assert_eq!(&out2[0..16], &[0xAAu8; 16]);
+    assert_eq!(&out2[16..48], &[0x55u8; 32]);
+    assert_eq!(&out2[48..64], &[0xAAu8; 16]);
+    assert_eq!(&out2[64..128], &[0x12u8; 64]);
+    assert_eq!(&out2[128..192], &[0x12u8; 64]);
+
+    // Isolated WAR control on a fresh encoder (no intervening RAW/WAW flush before wd -> wa);
+    // the exact 2-barrier count is asserted via pub(crate) transfer_write_barriers in copy_check.
+    let mut enc3 = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+        label: Some("war_control"),
+    });
+    enc3.copy_buffer_to_buffer(&wa, 0, &wb, 0, Some(64));
+    enc3.copy_buffer_to_buffer(&wd, 0, &wa, 0, Some(64));
+    enc3.copy_buffer_to_buffer(&wa, 0, &rb, 0, Some(64));
+    enc3.copy_buffer_to_buffer(&wb, 0, &rb, 64, Some(64));
+    let done3 = arm_readback(&mut enc3, &rb);
+    let out3 = finish_readback(&rb, queue.submit([enc3.finish()]), &done3);
+    assert_eq!(&out3[0..64], &[0xDEu8; 64]);
+    assert_eq!(&out3[64..128], &[0x9Au8; 64]);
 }

@@ -1,6 +1,5 @@
 //! Single-line glyph emission with ligature-atom midpoints for text-on-a-path (`El::text_path`).
 
-use super::glyph_emit::Face;
 use crate::*;
 
 /// One shaped glyph emitted for text-on-a-path placement.
@@ -139,7 +138,7 @@ impl TextSystem {
                 gi += glyph_run.glyphs().count();
                 continue;
             }
-            let face = Face::of(&glyph_run, &mut coords);
+            let face = super::glyph_emit::face_of(&glyph_run, &mut coords);
             let shift_x =
                 glyph_run.mono_shift_px();
             let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
@@ -150,7 +149,7 @@ impl TextSystem {
                     .copied()
                     .unwrap_or((0, rel + 0.5 * g.advance));
                 gi += 1;
-                let ink = if self.ink_spans.is_empty() {
+                let ink = if self.raster.ink_spans.is_empty() {
                     0
                 } else {
                     self.ink_at(cluster_byte, &mut cursor)

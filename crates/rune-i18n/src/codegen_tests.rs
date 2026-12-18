@@ -238,16 +238,27 @@ fn generate_later_emits_manifest_and_hashed_later_web_paths() {
     super::generate_later(&src_dir, &out_dir).expect("generate_later");
 
     let manifest_raw = fs::read_to_string(out_dir.join("i18n/manifest.json")).expect("read manifest.json");
-    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).expect("parse manifest.json");
-    assert_eq!(manifest["version"], 1);
-    assert_eq!(manifest["later"], true);
-    let locales = manifest["locales"].as_array().expect("locales array");
+    let manifest = rune_json::parse_owned(&manifest_raw).expect("parse manifest.json");
+    assert_eq!(manifest.get("version").and_then(rune_json::Value::as_i64), Some(1));
+    assert_eq!(manifest.get("later").and_then(rune_json::Value::as_bool), Some(true));
+    let locales = manifest
+        .get("locales")
+        .and_then(rune_json::Value::as_array)
+        .expect("locales array");
     assert_eq!(locales.len(), 2);
-    assert_eq!(locales[0]["embedded"], true);
-    assert_eq!(locales[1]["embedded"], false);
+    assert_eq!(locales[0].get("embedded").and_then(rune_json::Value::as_bool), Some(true));
+    assert_eq!(locales[1].get("embedded").and_then(rune_json::Value::as_bool), Some(false));
 
-    let fr_txt_asset = locales[1]["txt"]["asset"].as_str().expect("fr txt asset");
-    let fr_spans_asset = locales[1]["spans"]["asset"].as_str().expect("fr spans asset");
+    let fr_txt_asset = locales[1]
+        .get("txt")
+        .and_then(|v| v.get("asset"))
+        .and_then(rune_json::Value::as_str)
+        .expect("fr txt asset");
+    let fr_spans_asset = locales[1]
+        .get("spans")
+        .and_then(|v| v.get("asset"))
+        .and_then(rune_json::Value::as_str)
+        .expect("fr spans asset");
     let fr_txt_bytes = fs::read(out_dir.join("i18n/fr.txt")).expect("read fr.txt");
     let fr_spans_bytes = fs::read(out_dir.join("i18n/fr.spans")).expect("read fr.spans");
     let expected_txt_hash = super::sha256::sha256_16(&fr_txt_bytes);
@@ -391,4 +402,76 @@ fn pseudo_debug_only_profile_gating() {
     assert!(super::pseudo::is_debug_build(Some("release"), true));
     assert!(!super::pseudo::is_debug_build(None, false));
     assert!(super::pseudo::is_debug_build(None, true));
+}
+
+#[test]
+fn codegen_icu_and_pseudo_preserve_quoted_plural_hash_and_u64_selectors() {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("rune-i18n-codegen-icu-q-{}-{id}", std::process::id()));
+    let src_dir = root.join("src");
+    let layer_dir = src_dir.join("app");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&layer_dir).expect("create layer dir");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    fs::write(
+        src_dir.join("locales.json"),
+        r#"{ "layers": ["app"], "locales": [{ "id": "en", "tag": "en", "label": "English" }] }"#,
+    )
+    .expect("write locales.json");
+    fs::write(
+        layer_dir.join("en.json"),
+        r#"{
+            "nested": "{g, select, a {{n, plural, one {'#}'} other {#}} '#} other {hi}}",
+            "ord": "{g, select, other {{n, selectordinal, one {'#}' ok} other {#th}}}}",
+            "exact": "{n, plural, =-9223372036854775808 {min} =18446744073709551615 {max} other {#}}"
+        }"#,
+    )
+    .expect("write valid en.json");
+
+    let opts = super::Options::new().with_icu(true).with_pseudo(super::Pseudo::new().always());
+    super::generate_with(&src_dir, &out_dir, opts).expect("valid ICU catalog succeeds");
+
+    let top = "{n, plural, one {'#}' ok} other {#}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(top),
+        "{n, plural, one {'#}'\u{202E} ok\u{202C}} other {#}}"
+    );
+    let nested = "{g, select, a {{n, plural, one {'#}'} other {#}} '#} other {hi}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(nested),
+        "{g, select, a {{n, plural, one {'#}'} other {#}}\u{202E} '#\u{202C}} other {\u{202E}hi\u{202C}}}"
+    );
+    let xa = super::pseudo::transform_en_xa(nested);
+    assert!(xa.contains("'#}'"), "en-XA must keep quoted '#}}': {xa}");
+    assert!(crate::validate_icu(&xa).is_ok(), "en-XA output must remain valid ICU: {xa}");
+
+    let fake_plural = "{g, select, other {n, plural, '#}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(fake_plural),
+        "{g, select, other {\u{202E}n, plural, '#\u{202C}}}"
+    );
+    assert!(crate::validate_icu(&super::pseudo::transform_en_xa(fake_plural)).is_ok());
+    let fake_plural_braces = "{g, select, other {n, plural, '{}}'}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(fake_plural_braces),
+        "{g, select, other {\u{202E}n, plural, \u{202C}'{}}'}}"
+    );
+    let fake_select = "{n, plural, other {x, select, a {'#}}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(fake_select),
+        "{n, plural, other {\u{202E}x, select, a \u{202C}{'#}}}"
+    );
+    assert!(crate::validate_icu(&super::pseudo::transform_en_xa(fake_select)).is_ok());
+
+    for invalid in [
+        r#"{ "overflow": "{n, plural, =18446744073709551616 {x} other {#}}" }"#,
+        r#"{ "unclosed": "{g, select, other {{n, plural, one {'#}}}}" }"#,
+    ] {
+        fs::write(layer_dir.join("en.json"), invalid).expect("write invalid en.json");
+        assert!(super::generate_with(&src_dir, &out_dir, opts).is_err(), "expected error: {invalid}");
+    }
+
+    fs::remove_dir_all(&root).expect("cleanup");
 }

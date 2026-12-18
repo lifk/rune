@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::*;
 use crate::desktop::displays::VirtualDesktop;
@@ -90,7 +90,7 @@ fn build_shared_pool(
 fn window_flag_targets_hidden_shared_secondary_window_and_preserves_capture() {
     let _opened = OpenedGuard::new();
     let args = Args::parse_from(["--window", "compose", "--scale", "1"].map(String::from).into());
-    let hidden = WindowOptions { visible: false, ..Default::default() };
+    let hidden = { let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o };
     let (mut pool, desktop) = build_shared_pool(&args, hidden, false);
 
     assert_eq!(pool.capture, Some(1), "--window compose selects secondary window");
@@ -195,7 +195,7 @@ fn window_flag_dynamic_hidden_target_wins_over_sibling_and_allows_explicit_switc
     });
     drop(open_window(
         WindowSpec::new("compose", compose_app)
-            .options(WindowOptions { visible: false, ..Default::default() }),
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o }),
     ));
     drop(open_window(WindowSpec::new("helper", helper_app)));
     assert!(pool.drain_opened(&args, &desktop, Some(1), false).unwrap());
@@ -227,7 +227,7 @@ fn window_flag_dynamic_hidden_target_wins_over_sibling_and_allows_explicit_switc
 fn window_flag_targets_click_through_secondary_window() {
     let _opened = OpenedGuard::new();
     let args = Args::parse_from(["--window", "compose", "--scale", "1"].map(String::from).into());
-    let click_through = WindowOptions { click_through: true, ..Default::default() };
+    let click_through = { let mut __o: crate::WindowOptions = Default::default(); __o.click_through = true; __o };
     let (mut pool, desktop) = build_shared_pool(&args, click_through, false);
 
     assert_eq!(pool.capture, Some(1));
@@ -325,7 +325,7 @@ fn hidden_shared_compose_window_script_taps_types_ime_and_focuses_secondary() {
     });
     let _compose = app.shared_window(
         SharedWindowSpec::new("compose", "Compose", (160.0, 100.0), compose_view)
-            .options(WindowOptions { visible: false, ..Default::default() }),
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o }),
     );
 
     let args = [
@@ -344,9 +344,9 @@ fn hidden_shared_compose_window_script_taps_types_ime_and_focuses_secondary() {
     assert_eq!(final_out.compose_body, "hi!", "tap, type, and IME commit went to compose body");
     assert_eq!(final_out.compose_to, "ok", "focus_key and type went to compose to");
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (160, 100), "snap uses compose viewport size");
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Compose");
     let echo = tree_json["elements"]
         .as_array()
@@ -391,7 +391,7 @@ fn t0_script_event_resolves_key_in_poll_opened_secondary_window() {
             s.opened = true;
             drop(tx.open_shared_window(
                 SharedWindowSpec::new("compose", "Compose", (100.0, 60.0), compose_view)
-                    .options(WindowOptions { visible: false, ..Default::default() }),
+                    .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o }),
             ));
         }
         false
@@ -431,7 +431,7 @@ fn desktop_window_flag_focuses_selected_window_for_initial_key_resolution() {
     let backdrop = dir.join("backdrop.png");
     let script = dir.join("script.json");
     let tree = dir.join("tree.json");
-    ::image::RgbaImage::from_pixel(360, 120, ::image::Rgba([0, 0, 0, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(360, 120, [0, 0, 0, 255]).save(&backdrop).unwrap();
     std::fs::write(&script, r#"[
         { "t": 0.05, "type": "tap", "key": "body" },
         { "t": 0.15, "type": "key", "name": "Enter" }
@@ -463,12 +463,7 @@ fn desktop_window_flag_focuses_selected_window_for_initial_key_resolution() {
             ..AppSpec::new(key, (80.0, 60.0), || unreachable!(), desk_view)
         };
         let app = App::new(spec).init(move || (key, h, k));
-        WindowSpec::from_app(key, app).options(WindowOptions {
-            borderless: true,
-            always_on_top: on_top,
-            position: Some(pos),
-            ..Default::default()
-        })
+        WindowSpec::from_app(key, app).options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.always_on_top = on_top; __o.position = Some(pos); __o })
     };
 
     let args = [
@@ -492,4 +487,63 @@ fn desktop_window_flag_focuses_selected_window_for_initial_key_resolution() {
     assert_eq!(*hits.lock().unwrap(), vec!["compose"], "tap resolved in --window compose first");
     assert!(got_key.load(Ordering::SeqCst), "Enter reached --window compose");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn probe_order_and_default_target_skip_finished_windows() {
+    let _opened = OpenedGuard::new();
+    let args = Args::parse_from(["--scale", "1"].map(String::from).into());
+    let desktop = crate::tooling::try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+    let make = |key: &'static str, primary: bool| {
+        HostedWindow::from_app(
+            key.into(),
+            App::new(AppSpec::new(key, (100.0, 80.0), || (), |_: &(), _: &mut Cx<()>| el())),
+            WindowOptions::default(),
+            None,
+            false,
+            &args,
+            primary,
+            primary,
+            1.0,
+            true,
+            wake.clone(),
+        )
+        .unwrap()
+    };
+    let mut pool = WindowPool::new(
+        vec![make("main", true), make("mid", false), make("top", false)],
+        &args,
+        &desktop,
+        1.0,
+        true,
+        wake,
+    )
+    .unwrap();
+    pool.z = vec![0, 1, 2];
+    pool.active = Some(2);
+    pool.capture = Some(0);
+    assert_eq!(pool.probe_order(), vec![2, 1, 0]);
+    assert_eq!(pool.default_target(), 2);
+
+    // Closing active without settle_active skips it and falls back to live capture.
+    pool.windows[2].keep_running = false;
+    pool.windows[2].close();
+    assert!(pool.windows[2].finished());
+    assert_eq!(pool.probe_order(), vec![1, 0]);
+    assert_eq!(pool.default_target(), 0);
+
+    // Closing capture as well falls back to the frontmost live window in z-order.
+    pool.windows[0].keep_running = false;
+    pool.windows[0].close();
+    assert!(pool.windows[0].finished());
+    assert_eq!(pool.probe_order(), vec![1]);
+    assert_eq!(pool.default_target(), 1);
+
+    // Once every window is finished, probe_order is empty and default_target falls back to 0.
+    pool.windows[1].keep_running = false;
+    pool.windows[1].close();
+    assert!(pool.windows[1].finished());
+    assert!(pool.probe_order().is_empty());
+    assert_eq!(pool.default_target(), 0);
 }

@@ -109,8 +109,8 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image must enable png, icc, and svg by default, got {image_default:?}"
     );
     assert!(
-        image_manifest.contains(r#"png = ["dep:png"]"#),
-        "rune-image png feature must wire directly to dep:png without dep:image"
+        image_manifest.contains(r#"png = ["runtime", "dep:rune-codecs"]"#),
+        "rune-image png feature must wire directly to dep:rune-codecs without dep:png or dep:image"
     );
     assert!(
         image_manifest.contains("icc = []"),
@@ -125,36 +125,64 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image must not depend on the image crate"
     );
     assert!(
-        image_manifest.contains(r#"exr = ["dep:exr"]"#),
-        "rune-image exr feature must wire directly to dep:exr"
+        image_manifest.contains(r#"exr = ["runtime", "dep:rune-exr"]"#),
+        "rune-image exr feature must wire directly to dep:rune-exr"
     );
     assert!(
-        image_manifest.contains(r#"png = { workspace = true, optional = true }"#),
-        "rune-image wasm32 png dependency must be optional"
+        image_manifest.contains(r#"jpeg = ["runtime", "dep:rune-jpeg"]"#),
+        "rune-image jpeg feature must wire directly to dep:rune-jpeg"
+    );
+    assert!(
+        image_manifest.contains(r#"webp = ["runtime", "dep:rune-webp"]"#),
+        "rune-image webp feature must wire directly to dep:rune-webp"
+    );
+    for dep in ["rune-jpeg", "rune-webp", "rune-exr"] {
+        assert!(
+            image_manifest.contains(&format!(
+                "{dep} = {{ workspace = true, default-features = false, optional = true }}"
+            )),
+            "rune-image {dep} dependency must be optional and no_std"
+        );
+    }
+    assert!(
+        image_manifest.contains(r#"rune-codecs = { workspace = true, default-features = false, optional = true }"#),
+        "rune-image rune-codecs dependency must be optional and no_std"
+    );
+    assert!(
+        !image_manifest.lines().any(|l| l.trim_start().starts_with("png = {")),
+        "rune-image must not depend on the external png crate"
     );
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     let png_feature = feature_list(&rune_manifest, "png").expect("rune manifest must declare a png feature");
-    for forwarded in ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"] {
+    for forwarded in ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs"] {
         assert!(
             png_feature.contains(&forwarded),
             "rune png feature must forward {forwarded}, got {png_feature:?}"
         );
     }
     assert!(
+        !png_feature.contains(&"dep:png"),
+        "rune png feature must not pull in dep:png, got {png_feature:?}"
+    );
+    assert!(
         !png_feature.contains(&"dep:image"),
         "rune png feature must not pull in dep:image, got {png_feature:?}"
     );
     assert!(
-        rune_manifest.contains(r#"png = { workspace = true, optional = true }"#),
-        "rune wasm32 png dependency must be optional"
+        rune_manifest.contains(r#"rune-codecs = { workspace = true, default-features = false, optional = true }"#),
+        "rune rune-codecs dependency must be optional and no_std"
+    );
+    assert!(
+        !rune_manifest.lines().any(|l| l.trim_start().starts_with("png = {")),
+        "rune must not depend on the external png crate"
     );
 
     let image_jxl = feature_list(&image_manifest, "jxl").expect("rune-image manifest must declare a jxl feature");
-    assert_eq!(image_jxl, vec!["icc", "dep:jxl-oxide"]);
+    assert_eq!(image_jxl, vec!["runtime", "icc", "dep:jxl-oxide"]);
     let rune_jxl = feature_list(&rune_manifest, "jxl").expect("rune manifest must declare a jxl feature");
-    assert_eq!(rune_jxl, vec!["rune-image/jxl"]);
+    assert_eq!(rune_jxl, vec!["rune-image?/jxl"]);
 }
 
 fn feature_list<'a>(manifest: &'a str, feature: &str) -> Option<Vec<&'a str>> {

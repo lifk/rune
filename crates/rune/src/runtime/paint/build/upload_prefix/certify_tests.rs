@@ -3,6 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::render::upload::{BLOCK, same};
 use crate::{Color, Cx, El, Env, LiveText, Runtime, TextStyle, col, el, row, text};
 
@@ -72,14 +76,14 @@ fn lazy_certification_skips_headless_frames_and_caches_repeated_queries() {
         rt.frame(dt);
     }
     assert_eq!(
-        rt.core().paint.fast.upload_prefix.cert_scans.get(),
+        rt.core().paint.fast.or_init().upload_prefix.cert_scans.get(),
         0,
         "headless Runtime::frame() without upload_prefix_proof() must perform zero certification walks"
     );
 
-    let prev = rt.core().paint.keep.instances.clone();
+    let prev = rt.core().paint.keep.or_init().instances.clone();
     let p1 = rt.upload_prefix_proof().expect("first lazy proof");
-    assert_eq!(rt.core().paint.fast.upload_prefix.cert_scans.get(), 1);
+    assert_eq!(rt.core().paint.fast.or_init().upload_prefix.cert_scans.get(), 1);
     assert!(p1.prefix_len >= 2 * BLOCK, "got {}", p1.prefix_len);
     assert!(same(&rt.instances[..p1.prefix_len], &prev[..p1.prefix_len]));
 
@@ -87,7 +91,7 @@ fn lazy_certification_skips_headless_frames_and_caches_repeated_queries() {
     // must hit the cached proof without re-walking the tree.
     let p2 = rt.upload_prefix_proof().expect("cached proof");
     assert_eq!(p1, p2);
-    assert_eq!(rt.core().paint.fast.upload_prefix.cert_scans.get(), 1);
+    assert_eq!(rt.core().paint.fast.or_init().upload_prefix.cert_scans.get(), 1);
 }
 
 #[test]
@@ -117,7 +121,7 @@ fn small_and_non_kept_frames_bypass_prefix_certification_scan() {
     assert!(small.instances.len() < super::super::MIN_UPLOAD_PREFIX_INSTANCES);
     let p0 = small.upload_prefix_proof().expect("small seed proof");
     assert_eq!((p0.prefix_len, p0.suffix_len), (0, 0));
-    assert_eq!(small.core().paint.fast.upload_prefix.cert_scans.get(), 0);
+    assert_eq!(small.core().paint.fast.or_init().upload_prefix.cert_scans.get(), 0);
 
     small.state.tail.set("s1");
     small.frame(dt);
@@ -126,7 +130,7 @@ fn small_and_non_kept_frames_bypass_prefix_certification_scan() {
     assert_ne!(p1.next_stream_gen, p0.next_stream_gen);
     assert_eq!((p1.prefix_len, p1.suffix_len), (0, 0));
     assert_eq!(
-        small.core().paint.fast.upload_prefix.cert_scans.get(),
+        small.core().paint.fast.or_init().upload_prefix.cert_scans.get(),
         0,
         "frames below MIN_UPLOAD_PREFIX_INSTANCES must not run tree certification"
     );
@@ -151,11 +155,11 @@ fn small_and_non_kept_frames_bypass_prefix_certification_scan() {
     assert_ne!(seed_gen, 0);
     large.set_viewport((320.0, 480.0), 2.0);
     large.frame(dt);
-    assert_eq!(large.core().paint.keep.unshifted_kept, 0);
+    assert_eq!(large.core().paint.keep.or_init().unshifted_kept, 0);
     let p_zoom = large.upload_prefix_proof().expect("scale change proof");
     assert_eq!((p_zoom.prefix_len, p_zoom.suffix_len), (0, 0));
     assert_eq!(
-        large.core().paint.fast.upload_prefix.cert_scans.get(),
+        large.core().paint.fast.or_init().upload_prefix.cert_scans.get(),
         0,
         "non-kept rebuilds must short-circuit before walking the tree"
     );
@@ -187,10 +191,10 @@ fn wide_sibling_tree_memoizes_parent_inh_check_to_tree_depth() {
         rt.state.tail.set("w1");
         rt.frame(dt);
 
-        let prev = rt.core().paint.keep.instances.clone();
-        let before_inh = rt.core().paint.fast.upload_prefix.inh_eq_calls.get();
+        let prev = rt.core().paint.keep.or_init().instances.clone();
+        let before_inh = rt.core().paint.fast.or_init().upload_prefix.inh_eq_calls.get();
         let proof = rt.upload_prefix_proof().expect("wide sibling proof");
-        let inh_calls = rt.core().paint.fast.upload_prefix.inh_eq_calls.get() - before_inh;
+        let inh_calls = rt.core().paint.fast.or_init().upload_prefix.inh_eq_calls.get() - before_inh;
 
         assert!(proof.prefix_len >= 8 * BLOCK, "got {}", proof.prefix_len);
         assert!(same(&rt.instances[..proof.prefix_len], &prev[..proof.prefix_len]));
@@ -337,7 +341,7 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
     rt.frame(0.0);
     rt.state.tail.set("s1");
     rt.frame(1.0 / 60.0);
-    let prev = rt.core().paint.keep.instances.clone();
+    let prev = rt.core().paint.keep.or_init().instances.clone();
     let proof = rt.upload_prefix_proof().expect("scrolled prefix proof");
     assert!(proof.prefix_len >= 2 * BLOCK, "got {}", proof.prefix_len);
     assert!(same(&rt.instances[..proof.prefix_len], &prev[..proof.prefix_len]));
@@ -459,7 +463,7 @@ fn dot_cycle_30hz_substeps_certify_prefix_and_interior_spans_skip_body_on_ticks_
     //    both `tab_strip` (past the spinner) AND the entire 240-instance `body`!
     rt.state.tail.set("t1");
     rt.frame(1.0 / 165.0);
-    let prev1 = rt.core().paint.keep.instances.clone();
+    let prev1 = rt.core().paint.keep.or_init().instances.clone();
     let p_substep = rt.upload_prefix_proof().expect("sub-step proof");
     assert!(
         p_substep.prefix_len >= 4 * BLOCK,
@@ -481,7 +485,7 @@ fn dot_cycle_30hz_substeps_certify_prefix_and_interior_spans_skip_body_on_ticks_
         .map_or(1.0 / 30.0, |(due, _)| (due - rt.core().clock).max(0.0));
     rt.state.tail.set("t2");
     rt.frame(dt_tick1);
-    let prev2 = rt.core().paint.keep.instances.clone();
+    let prev2 = rt.core().paint.keep.or_init().instances.clone();
     let p_tick = rt.upload_prefix_proof().expect("tick interior span proof");
     assert!(
         p_tick.prefix_len < 120,
@@ -516,7 +520,7 @@ fn dot_cycle_30hz_substeps_certify_prefix_and_interior_spans_skip_body_on_ticks_
         .tail
         .set("t3 streaming delta adds many glyph instances");
     rt.frame(dt_tick2);
-    let prev3 = rt.core().paint.keep.instances.clone();
+    let prev3 = rt.core().paint.keep.or_init().instances.clone();
     assert_ne!(rt.instances.len(), prev3.len());
     let p_grow = rt.upload_prefix_proof().expect("length-changed interior proof");
     assert_eq!(p_grow.suffix_len, 0);
@@ -549,7 +553,7 @@ fn dot_cycle_30hz_substeps_certify_prefix_and_interior_spans_skip_body_on_ticks_
     disp.frame(0.0);
     disp.state.tail.set("d1");
     disp.frame(1.0 / 165.0);
-    let prev_d = disp.core().paint.keep.instances.clone();
+    let prev_d = disp.core().paint.keep.or_init().instances.clone();
     let p_disp = disp.upload_prefix_proof().expect("DISPLAY_RATE interior proof");
     assert!(
         p_disp.prefix_len < 120,
@@ -737,8 +741,8 @@ fn retained_upload_prefix_certifies_suffix_and_interior_spans_past_early_spinner
     //    so `compute_retained_certified_upload_prefix` actually executes and certifies retained
     //    layer + trailing suffix + leading interior block (no 0% collapse).
     let build0 = rt.core().tree.build_gen;
-    let scans0 = rt.core().paint.fast.upload_prefix.cert_scans.get();
-    rt.core_mut().paint.fast.idle_stamp = None;
+    let scans0 = rt.core().paint.fast.or_init().upload_prefix.cert_scans.get();
+    if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     rt.frame(1.0 / 60.0);
     assert!(
         rt.core().tree.build_gen > build0,
@@ -748,7 +752,7 @@ fn retained_upload_prefix_certifies_suffix_and_interior_spans_past_early_spinner
         .upload_prefix_proof()
         .expect("retained frame past early spinner must emit UploadPrefixProof");
     assert!(
-        rt.core().paint.fast.upload_prefix.cert_scans.get() > scans0,
+        rt.core().paint.fast.or_init().upload_prefix.cert_scans.get() > scans0,
         "retained UploadPrefix certification must execute on full build"
     );
     assert_ne!(p1.base_stream_gen, 0, "must not collapse to base=(0,0,0)");
@@ -866,18 +870,18 @@ fn retained_post_slot_interior_spans_small_prefix_and_invalidate_idle_gate() {
     //    and invalidates fail-closed once CPU diverges.
     let (paint_id, submitted_len) = (rt.core().paint_count(), rt.instances.len());
     rt.core_mut().note_upload_prefix_submitted(paint_id, Some(p), submitted_len);
-    let gen_before = rt.core().paint.fast.upload_prefix.active_stream_gen;
+    let gen_before = rt.core().paint.fast.or_init().upload_prefix.active_stream_gen;
     assert_ne!(gen_before, 0);
-    rt.core_mut().paint.fast.invalidate_idle();
-    assert_eq!(rt.core().paint.fast.upload_prefix.active_stream_gen, gen_before);
+    if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.invalidate_idle(); }
+    assert_eq!(rt.core().paint.fast.or_init().upload_prefix.active_stream_gen, gen_before);
     rt.state.tail.set("t2-unsubmitted");
     rt.frame(1.0 / 60.0);
     assert_ne!(
-        rt.core().paint.fast.upload_prefix.active_stream_gen,
-        rt.core().paint.fast.upload_prefix.uploaded_stream_gen
+        rt.core().paint.fast.or_init().upload_prefix.active_stream_gen,
+        rt.core().paint.fast.or_init().upload_prefix.uploaded_stream_gen
     );
-    rt.core_mut().paint.fast.invalidate_idle();
-    assert_eq!(rt.core().paint.fast.upload_prefix.active_stream_gen, 0);
+    if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.invalidate_idle(); }
+    assert_eq!(rt.core().paint.fast.or_init().upload_prefix.active_stream_gen, 0);
 }
 
 #[test]

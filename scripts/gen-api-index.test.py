@@ -46,8 +46,8 @@ class GenApiIndexTests(unittest.TestCase):
             "`Tx::live_only(&mut self)`",
             '`Tx::requested(&self) -> Requested<\'_>` `[cfg(feature = "test-support")]`',
             '`Tx::at(clock: f64) -> Tx` `[cfg(feature = "test-support")]`',
-            '`El::video(self, video: &Player, fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
-            '`El::native_surface(self, surface: &NativeSurface, fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
+            '`El::video(self, video: &(impl rune_core::hosted_surface::AsHostedVideo + ? Sized), fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
+            '`El::native_surface(self, surface: &(impl rune_core::hosted_surface::AsHostedSurface + ? Sized), fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
             "`App::try_run(self) -> Result<(), String>` —",
             "`App::try_run_report(self) -> Result<Option<&'static HeadlessRun>, String>` —",
         ):
@@ -223,6 +223,74 @@ class GenApiIndexTests(unittest.TestCase):
             out_path.write_text(content + "\nstale\n", encoding="utf-8")
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(gen_api_index.main(["--check", "--repo", str(root)]), 1)
+
+
+    def test_synthetic_repo_scans_rune_el_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rune_src = root / "crates" / "rune" / "src"
+            rune_el_src = root / "crates" / "rune-el" / "src"
+            rune_src.mkdir(parents=True)
+            (rune_src / "lib.rs").write_text(
+                "impl El {\n    /// Stays in rune.\n    pub fn in_rune(self) -> Self { self }\n}\n",
+                encoding="utf-8",
+            )
+            without_el, _ = gen_api_index.generate_index(root)
+            self.assertIn("El::in_rune", without_el)
+            self.assertNotIn("El::in_rune_el", without_el)
+
+            (rune_el_src / "sub").mkdir(parents=True)
+            (rune_el_src / "lib.rs").write_text(
+                '#[cfg(feature = "extra")]\nmod sub;\nimpl El {\n    /// Moved to rune-el.\n    pub fn in_rune_el(self) -> Self { self }\n}\n',
+                encoding="utf-8",
+            )
+            (rune_el_src / "sub.rs").write_text(
+                "impl Tx {\n    /// Gated in rune-el.\n    pub fn gated_el(&mut self) {}\n}\n",
+                encoding="utf-8",
+            )
+            (rune_el_src / "foo_tests.rs").write_text(
+                "impl El { pub fn ignored_test_el(self) -> Self { self } }\n",
+                encoding="utf-8",
+            )
+            with_el, _ = gen_api_index.generate_index(root)
+            self.assertIn("`El::in_rune(self) -> Self` — Stays in rune. [crates/rune/src/lib.rs:3]", with_el)
+            self.assertIn("`El::in_rune_el(self) -> Self` — Moved to rune-el. [crates/rune-el/src/lib.rs:5]", with_el)
+            self.assertIn('`Tx::gated_el(&mut self)` `[cfg(feature = "extra")]` — Gated in rune-el. [crates/rune-el/src/sub.rs:3]', with_el)
+            self.assertNotIn("ignored_test_el", with_el)
+
+    def test_collect_mod_cfgs_omits_full_runtime_gate_but_keeps_other_cfgs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rune_src = root / "crates" / "rune" / "src"
+            rune_src.mkdir(parents=True)
+            (rune_src / "lib.rs").write_text(
+                '#[cfg(feature = "full-runtime")]\n'
+                'mod app;\n'
+                '#[cfg(feature = "full-runtime")]\n'
+                '#[cfg(feature = "devtools")]\n'
+                'mod playground;\n'
+                '#[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]\n'
+                'mod flat_core;\n',
+                encoding="utf-8",
+            )
+            (rune_src / "playground.rs").write_text(
+                "impl App {\n    /// Keeps devtools tag.\n    pub fn pg(self) {}\n}\n",
+                encoding="utf-8",
+            )
+            (rune_src / "flat_core.rs").write_text(
+                "pub struct AppSpec { pub title: &'static str }\n",
+                encoding="utf-8",
+            )
+            (rune_src / "app.rs").write_text(
+                "pub struct AppSpec { pub title: &'static str }\n"
+                "impl App {\n    /// Always indexed without full-runtime tag.\n    pub fn run(self) {}\n}\n",
+                encoding="utf-8",
+            )
+            rendered, _ = gen_api_index.generate_index(root)
+            self.assertIn("`App::run(self)` — Always indexed without full-runtime tag. [crates/rune/src/app.rs:4]", rendered)
+            self.assertIn('`App::pg(self)` `[cfg(feature = "devtools")]` — Keeps devtools tag. [crates/rune/src/playground.rs:3]', rendered)
+            self.assertIn("`AppSpec.title: &'static str` [crates/rune/src/app.rs:1]", rendered)
+            self.assertNotIn("flat-core", rendered)
 
 
 if __name__ == "__main__":

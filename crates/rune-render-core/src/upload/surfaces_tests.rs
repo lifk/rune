@@ -1,0 +1,386 @@
+use std::any::Any;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use rune_core::Blend;
+use rune_image::place::{ImportResidency, SurfaceDraw, SurfaceFit, SurfaceRevision};
+
+use super::changed_surfaces_in_plain_scopes;
+use crate::surface_hooks::{
+    HostedSurface, SurfaceBackendHooks, SurfaceBuildingBackend, SurfaceDrawList,
+    SurfaceImporterBackend, SurfaceRendererBackend, register_surface_backend_hooks,
+    surface_backend_hooks,
+};
+use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, PaintSurfaceDraw};
+
+fn plain_rect(rect: [f32; 4], fill: [f32; 4]) -> Instance {
+    Instance {
+        rect,
+        radii: [0.0; 4],
+        fill,
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    }
+}
+
+#[derive(Clone, Default)]
+struct MockSurface {
+    revision: Arc<AtomicU64>,
+    has_frame: Arc<AtomicBool>,
+}
+
+impl SurfaceRevision for MockSurface {
+    fn surface_revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    fn has_latest_frame(&self) -> bool {
+        self.has_frame.load(Ordering::Relaxed)
+    }
+}
+
+struct MockBuilding;
+
+impl SurfaceBuildingBackend for MockBuilding {
+    fn try_finish(&self, _device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>> {
+        Some(Box::new(MockRenderer::default()))
+    }
+}
+
+struct MockImporter {
+    tag: u32,
+}
+
+impl SurfaceImporterBackend for MockImporter {
+    fn import_erased(
+        &mut self,
+        _queue: &rune_gpu::Queue,
+        _surface: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Box<dyn Any>>, String> {
+        Ok(None)
+    }
+
+    fn prune_stale(&mut self) {}
+
+    fn trim_unused(&mut self) {}
+
+    fn encode_waits(&self, _encoder: &mut rune_gpu::CommandEncoder) {}
+
+    fn submit(
+        &self,
+        _queue: &rune_gpu::Queue,
+        _encoder: rune_gpu::CommandEncoder,
+    ) -> rune_gpu::SubmissionIndex {
+        unreachable!("submit is not called in the CPU surface hook registration test")
+    }
+
+    fn has_pending_submit(&self) -> bool {
+        false
+    }
+
+    fn note_frame_submitted(&self) {}
+
+    fn residency(&self) -> ImportResidency {
+        ImportResidency::default()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+#[derive(Default)]
+struct MockRenderer {
+    adopted_tag: Option<u32>,
+    srgb_blend: bool,
+}
+
+impl SurfaceRendererBackend for MockRenderer {
+    fn adopt_importer(&mut self, importer: Box<dyn Any>) {
+        self.adopted_tag = importer.downcast::<MockImporter>().ok().map(|imp| imp.tag);
+    }
+
+    fn set_srgb_blend(&mut self, enabled: bool) {
+        self.srgb_blend = enabled;
+    }
+
+    fn set_output_scale(&mut self, _scale: f32) {}
+
+    fn set_staging(&mut self, _staging: rune_staging::Staging) {}
+
+    fn ensure_format(&mut self, _device: &rune_gpu::Device, _format: rune_gpu::TextureFormat) {}
+
+    fn add_format(&mut self, _device: &rune_gpu::Device, _format: rune_gpu::TextureFormat) -> bool {
+        false
+    }
+
+    fn add_plus_lighter(&mut self, _device: &rune_gpu::Device, _format: rune_gpu::TextureFormat) {}
+
+    fn prepare(
+        &mut self,
+        _device: &rune_gpu::Device,
+        _queue: &rune_gpu::Queue,
+        _draws: &dyn SurfaceDrawList,
+        _viewport: (u32, u32),
+    ) {
+    }
+
+    fn target(&self, _queue: &rune_gpu::Queue, _index: usize, _bounds: [f32; 4]) {}
+
+    fn len(&self) -> usize {
+        0
+    }
+
+    fn before_instance(&self, _index: usize) -> u32 {
+        0
+    }
+
+    fn draws_nothing(&self) -> bool {
+        true
+    }
+
+    fn timestamp_writes(&self) -> Option<rune_gpu::RenderPassTimestampWrites<'_>> {
+        None
+    }
+
+    fn draw_main(
+        &self,
+        _pass: &mut rune_gpu::RenderPass<'_>,
+        _index: usize,
+        _format: rune_gpu::TextureFormat,
+        _blend: Blend,
+    ) {
+    }
+
+    fn draw_isolated(
+        &self,
+        _pass: &mut rune_gpu::RenderPass<'_>,
+        _index: usize,
+        _format: rune_gpu::TextureFormat,
+        _blend: Blend,
+    ) {
+    }
+
+    fn encode_waits(&self, _encoder: &mut rune_gpu::CommandEncoder) {}
+
+    fn submit(
+        &self,
+        _queue: &rune_gpu::Queue,
+        _encoder: rune_gpu::CommandEncoder,
+    ) -> rune_gpu::SubmissionIndex {
+        unreachable!("submit is not called in the CPU surface hook registration test")
+    }
+
+    fn note_frame_submitted(&self) {}
+
+    fn trim_unused(&mut self) {}
+
+    fn residency(&self) -> ImportResidency {
+        ImportResidency::default()
+    }
+
+    fn import_erased(
+        &mut self,
+        _queue: &rune_gpu::Queue,
+        _surface: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Box<dyn Any>>, String> {
+        Ok(None)
+    }
+
+    fn blocks_in_place(&self) -> bool {
+        false
+    }
+
+    fn active_damage_rects(&self) -> &[[u32; 4]] {
+        &[]
+    }
+
+    fn removed_damage_rects(&self) -> &[[u32; 4]] {
+        &[]
+    }
+
+    fn changed_before_instances(&self) -> &[u32] {
+        &[]
+    }
+
+    fn any_draw_overlaps_i32(&self, _rects: &[[i32; 4]]) -> bool {
+        false
+    }
+
+    fn sync_enclosing_scopes(&mut self, _scopes: &[(u64, bool)]) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_punched(&mut self, _keys: Vec<usize>) {}
+
+    #[cfg(target_os = "windows")]
+    fn punch_ready(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "windows")]
+    fn drew_isolated(&self, _key: usize) -> Option<bool> {
+        None
+    }
+}
+
+fn mock_new_renderer(
+    _device: &rune_gpu::Device,
+    _format: rune_gpu::TextureFormat,
+) -> Box<dyn SurfaceRendererBackend> {
+    Box::new(MockRenderer::default())
+}
+
+fn mock_build_renderer(
+    _device: &rune_gpu::Device,
+    _format: rune_gpu::TextureFormat,
+    _extra: &[rune_gpu::TextureFormat],
+    _done: Box<dyn FnOnce() + Send>,
+) -> Box<dyn SurfaceBuildingBackend> {
+    Box::new(MockBuilding)
+}
+
+fn mock_new_importer(_device: &rune_gpu::Device) -> Box<dyn SurfaceImporterBackend> {
+    Box::new(MockImporter { tag: 7 })
+}
+
+fn second_new_renderer(
+    _device: &rune_gpu::Device,
+    _format: rune_gpu::TextureFormat,
+) -> Box<dyn SurfaceRendererBackend> {
+    Box::new(MockRenderer::default())
+}
+
+#[test]
+fn changed_surfaces_in_plain_scopes_accepts_root_and_plain_layers_and_rejects_blurred_or_turned() {
+    let plain_open = Instance::begin_layer(
+        [0.0, 0.0, 64.0, 64.0],
+        [0.0, 0.0, 64.0, 64.0],
+        LayerSpec {
+            opacity: 0.8,
+            ..LayerSpec::default()
+        },
+    );
+    let blurred_open = Instance::begin_layer(
+        [0.0, 0.0, 64.0, 64.0],
+        [0.0, 0.0, 64.0, 64.0],
+        LayerSpec {
+            opacity: 0.8,
+            blur: 6.0,
+            ..LayerSpec::default()
+        },
+    );
+    let turned_open = plain_open.turned(0.25, [16.0, 16.0]);
+    let close = Instance::end_layer();
+    let child = plain_rect([4.0, 4.0, 16.0, 16.0], [1.0; 4]);
+
+    let plain_scene = [plain_open, child, close];
+    assert!(changed_surfaces_in_plain_scopes(
+        &plain_scene,
+        &[0, 1, 2, 3]
+    ));
+
+    let blur_scene = [blurred_open, child, close];
+    assert!(changed_surfaces_in_plain_scopes(&blur_scene, &[0, 3]));
+    assert!(!changed_surfaces_in_plain_scopes(&blur_scene, &[1]));
+    assert!(!changed_surfaces_in_plain_scopes(&blur_scene, &[2]));
+
+    let turn_scene = [turned_open, child, close];
+    assert!(!changed_surfaces_in_plain_scopes(&turn_scene, &[1]));
+}
+
+// Single test exercises the process-wide `OnceLock` registry so parallel unit tests never race on
+// first-caller-wins ordering.
+#[test]
+fn register_surface_backend_hooks_and_hosted_surface_seam() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Box<dyn SurfaceBuildingBackend>>();
+    assert_send::<HostedSurface>();
+
+    let mock = MockSurface::default();
+    let hosted = HostedSurface::new(mock.clone(), 42);
+    assert_eq!(hosted.key(), 42);
+    assert_eq!(hosted.as_hosted().key(), 42);
+    assert_eq!(hosted.surface_revision(), 0);
+    assert!(!hosted.has_latest_frame());
+    assert!(hosted.downcast_ref::<MockSurface>().is_some());
+    assert!(format!("{hosted:?}").contains("42"));
+
+    mock.revision.store(9, Ordering::Relaxed);
+    mock.has_frame.store(true, Ordering::Relaxed);
+    assert_eq!(hosted.surface_revision(), 9);
+    assert!(hosted.has_latest_frame());
+
+    let draws: [PaintSurfaceDraw; 1] = [SurfaceDraw {
+        fit: SurfaceFit::Fill,
+        before_instance: 3,
+        ..SurfaceDraw::new(hosted, [10.0, 20.0, 30.0, 40.0])
+    }];
+    let slice = draws.as_slice();
+    let list: &dyn SurfaceDrawList = &slice;
+    assert_eq!(list.len(), 1);
+    assert!(!list.is_empty());
+    let erased = list.get(0);
+    assert_eq!(erased.fit, SurfaceFit::Fill);
+    assert_eq!(erased.before_instance, 3);
+    assert_eq!(erased.rect, [10.0, 20.0, 30.0, 40.0]);
+    assert!(
+        erased
+            .surface
+            .downcast_ref::<HostedSurface>()
+            .and_then(HostedSurface::downcast_ref::<MockSurface>)
+            .is_some()
+    );
+
+    let mut renderer = MockRenderer::default();
+    let importer: Box<dyn SurfaceImporterBackend> = Box::new(MockImporter { tag: 99 });
+    renderer.adopt_importer(importer.into_any());
+    renderer.set_srgb_blend(true);
+    assert_eq!(renderer.adopted_tag, Some(99));
+    assert!(renderer.srgb_blend);
+    assert!(renderer.is_empty());
+    assert!(renderer.draws_nothing());
+
+    register_surface_backend_hooks(SurfaceBackendHooks {
+        new_renderer: mock_new_renderer,
+        build_renderer: mock_build_renderer,
+        new_importer: mock_new_importer,
+    });
+    let registered = surface_backend_hooks().expect("surface backend hooks registered");
+    assert!(std::ptr::fn_addr_eq(
+        registered.new_renderer,
+        mock_new_renderer
+            as fn(&rune_gpu::Device, rune_gpu::TextureFormat) -> Box<dyn SurfaceRendererBackend>
+    ));
+    assert!(std::ptr::fn_addr_eq(
+        registered.build_renderer,
+        mock_build_renderer
+            as fn(
+                &rune_gpu::Device,
+                rune_gpu::TextureFormat,
+                &[rune_gpu::TextureFormat],
+                Box<dyn FnOnce() + Send>,
+            ) -> Box<dyn SurfaceBuildingBackend>
+    ));
+    assert!(std::ptr::fn_addr_eq(
+        registered.new_importer,
+        mock_new_importer as fn(&rune_gpu::Device) -> Box<dyn SurfaceImporterBackend>
+    ));
+
+    // Second registration is ignored (first caller wins).
+    register_surface_backend_hooks(SurfaceBackendHooks {
+        new_renderer: second_new_renderer,
+        build_renderer: mock_build_renderer,
+        new_importer: mock_new_importer,
+    });
+    let after = surface_backend_hooks().expect("surface backend hooks remain registered");
+    assert!(std::ptr::fn_addr_eq(
+        after.new_renderer,
+        mock_new_renderer
+            as fn(&rune_gpu::Device, rune_gpu::TextureFormat) -> Box<dyn SurfaceRendererBackend>
+    ));
+}

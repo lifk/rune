@@ -105,9 +105,9 @@ fn element_info_disabled_distinguishes_disabled_controls_from_plain_containers_a
     };
     assert!(json_by_key("plain-div").get("disabled").is_none());
     assert!(json_by_key("btn-enabled").get("disabled").is_none());
-    assert_eq!(json_by_key("btn-disabled")["disabled"], serde_json::json!(true));
-    assert_eq!(json_by_key("btn-aria-dis")["disabled"], serde_json::json!(true));
-    assert_eq!(json_by_key("child-in-dis")["disabled"], serde_json::json!(true));
+    assert_eq!(json_by_key("btn-disabled")["disabled"], rune_json::json!(true));
+    assert_eq!(json_by_key("btn-aria-dis")["disabled"], rune_json::json!(true));
+    assert_eq!(json_by_key("child-in-dis")["disabled"], rune_json::json!(true));
 
     // Clearing disabled resets both ElementInfo::disabled and --tree JSON.
     rt.update(|s, _| s.disabled = false);

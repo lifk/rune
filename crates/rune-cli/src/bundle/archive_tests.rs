@@ -6,6 +6,7 @@ use crate::bundle::archive::{
     ArchiveEntry, blake3_hex, gunzip_bytes, normalize_archive_path, sha256_hex, write_bundle_zip,
     write_deb_archive, write_tar_gz,
 };
+use crate::bundle::pipeline::short_sha_prefix;
 
 fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([bytes[off], bytes[off + 1]])
@@ -287,4 +288,195 @@ fn deb_archive_has_valid_ar_framing_and_deterministic_tarballs() {
     let data_tar = parse_tar_entries(&gunzip_bytes(&members[2].2).unwrap());
     assert!(data_tar.iter().any(|e| e.0 == "./usr/bin/demo" && e.1 == 0o755 && e.7 == b"ELF-DEMO"));
     assert!(data_tar.iter().any(|e| e.0 == "./usr/share/applications/com.example.demo.desktop" && e.1 == 0o644));
+}
+
+#[test]
+fn short_sha_prefix_handles_short_and_utf8_inputs() {
+    assert_eq!(short_sha_prefix(""), "");
+    assert_eq!(short_sha_prefix("deadbeef"), "deadbeef");
+    assert_eq!(short_sha_prefix("0123456789ab"), "0123456789ab");
+    assert_eq!(short_sha_prefix("0123456789abcdef"), "0123456789ab");
+    assert_eq!(short_sha_prefix("\u{00e9}\u{00e9}\u{00e9}"), "\u{00e9}\u{00e9}\u{00e9}");
+    assert_eq!(short_sha_prefix("0123456789a\u{00e9}bc"), "0123456789a\u{00e9}");
+    assert_eq!(short_sha_prefix("🦀🦀🦀🦀"), "🦀🦀🦀🦀");
+}
+
+#[cfg(any(unix, windows))]
+mod symlink_tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::CliError;
+    use crate::bundle::archive::{collect_dir_entries, copy_path_recursive, non_symlink_metadata};
+    use crate::bundle::pipeline::dir_byte_size;
+
+    static SYM_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let id = SYM_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rune-cli-archive-sym-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            fs::remove_dir_all(&dir).ok();
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn assert_symlink_err(err: CliError, ctx: &str) {
+        assert!(
+            err.message.contains("symlink") || err.message.contains("reparse"),
+            "{ctx}: unexpected error: {}",
+            err.message
+        );
+    }
+
+    fn assert_dir_rejected(dir: &Path, dst: &Path) {
+        let empty = BTreeSet::new();
+        assert_symlink_err(
+            collect_dir_entries(dir, "", &empty).unwrap_err(),
+            "collect_dir_entries",
+        );
+        assert_symlink_err(
+            copy_path_recursive(dir, dst).unwrap_err(),
+            "copy_path_recursive",
+        );
+        assert_symlink_err(dir_byte_size(dir).unwrap_err(), "dir_byte_size");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_self_referential_and_external_file_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let td = TempDir::new("unix");
+        let secret = td.path().join("outside-secret.txt");
+        fs::write(&secret, b"secret").unwrap();
+        assert!(non_symlink_metadata(&secret).unwrap().is_file());
+
+        let ext_dir = td.path().join("ext");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let leak = ext_dir.join("leak.txt");
+        symlink(&secret, &leak).unwrap();
+        assert_symlink_err(non_symlink_metadata(&leak).unwrap_err(), "non_symlink_metadata");
+        assert_symlink_err(
+            copy_path_recursive(&leak, &td.path().join("leak-copy")).unwrap_err(),
+            "copy_path_recursive leaf",
+        );
+        assert_dir_rejected(&ext_dir, &td.path().join("dst-ext"));
+
+        let cycle_dir = td.path().join("cycle");
+        fs::create_dir_all(&cycle_dir).unwrap();
+        symlink(&cycle_dir, cycle_dir.join("parent-loop")).unwrap();
+        assert_dir_rejected(&cycle_dir, &td.path().join("dst-cycle"));
+
+        let self_dir = td.path().join("self-ref");
+        fs::create_dir_all(&self_dir).unwrap();
+        let self_link = self_dir.join("self");
+        symlink(&self_link, &self_link).unwrap();
+        assert_dir_rejected(&self_dir, &td.path().join("dst-self"));
+    }
+
+    #[cfg(windows)]
+    fn create_windows_junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("invoke cmd mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J {} -> {} failed ({}): {}{}",
+            link.display(),
+            target.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_self_referential_and_external_file_symlinks() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+        let td = TempDir::new("win");
+        let secret = td.path().join("outside-secret.txt");
+        fs::write(&secret, b"secret").unwrap();
+        assert!(non_symlink_metadata(&secret).unwrap().is_file());
+
+        let ext_dir = td.path().join("ext");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let leak = ext_dir.join("leak.txt");
+        match symlink_file(&secret, &leak) {
+            Ok(()) => {
+                assert_symlink_err(non_symlink_metadata(&leak).unwrap_err(), "non_symlink_metadata");
+                assert_symlink_err(
+                    copy_path_recursive(&leak, &td.path().join("leak-copy")).unwrap_err(),
+                    "copy_path_recursive leaf",
+                );
+                assert_dir_rejected(&ext_dir, &td.path().join("dst-ext"));
+                fs::remove_file(&leak).ok();
+            }
+            Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                // Fall back to an NTFS directory junction, which needs no symlink privilege.
+                let outside_dir = td.path().join("outside-dir");
+                fs::create_dir_all(&outside_dir).unwrap();
+                fs::write(outside_dir.join("secret.txt"), b"secret").unwrap();
+                let leak_dir = ext_dir.join("leak-dir");
+                create_windows_junction(&leak_dir, &outside_dir);
+                assert_symlink_err(
+                    non_symlink_metadata(&leak_dir).unwrap_err(),
+                    "non_symlink_metadata junction",
+                );
+                assert_symlink_err(
+                    copy_path_recursive(&leak_dir, &td.path().join("leak-dir-copy")).unwrap_err(),
+                    "copy_path_recursive junction leaf",
+                );
+                assert_dir_rejected(&ext_dir, &td.path().join("dst-ext"));
+                fs::remove_dir(&leak_dir).ok();
+            }
+            Err(err) => panic!("unexpected symlink_file error: {err}"),
+        }
+
+        let cycle_dir = td.path().join("cycle");
+        fs::create_dir_all(&cycle_dir).unwrap();
+        let loop_link = cycle_dir.join("parent-loop");
+        match symlink_dir(&cycle_dir, &loop_link) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                create_windows_junction(&loop_link, &cycle_dir);
+            }
+            Err(err) => panic!("unexpected symlink_dir error: {err}"),
+        }
+        assert_symlink_err(
+            non_symlink_metadata(&loop_link).unwrap_err(),
+            "non_symlink_metadata cycle",
+        );
+        assert_symlink_err(
+            copy_path_recursive(&loop_link, &td.path().join("loop-copy")).unwrap_err(),
+            "copy_path_recursive cycle leaf",
+        );
+        assert_dir_rejected(&cycle_dir, &td.path().join("dst-cycle"));
+        fs::remove_dir(&loop_link).ok();
+    }
 }

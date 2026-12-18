@@ -24,8 +24,9 @@ use super::cache::{Atom, with_cached_str};
 use super::device::{WebGpuAdapter, WebGpuDevice};
 use super::resources::WebGpuTexture;
 use super::{
-    AcquireExceptionStatus, classify_acquire_exception, texture_format_to_webgpu,
-    webgpu_alpha_mode, webgpu_color_space, webgpu_to_texture_format, webgpu_tone_mapping_mode,
+    AcquireExceptionStatus, canvas_dimension_updates, classify_acquire_exception,
+    texture_format_to_webgpu, webgpu_alpha_mode, webgpu_color_space, webgpu_to_texture_format,
+    webgpu_tone_mapping_mode,
 };
 
 /// Result of acquiring the next swapchain frame from [`WebGpuSurface::get_current_texture`].
@@ -64,12 +65,14 @@ impl SurfaceCanvas {
     fn set_size(&self, width: u32, height: u32) {
         match self {
             Self::Html(c) => {
-                c.set_width(width);
-                c.set_height(height);
+                let (update_w, update_h) = canvas_dimension_updates((c.width(), c.height()), (width, height));
+                if update_w { c.set_width(width); }
+                if update_h { c.set_height(height); }
             }
             Self::Offscreen(c) => {
-                c.set_width(width);
-                c.set_height(height);
+                let (update_w, update_h) = canvas_dimension_updates((c.width(), c.height()), (width, height));
+                if update_w { c.set_width(width); }
+                if update_h { c.set_height(height); }
             }
         }
     }
@@ -268,6 +271,9 @@ impl<'window> WebGpuSurface<'window> {
         let _unconfigured = self.context.unconfigure();
         self.configured.set(None);
     }
+
+    #[must_use]
+    pub const fn take_present_uncommitted(&self) -> bool { false }
 
     /// Acquires the current frame's swapchain texture directly without pushing per-frame
     /// browser error scopes, allowing post-configure caller scopes (such as `acquire_texture`)

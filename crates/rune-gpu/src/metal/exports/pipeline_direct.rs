@@ -5,12 +5,13 @@
 
 use std::sync::Arc;
 
-use objc2_metal::{
+use rune_objc::Retained;
+use rune_objc::metal::{
     MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLCompareFunction,
     MTLComputePipelineDescriptor, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor,
-    MTLDevice, MTLPipelineOption, MTLPrimitiveTopologyClass, MTLPrimitiveType,
-    MTLRenderPipelineDescriptor, MTLSize, MTLStencilDescriptor, MTLStencilOperation,
-    MTLTriangleFillMode, MTLVertexDescriptor, MTLVertexStepFunction, MTLWinding,
+    MTLPipelineOption, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRenderPipelineDescriptor,
+    MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLTriangleFillMode, MTLVertexDescriptor,
+    MTLVertexStepFunction, MTLWinding,
 };
 
 use crate::types;
@@ -28,7 +29,6 @@ use super::super::shader::{BindSamplerTarget, Point, ShaderStage, compile_direct
 use super::command::{
     BindGroupDescriptor, BindingResource, ComputePipelineDescriptor, RenderPipelineDescriptor,
 };
-use super::convert::to_wgpu_texture_format;
 use super::resources::{BindGroup, ComputePipeline, RenderPipeline};
 
 pub(super) fn create_bind_group_direct(
@@ -49,14 +49,14 @@ pub(super) fn create_bind_group_direct(
     for entry in layout.entries.iter() {
         let Some(given) = desc.entries.iter().find(|e| e.binding == entry.binding) else {
             shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("{label}: missing binding {}", entry.binding),
             );
             group.invalid = true;
             return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
         };
         let dyn_idx = match entry.ty {
-            wgpu::BindingType::Buffer { has_dynamic_offset: true, .. } => {
+            crate::types::BindingType::Buffer { has_dynamic_offset: true, .. } => {
                 dynamic += 1;
                 Some(dynamic - 1)
             }
@@ -66,7 +66,7 @@ pub(super) fn create_bind_group_direct(
             bound_buffers.push(b.buffer.clone());
         }
         if let (
-            wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { .. }, .. },
+            crate::types::BindingType::Buffer { ty: crate::types::BufferBindingType::Storage { .. }, .. },
             BindingResource::Buffer(b),
         ) = (&entry.ty, &given.resource)
         {
@@ -97,7 +97,7 @@ pub(super) fn create_bind_group_direct(
             let slot = match try_target(entry, &mut counts[s]) {
                 Ok(slot) => slot,
                 Err(msg) => {
-                    shared.report(wgpu::ErrorFilter::Validation, format!("{label}: {msg}"));
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: {msg}"));
                     group.invalid = true;
                     return BindGroup { raw: Some(Arc::new(RawBindGroup { raw: Arc::new(group) })), buffers: Vec::new() };
                 }
@@ -188,7 +188,7 @@ pub(super) fn create_bind_group_direct(
                 }
                 _ => {
                     shared.report(
-                        wgpu::ErrorFilter::Validation,
+                        crate::types::ErrorFilter::Validation,
                         format!("{label}: binding {} array resource requires direct binding array", entry.binding),
                     );
                     group.invalid = true;
@@ -233,8 +233,8 @@ pub(super) fn create_compute_pipeline_direct(
     match compile_direct(shared, &desc.module.raw, point, &layout, COMPUTE, false) {
         Ok(cs) => {
             let d = MTLComputePipelineDescriptor::new();
-            d.setComputeFunction(Some(&cs.function));
-            match shared.device.newComputePipelineStateWithDescriptor_options_reflection_error(
+            d.set_compute_function(Some(&cs.function));
+            match shared.device.new_compute_pipeline_state(
                 &d,
                 MTLPipelineOption::empty(),
                 None,
@@ -261,7 +261,7 @@ pub(super) fn create_compute_pipeline_direct(
                     }
                 }
                 Err(err) => {
-                    shared.report(wgpu::ErrorFilter::Internal, format!("{label}: {err}"));
+                    shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {}", super::super::error_string(err)));
                     ComputePipeline { raw: None, layouts: Vec::new() }
                 }
             }
@@ -305,6 +305,22 @@ fn map_blend_op(op: types::BlendOperation) -> MTLBlendOperation {
     }
 }
 
+/// Whether `format` is a WebGPU color-renderable target format under `features`.
+///
+/// Metal natively accepts several non-renderable WebGPU formats (such as `Rgba8Snorm`) as render
+/// target pixel formats, so validate against `TextureFormat::guaranteed_format_features` before
+/// configuring `MTLRenderPipelineDescriptor`.
+pub(super) fn is_color_renderable(format: types::TextureFormat, features: types::Features) -> bool {
+    format.has_color_aspect()
+        && !format.is_depth_stencil_format()
+        && !format.is_compressed()
+        && !format.is_multi_planar_format()
+        && format
+            .guaranteed_format_features(features)
+            .allowed_usages
+            .contains(types::TextureUsages::RENDER_ATTACHMENT)
+}
+
 pub(super) fn create_render_pipeline_direct(
     shared: &Arc<Shared>,
     desc: &RenderPipelineDescriptor<'_>,
@@ -342,9 +358,9 @@ pub(super) fn create_render_pipeline_direct(
         }
     };
     let d = MTLRenderPipelineDescriptor::new();
-    d.setVertexFunction(Some(&vs.function));
+    d.set_vertex_function(Some(&vs.function));
     let mut sized = [vs.sized, Vec::new()];
-    let mut color_buf = [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+    let mut color_buf = [None; super::super::pass::MAX_COLOR_ATTACHMENTS];
     let mut color_len = 0usize;
     if let Some(frag) = &desc.fragment {
         match compile_direct(
@@ -360,7 +376,7 @@ pub(super) fn create_render_pipeline_direct(
             points,
         ) {
             Ok(fs) => {
-                d.setFragmentFunction(Some(&fs.function));
+                d.set_fragment_function(Some(&fs.function));
                 sized[1] = fs.sized;
             }
             Err(err) => {
@@ -368,34 +384,41 @@ pub(super) fn create_render_pipeline_direct(
                 return RenderPipeline::new(None, Vec::new());
             }
         }
-        color_len = frag.targets.len().min(crate::bundle_check::MAX_COLOR_ATTACHMENTS);
+        color_len = frag.targets.len().min(super::super::pass::MAX_COLOR_ATTACHMENTS);
         for (i, slot) in frag.targets.iter().enumerate() {
             let Some(target) = slot else { continue };
-            let wf = to_wgpu_texture_format(target.format);
+            let wf = target.format;
             if i < color_buf.len() {
                 color_buf[i] = Some(wf);
             }
+            if !is_color_renderable(wf, shared.device_features) {
+                shared.report(
+                    crate::types::ErrorFilter::Validation,
+                    format!("{label}: color target {i} format {wf:?} is not color-renderable"),
+                );
+                return RenderPipeline::new(None, Vec::new());
+            }
             let Some(mtl_fmt) = try_pixel_format(wf) else {
-                shared.report(wgpu::ErrorFilter::Validation, format!("{label}: unsupported target format {:?}", target.format));
+                shared.report(crate::types::ErrorFilter::Validation, format!("{label}: unsupported target format {:?}", target.format));
                 return RenderPipeline::new(None, Vec::new());
             };
             // SAFETY: `i < frag.targets.len() <= 8`.
-            let att = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
-            att.setPixelFormat(mtl_fmt);
+            let att = unsafe { d.color_attachments().object_at_indexed_subscript(i) };
+            att.set_pixel_format(mtl_fmt);
             let mut mask = MTLColorWriteMask::None;
-            mask.set(MTLColorWriteMask::Red, target.write_mask.contains(types::ColorWrites::RED));
-            mask.set(MTLColorWriteMask::Green, target.write_mask.contains(types::ColorWrites::GREEN));
-            mask.set(MTLColorWriteMask::Blue, target.write_mask.contains(types::ColorWrites::BLUE));
-            mask.set(MTLColorWriteMask::Alpha, target.write_mask.contains(types::ColorWrites::ALPHA));
-            att.setWriteMask(mask);
+            if target.write_mask.contains(types::ColorWrites::RED) { mask |= MTLColorWriteMask::Red; }
+            if target.write_mask.contains(types::ColorWrites::GREEN) { mask |= MTLColorWriteMask::Green; }
+            if target.write_mask.contains(types::ColorWrites::BLUE) { mask |= MTLColorWriteMask::Blue; }
+            if target.write_mask.contains(types::ColorWrites::ALPHA) { mask |= MTLColorWriteMask::Alpha; }
+            att.set_write_mask(mask);
             if let Some(blend) = target.blend {
-                att.setBlendingEnabled(true);
-                att.setRgbBlendOperation(map_blend_op(blend.color.operation));
-                att.setSourceRGBBlendFactor(map_blend_factor(blend.color.src_factor));
-                att.setDestinationRGBBlendFactor(map_blend_factor(blend.color.dst_factor));
-                att.setAlphaBlendOperation(map_blend_op(blend.alpha.operation));
-                att.setSourceAlphaBlendFactor(map_blend_factor(blend.alpha.src_factor));
-                att.setDestinationAlphaBlendFactor(map_blend_factor(blend.alpha.dst_factor));
+                att.set_blending_enabled(true);
+                att.set_rgb_blend_operation(map_blend_op(blend.color.operation));
+                att.set_source_rgb_blend_factor(map_blend_factor(blend.color.src_factor));
+                att.set_destination_rgb_blend_factor(map_blend_factor(blend.color.dst_factor));
+                att.set_alpha_blend_operation(map_blend_op(blend.alpha.operation));
+                att.set_source_alpha_blend_factor(map_blend_factor(blend.alpha.src_factor));
+                att.set_destination_alpha_blend_factor(map_blend_factor(blend.alpha.dst_factor));
             }
         }
     }
@@ -406,87 +429,86 @@ pub(super) fn create_render_pipeline_direct(
             let slot = vertex_slot(i as u32);
             // SAFETY: valid Metal vertex slot and attribute indices.
             unsafe {
-                let vl = vd.layouts().objectAtIndexedSubscript(slot);
-                vl.setStride(vb.array_stride as usize);
-                vl.setStepFunction(match vb.step_mode {
+                let vl = vd.layouts().object_at_indexed_subscript(slot);
+                vl.set_stride(vb.array_stride as usize);
+                vl.set_step_function(match vb.step_mode {
                     types::VertexStepMode::Vertex => MTLVertexStepFunction::PerVertex,
                     types::VertexStepMode::Instance => MTLVertexStepFunction::PerInstance,
                 });
                 for a in vb.attributes {
-                    let Some(fmt) = to_wgpu_vertex_format(a.format).and_then(try_vertex_format) else {
+                    let Some(fmt) = Some(a.format).and_then(try_vertex_format) else {
                         shared.report(
-                            wgpu::ErrorFilter::Validation,
+                            crate::types::ErrorFilter::Validation,
                             format!("{label}: unsupported vertex attribute format {:?}", a.format),
                         );
                         return RenderPipeline::new(None, Vec::new());
                     };
-                    let attr = vd.attributes().objectAtIndexedSubscript(a.shader_location as usize);
-                    attr.setFormat(fmt);
-                    attr.setBufferIndex(slot);
-                    attr.setOffset(a.offset as usize);
+                    let attr = vd.attributes().object_at_indexed_subscript(a.shader_location as usize);
+                    attr.set_format(fmt);
+                    attr.set_buffer_index(slot);
+                    attr.set_offset(a.offset as usize);
                 }
             }
         }
-        d.setVertexDescriptor(Some(&vd));
+        d.set_vertex_descriptor(Some(&vd));
     }
     let mut depth_stencil_state = None;
     let mut writes_depth = false;
     let mut writes_stencil = false;
     if let Some(ds) = &desc.depth_stencil {
-        let wgpu_ds_fmt = to_wgpu_texture_format(ds.format);
+        let wgpu_ds_fmt = ds.format;
         let Some(mtl_ds_fmt) = try_pixel_format(wgpu_ds_fmt) else {
             shared.report(
-                wgpu::ErrorFilter::Validation,
+                crate::types::ErrorFilter::Validation,
                 format!("{label}: unsupported depth/stencil format {:?}", ds.format),
             );
             return RenderPipeline::new(None, Vec::new());
         };
         if ds.format.has_depth_aspect() {
-            d.setDepthAttachmentPixelFormat(mtl_ds_fmt);
+            d.set_depth_attachment_pixel_format(mtl_ds_fmt);
         }
         if ds.format.has_stencil_aspect() {
-            d.setStencilAttachmentPixelFormat(mtl_ds_fmt);
+            d.set_stencil_attachment_pixel_format(mtl_ds_fmt);
         }
         let ds_desc = MTLDepthStencilDescriptor::new();
-        ds_desc.setDepthCompareFunction(map_compare(
+        ds_desc.set_depth_compare_function(map_compare(
             ds.depth_compare.unwrap_or(types::CompareFunction::Always),
         ));
         let depth_write = ds.depth_write_enabled.unwrap_or(false);
-        ds_desc.setDepthWriteEnabled(depth_write);
+        ds_desc.set_depth_write_enabled(depth_write);
         writes_depth = depth_write;
         if ds.stencil.is_enabled() {
             let front = build_stencil_desc(&ds.stencil.front, ds.stencil.read_mask, ds.stencil.write_mask);
             let back = build_stencil_desc(&ds.stencil.back, ds.stencil.read_mask, ds.stencil.write_mask);
-            ds_desc.setFrontFaceStencil(Some(&front));
-            ds_desc.setBackFaceStencil(Some(&back));
+            ds_desc.set_front_face_stencil(Some(&front));
+            ds_desc.set_back_face_stencil(Some(&back));
             writes_stencil = ds.stencil.write_mask != 0;
         }
-        let Some(mtl_ds) = shared.device.newDepthStencilStateWithDescriptor(&ds_desc) else {
+        let Some(mtl_ds) = shared.device.new_depth_stencil_state(&ds_desc) else {
             shared.report(
-                wgpu::ErrorFilter::OutOfMemory,
+                crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not create depth stencil state"),
             );
             return RenderPipeline::new(None, Vec::new());
         };
-        let bias = wgpu::DepthBiasState {
+        let bias = crate::types::DepthBiasState {
             constant: ds.bias.constant,
             slope_scale: ds.bias.slope_scale,
             clamp: ds.bias.clamp,
         };
         depth_stencil_state = Some((mtl_ds, bias));
     }
-    // SAFETY: `class` matches `primitive`.
-    unsafe { d.setInputPrimitiveTopology(class) };
-    d.setRasterSampleCount(desc.multisample.count.max(1) as usize);
-    d.setAlphaToCoverageEnabled(desc.multisample.alpha_to_coverage_enabled);
-    let state = match shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(
+    d.set_input_primitive_topology(class);
+    d.set_raster_sample_count(desc.multisample.count.max(1) as usize);
+    d.set_alpha_to_coverage_enabled(desc.multisample.alpha_to_coverage_enabled);
+    let state = match shared.device.new_render_pipeline_state(
         &d,
         MTLPipelineOption::empty(),
         None,
     ) {
         Ok(s) => s,
         Err(err) => {
-            shared.report(wgpu::ErrorFilter::Internal, format!("{label}: {err}"));
+            shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {}", super::super::error_string(err)));
             return RenderPipeline::new(None, Vec::new());
         }
     };
@@ -508,9 +530,9 @@ pub(super) fn create_render_pipeline_direct(
     } else {
         MTLDepthClipMode::Clip
     };
-    let pass_context = crate::bundle_check::PassContext::new(
+    let pass_context = super::super::pass::PassContext::new(
         &color_buf[..color_len],
-        desc.depth_stencil.as_ref().map(|ds| to_wgpu_texture_format(ds.format)),
+        desc.depth_stencil.as_ref().map(|ds| ds.format),
         desc.multisample.count.max(1),
         desc.multiview_mask,
         !writes_depth,
@@ -537,54 +559,6 @@ pub(super) fn create_render_pipeline_direct(
         })), Vec::new())
 }
 
-fn to_wgpu_vertex_format(f: types::VertexFormat) -> Option<wgpu::VertexFormat> {
-    use types::VertexFormat as V;
-    use wgpu::VertexFormat as W;
-    Some(match f {
-        V::Uint8 => W::Uint8,
-        V::Uint8x2 => W::Uint8x2,
-        V::Uint8x4 => W::Uint8x4,
-        V::Sint8 => W::Sint8,
-        V::Sint8x2 => W::Sint8x2,
-        V::Sint8x4 => W::Sint8x4,
-        V::Unorm8 => W::Unorm8,
-        V::Unorm8x2 => W::Unorm8x2,
-        V::Unorm8x4 => W::Unorm8x4,
-        V::Snorm8 => W::Snorm8,
-        V::Snorm8x2 => W::Snorm8x2,
-        V::Snorm8x4 => W::Snorm8x4,
-        V::Uint16 => W::Uint16,
-        V::Uint16x2 => W::Uint16x2,
-        V::Uint16x4 => W::Uint16x4,
-        V::Sint16 => W::Sint16,
-        V::Sint16x2 => W::Sint16x2,
-        V::Sint16x4 => W::Sint16x4,
-        V::Unorm16 => W::Unorm16,
-        V::Unorm16x2 => W::Unorm16x2,
-        V::Unorm16x4 => W::Unorm16x4,
-        V::Snorm16 => W::Snorm16,
-        V::Snorm16x2 => W::Snorm16x2,
-        V::Snorm16x4 => W::Snorm16x4,
-        V::Float16 => W::Float16,
-        V::Float16x2 => W::Float16x2,
-        V::Float16x4 => W::Float16x4,
-        V::Float32 => W::Float32,
-        V::Float32x2 => W::Float32x2,
-        V::Float32x3 => W::Float32x3,
-        V::Float32x4 => W::Float32x4,
-        V::Uint32 => W::Uint32,
-        V::Uint32x2 => W::Uint32x2,
-        V::Uint32x3 => W::Uint32x3,
-        V::Uint32x4 => W::Uint32x4,
-        V::Sint32 => W::Sint32,
-        V::Sint32x2 => W::Sint32x2,
-        V::Sint32x3 => W::Sint32x3,
-        V::Sint32x4 => W::Sint32x4,
-        V::Unorm10_10_10_2 => W::Unorm10_10_10_2,
-        V::Unorm8x4Bgra => W::Unorm8x4Bgra,
-        V::Float64 | V::Float64x2 | V::Float64x3 | V::Float64x4 => return None,
-    })
-}
 
 fn map_compare(c: types::CompareFunction) -> MTLCompareFunction {
     match c {
@@ -616,13 +590,13 @@ fn build_stencil_desc(
     face: &types::StencilFaceState,
     read_mask: u32,
     write_mask: u32,
-) -> objc2::rc::Retained<MTLStencilDescriptor> {
+) -> Retained<MTLStencilDescriptor> {
     let d = MTLStencilDescriptor::new();
-    d.setStencilCompareFunction(map_compare(face.compare));
-    d.setReadMask(read_mask);
-    d.setWriteMask(write_mask);
-    d.setStencilFailureOperation(map_stencil_op(face.fail_op));
-    d.setDepthFailureOperation(map_stencil_op(face.depth_fail_op));
-    d.setDepthStencilPassOperation(map_stencil_op(face.pass_op));
+    d.set_stencil_compare_function(map_compare(face.compare));
+    d.set_read_mask(read_mask);
+    d.set_write_mask(write_mask);
+    d.set_stencil_failure_operation(map_stencil_op(face.fail_op));
+    d.set_depth_failure_operation(map_stencil_op(face.depth_fail_op));
+    d.set_depth_stencil_pass_operation(map_stencil_op(face.pass_op));
     d
 }

@@ -1,6 +1,10 @@
 //! Headless GPU readback tests for zero-shift `VersionedShapeSlot` splicing inside open layers
 //! under `last_build_tree_order` (`arm_loop_inline` and web `paint_cycle_tick` / `arm_cycle`).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -140,7 +144,7 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
     rt.set_system_reduced_motion(false);
     rt.core_mut().wall_start = Some(crate::time::now());
     rt.frame(0.0);
-    assert!(rt.core().paint.fast.last_build_tree_order);
+    assert!(rt.core().paint.fast.or_init().last_build_tree_order);
     assert!(rt.core().tree.has_raise);
     assert!(
         rt.core()
@@ -162,7 +166,7 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
         ref_rt.frame(0.0);
         for &(clk, t) in steps {
             ref_rt.core_mut().set_loop_check_clock(clk);
-            ref_rt.core_mut().paint.keep.cycles.check_t = Some(t);
+            ref_rt.core_mut().paint.keep.or_insert().cycles.check_t = Some(t);
             ref_rt.frame(DT);
         }
         assert_eq!(

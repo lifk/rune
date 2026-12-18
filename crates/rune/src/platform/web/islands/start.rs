@@ -1,3 +1,4 @@
+use crate::platform::web::app::WebAppExt as _;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -97,10 +98,10 @@ impl IslandManager {
                     .map(|url| (url.clone(), platform::fetch_bytes(url)))
                     .collect();
                 let (slot, font_proxy, font_key) = (fonts.clone(), proxy.clone(), pending.window_key.clone());
-                wasm_bindgen_futures::spawn_local(async move {
+                rune_core::web_promise::spawn_local(async move {
                     let mut loaded = Vec::new();
                     for (url, fut) in fetches {
-                        match wasm_bindgen_futures::JsFuture::from(fut).await {
+                        match rune_core::web_promise::JsFuture::from(fut).await {
                             Ok(bytes) => loaded.extend(super::super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec(), Some(font_key.as_str()))),
                             Err(e) => {
                                 web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e);
@@ -162,7 +163,7 @@ impl IslandManager {
                     );
                     let gpu_canvas = canvas.clone();
                     shared_gpu_device = true;
-                    wasm_bindgen_futures::spawn_local(async move {
+                    rune_core::web_promise::spawn_local(async move {
                         let (instance, adapter, device, queue) = shared_handles;
                         let max_dim = device.limits().max_texture_dimension_2d.max(1);
                         let probe_size = probe_target.resolve_size(&gpu_canvas, max_dim);
@@ -194,10 +195,10 @@ impl IslandManager {
                                             && let Ok(renderer) =
                                                 crate::render::Renderer::try_new(&ready.gpu.device, format)
                                         {
-                                            let ctx = renderer.core.web_effect_warm_context();
+                                            let ctx = renderer.web_effect_warm_context();
                                             let bg_device = ready.gpu.device.clone();
                                             let bg_shared = shared_core.clone();
-                                            wasm_bindgen_futures::spawn_local(async move {
+                                            rune_core::web_promise::spawn_local(async move {
                                                 super::super::pipelines::warm_effects_after_core(
                                                     bg_device,
                                                     ctx,
@@ -266,7 +267,7 @@ impl IslandManager {
                         pending.control.clone(),
                     );
                     let gpu_canvas = canvas.clone();
-                    wasm_bindgen_futures::spawn_local(async move {
+                    rune_core::web_promise::spawn_local(async move {
                         let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false, probe_target).await {
                             Ok((gpu, surface)) => {
                                 let backend = gpu.adapter.get_info().backend;
@@ -526,7 +527,6 @@ impl IslandManager {
                     let side = match gpu::gpu_side(
                         ready,
                         gpu::GpuSideConfig {
-                            canvas: Some(canvas.clone()),
                             size: physical,
                             start_covered,
                             transparent,

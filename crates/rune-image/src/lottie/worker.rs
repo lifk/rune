@@ -8,7 +8,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
-use rune_core::{DotLottieLimits, LottieAnimation, LottieError, LottieImageAsset, Waker};
+use rune_core::Waker;
+use rune_vector::{DotLottieLimits, LottieAnimation, LottieError, LottieImageAsset};
 
 use crate::{Image, ImageCache, ImageLimits};
 
@@ -283,12 +284,16 @@ fn finish_state(
         return;
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    let _notify = NotifyGuard::enter(&state);
+    let _notify = NotifyGuard::enter(&state.notified);
     if let (Some((bytes, gauge_bytes)), Some(cache)) = (retain, cache_weak.upgrade()) {
         let id = state.id;
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain_in_lru_with_gauge(id, Arc::clone(&state), bytes, gauge_bytes);
     }
+    // Release the worker's strong Arc<State> outside the cache lock and before invoking the waker
+    // or signalling `notified` on drop, so callers waking from wait() see strong_count == 1 after
+    // dropping their handle (e.g. in LottieCache::rest).
+    drop(state);
     waker();
 }
 
@@ -431,7 +436,7 @@ pub(super) fn spawn_load(
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
         let _unused = handle;
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             let alive = || weak.strong_count() > 0;
             if !alive() {
                 return;

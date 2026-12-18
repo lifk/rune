@@ -5,7 +5,7 @@
 use std::ffi::{CStr, c_char};
 use std::ptr::NonNull;
 
-use xkbcommon_dl::{
+use rune_xkb::{
     self as xkb, xkb_keycode_t, xkb_keysym_t, xkb_layout_index_t, xkb_mod_mask_t, xkb_state,
     xkb_state_component,
 };
@@ -14,9 +14,7 @@ use crate::keyboard::{ModifiersState, SmolStr};
 
 #[cfg(feature = "x11")]
 use super::xkbxh;
-use super::{
-    Keycode, Keysym, XkbKeymap, extra_symbols, make_string_with, read_utf8_snprintf, xkbh,
-};
+use super::{Keycode, Keysym, XkbKeymap, make_string_with, read_utf8_snprintf, xkbh};
 
 /// Resolved real-modifier bitmasks for virtual modifiers (`Alt`, `Super`, `Hyper`, `Meta`,
 /// `AltGraph`, `ScrollLock`) computed by forward-probing a fresh `xkb_state`.
@@ -113,6 +111,17 @@ impl ResolvedModMasks {
     }
 }
 
+#[cfg(feature = "x11")]
+pub(crate) enum XkbStateSnapshot {
+    InPlace {
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        groups: [u32; 3],
+    },
+    Replaced(Box<XkbState>),
+}
+
 /// Owned `xkb_state` handle paired with a retained reference to its [`XkbKeymap`].
 #[derive(Debug)]
 pub struct XkbState {
@@ -120,6 +129,8 @@ pub struct XkbState {
     state: NonNull<xkb_state>,
     modifiers: ModifiersState,
     mod_masks: ResolvedModMasks,
+    #[cfg(feature = "x11")]
+    layouts: Option<[u32; 3]>,
 }
 
 impl XkbState {
@@ -130,7 +141,7 @@ impl XkbState {
         Some(Self::new_inner(state, keymap))
     }
 
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub(crate) fn new_wayland(keymap: &XkbKeymap) -> Option<Self> {
         Self::new(keymap)
     }
@@ -155,6 +166,8 @@ impl XkbState {
             state,
             modifiers: ModifiersState::empty(),
             mod_masks,
+            #[cfg(feature = "x11")]
+            layouts: None,
         };
         this.reload_modifiers();
         this
@@ -201,13 +214,10 @@ impl XkbState {
         }
     }
 
-    /// Returns whether LED index `idx` is active (`false` if unavailable or invalid).
+    /// Returns whether LED index `idx` is active (`false` if invalid).
     pub fn led_index_is_active(&self, idx: u32) -> bool {
-        let Some(led_fn) = extra_symbols().and_then(|e| e.state_led_index_is_active) else {
-            return false;
-        };
         // SAFETY: `self.state` is live; libxkbcommon returns 1 if active, 0 if inactive, -1 if invalid.
-        unsafe { led_fn(self.state.as_ptr(), idx) == 1 }
+        unsafe { (xkbh().xkb_state_led_index_is_active)(self.state.as_ptr(), idx) == 1 }
     }
 
     /// Returns the active layout index for `key`.
@@ -278,9 +288,77 @@ impl XkbState {
                 locked_group,
             )
         };
+        #[cfg(feature = "x11")]
+        {
+            self.layouts = Some([depressed_group, latched_group, locked_group]);
+        }
         if mask.contains(xkb_state_component::XKB_STATE_MODS_EFFECTIVE) {
             self.reload_modifiers();
         }
+    }
+
+    /// Temporarily applies `ev_state`'s effective 8-bit X11 modifier mask (`Shift`..`Mod5`) when
+    /// it diverges from the current effective mask, preserving active locked/latched component
+    /// placement and layout groups. Before the first `XkbStateNotify` (or after keymap reload,
+    /// when `self.layouts` is `None`), swaps in a temporary `XkbState` with the event's inferred
+    /// group `(ev_state >> 13) & 0x3` so the original device `xkb_state` is never mutated.
+    /// Returns `None` when already in sync.
+    #[cfg(feature = "x11")]
+    pub(crate) fn snapshot_and_apply_x11_state(&mut self, ev_state: u16) -> Option<XkbStateSnapshot> {
+        let ev_mods = u32::from(ev_state & 0xff);
+        let effective = self.serialize_mods(xkb_state_component::XKB_STATE_MODS_EFFECTIVE) & 0xff;
+        if ev_mods == effective {
+            return None;
+        }
+        let depressed = self.serialize_mods(xkb_state_component::XKB_STATE_MODS_DEPRESSED);
+        let latched = self.serialize_mods(xkb_state_component::XKB_STATE_MODS_LATCHED);
+        let locked = self.serialize_mods(xkb_state_component::XKB_STATE_MODS_LOCKED);
+        let next_locked = locked & ev_mods;
+        let next_latched = latched & ev_mods & !next_locked;
+        let next_depressed = ev_mods & !next_locked & !next_latched;
+        if let Some(groups) = self.layouts {
+            self.update_modifiers(
+                next_depressed,
+                next_latched,
+                next_locked,
+                groups[0],
+                groups[1],
+                groups[2],
+            );
+            Some(XkbStateSnapshot::InPlace { depressed, latched, locked, groups })
+        } else {
+            let mut temp = Self::new(&self.keymap)?;
+            let inferred_group = u32::from((ev_state >> 13) & 0x3);
+            temp.update_modifiers(next_depressed, next_latched, next_locked, 0, 0, inferred_group);
+            let original = core::mem::replace(self, temp);
+            Some(XkbStateSnapshot::Replaced(Box::new(original)))
+        }
+    }
+
+    /// Restores the exact depressed/latched/locked modifier masks and layout groups (or the
+    /// untouched pre-`XkbStateNotify` `XkbState`) saved by [`Self::snapshot_and_apply_x11_state`].
+    #[cfg(feature = "x11")]
+    pub(crate) fn restore_x11_state(&mut self, snap: XkbStateSnapshot) {
+        match snap {
+            XkbStateSnapshot::InPlace { depressed, latched, locked, groups } => {
+                self.update_modifiers(
+                    depressed,
+                    latched,
+                    locked,
+                    groups[0],
+                    groups[1],
+                    groups[2],
+                );
+            }
+            XkbStateSnapshot::Replaced(original) => {
+                *self = *original;
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "x11"))]
+    pub(crate) fn clear_cached_layouts_for_test(&mut self) {
+        self.layouts = None;
     }
 
     fn reload_modifiers(&mut self) {

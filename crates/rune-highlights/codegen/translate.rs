@@ -10,6 +10,10 @@
 //! `match` per signature over the module's one table. Imports become calls to
 //! `env::<name>(&mut mem, ..)`.
 //!
+//! Every function entry and loop iteration spends one unit of `Wasm::fuel` (`m.tick()`), and every
+//! exported entry point refills it (`self.refuel()`) from a budget proportional to linear memory, so
+//! a lexer that never returns traps instead of hanging its caller.
+//!
 //! Only what Highlights uses is supported: `i32`, `i64` and `v128` values, one memory, one
 //! table, active data and element segments, single-result functions and blocks, and the
 //! integer, memory and `i8x16` instructions below. Anything else fails the build, so a new
@@ -32,18 +36,22 @@ pub fn translate(wasm: &[u8]) -> Result<String, String> {
     for (at, bytes) in &m.data {
         writeln!(out, "    ({at}, b\"{}\"),", escape(bytes)).ok();
     }
-    out.push_str("];\n\n#[derive(Clone)]\npub struct Wasm {\n    pub mem: Vec<u8>,\n");
+    out.push_str("];\n\n#[derive(Clone)]\npub struct Wasm {\n    pub mem: Vec<u8>,\n    pub fuel: i64,\n");
     for (i, (t, _)) in m.globals.iter().enumerate() {
         writeln!(out, "    g{i}: {},", t.rust()).ok();
     }
-    out.push_str("}\n\nimpl Wasm {\n    pub fn new() -> Wasm {\n        let mut mem = vec![0u8; PAGES * PAGE];\n        for (at, bytes) in DATA {\n            mem[*at..*at + bytes.len()].copy_from_slice(bytes);\n        }\n        Wasm {\n            mem,\n");
+    out.push_str("}\n\nimpl Wasm {\n    pub fn new() -> Wasm {\n        let mut mem = vec![0u8; PAGES * PAGE];\n        for (at, bytes) in DATA {\n            mem[*at..*at + bytes.len()].copy_from_slice(bytes);\n        }\n        Wasm {\n            mem,\n            fuel: 0,\n");
     for (i, (_, init)) in m.globals.iter().enumerate() {
         writeln!(out, "            g{i}: {init},").ok();
     }
     out.push_str("        }\n    }\n");
+    for (name, g) in &m.global_exports {
+        let ty = m.globals[*g as usize].0;
+        writeln!(out, "\n    pub fn {}(&self) -> {} {{\n        self.g{g}\n    }}", snake(name), ty.rust()).ok();
+    }
     for (name, f) in &m.exports {
         let sig = m.sig_of(*f);
-        writeln!(out, "\n    pub fn {}(&mut self{}){} {{\n        f{f}(self{})\n    }}", snake(name), params(&sig.params, ""), ret(&sig.results)?, args(sig.params.len())).ok();
+        writeln!(out, "\n    pub fn {}(&mut self{}){} {{\n        self.refuel();\n        f{f}(self{})\n    }}", snake(name), params(&sig.params, ""), ret(&sig.results)?, args(sig.params.len())).ok();
     }
     out.push_str("}\n\n");
     let mut indirect = BTreeSet::new();
@@ -122,6 +130,7 @@ struct Module<'a> {
     funcs: Vec<u32>,
     globals: Vec<(Ty, String)>,
     exports: Vec<(String, u32)>,
+    global_exports: Vec<(String, u32)>,
     table: Vec<Option<u32>>,
     pages: u64,
     data: Vec<(u32, &'a [u8])>,
@@ -130,7 +139,7 @@ struct Module<'a> {
 
 impl<'a> Module<'a> {
     fn read(wasm: &'a [u8]) -> Result<Module<'a>, String> {
-        let mut m = Module { types: vec![], imports: vec![], funcs: vec![], globals: vec![], exports: vec![], table: vec![], pages: 0, data: vec![], bodies: vec![] };
+        let mut m = Module { types: vec![], imports: vec![], funcs: vec![], globals: vec![], exports: vec![], global_exports: vec![], table: vec![], pages: 0, data: vec![], bodies: vec![] };
         for payload in Parser::new(0).parse_all(wasm) {
             match payload.map_err(|e| e.to_string())? {
                 Payload::TypeSection(r) => {
@@ -172,8 +181,10 @@ impl<'a> Module<'a> {
                 Payload::ExportSection(r) => {
                     for e in r {
                         let e = e.map_err(|e| e.to_string())?;
-                        if e.kind == ExternalKind::Func {
-                            m.exports.push((e.name.to_string(), e.index));
+                        match e.kind {
+                            ExternalKind::Func => m.exports.push((e.name.to_string(), e.index)),
+                            ExternalKind::Global => m.global_exports.push((e.name.to_string(), e.index)),
+                            _ => {}
                         }
                     }
                 }
@@ -292,6 +303,7 @@ impl<'m> Func<'m> {
         f.labels.push(Label { kind: Kind::Func, id: 0, height: 0, params: vec![], results: sig.results.clone() });
         f.line("'l0: {".into());
         f.indent += 1;
+        f.line("m.tick();".into());
         let mut ops = body.get_operators_reader().map_err(|e| e.to_string())?;
         // After an unconditional branch: how many blocks deep the skipped code is.
         let mut dead: Option<usize> = None;
@@ -459,6 +471,7 @@ impl<'m> Func<'m> {
                 let id = self.open(Kind::Loop, blockty)?;
                 self.line(format!("'l{id}: loop {{"));
                 self.indent += 1;
+                self.line("m.tick();".into());
             }
             O::If { blockty } => {
                 let c = self.pop()?;
@@ -632,9 +645,15 @@ impl<'m> Func<'m> {
             O::I32LeU => self.binop(Ty::I32, |a, b| format!("(({a} as u32) <= ({b} as u32)) as i32"))?,
             O::I32GeS => self.binop(Ty::I32, |a, b| format!("({a} >= {b}) as i32"))?,
             O::I32GeU => self.binop(Ty::I32, |a, b| format!("(({a} as u32) >= ({b} as u32)) as i32"))?,
+            O::I64LtU => self.binop(Ty::I32, |a, b| format!("(({a} as u64) < ({b} as u64)) as i32"))?,
+            O::I64GtU => self.binop(Ty::I32, |a, b| format!("(({a} as u64) > ({b} as u64)) as i32"))?,
+            O::I64LeU => self.binop(Ty::I32, |a, b| format!("(({a} as u64) <= ({b} as u64)) as i32"))?,
+            O::I64GeU => self.binop(Ty::I32, |a, b| format!("(({a} as u64) >= ({b} as u64)) as i32"))?,
             O::I32Add | O::I64Add => self.binop(self.top(0)?, |a, b| format!("{a}.wrapping_add({b})"))?,
             O::I32Sub | O::I64Sub => self.binop(self.top(0)?, |a, b| format!("{a}.wrapping_sub({b})"))?,
             O::I32Mul | O::I64Mul => self.binop(self.top(0)?, |a, b| format!("{a}.wrapping_mul({b})"))?,
+            O::I32DivU => self.binop(Ty::I32, |a, b| format!("({a} as u32).checked_div({b} as u32).unwrap_or_else(|| trap()) as i32"))?,
+            O::I32RemU => self.binop(Ty::I32, |a, b| format!("({a} as u32).checked_rem({b} as u32).unwrap_or_else(|| trap()) as i32"))?,
             O::I32And | O::I64And => self.binop(self.top(0)?, |a, b| format!("{a} & {b}"))?,
             O::I32Or | O::I64Or => self.binop(self.top(0)?, |a, b| format!("{a} | {b}"))?,
             O::I32Xor | O::I64Xor => self.binop(self.top(0)?, |a, b| format!("{a} ^ {b}"))?,

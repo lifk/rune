@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 pub(in crate::clipboard) mod protocol;
 mod wire;
@@ -113,7 +113,7 @@ impl DataControlBoard {
     /// Whether this board routes through a window's `wl_data_device` rather than a Wayland
     /// data-control connection (compositors without `ext_data_control_v1` / `zwlr_data_control_v1`,
     /// such as GNOME).
-    #[cfg(any(x11, test))]
+    #[cfg(any(feature = "x11", test))]
     pub(super) fn is_window_device(&self) -> bool {
         self.worker.is_none()
     }
@@ -183,9 +183,9 @@ impl DataControlBoard {
                 Arc<SelectionOwnership>,
                 Arc<StopSignal>,
             ) -> Option<(
-                wayland_client::Connection,
-                wayland_client::globals::GlobalList,
-                wayland_client::EventQueue<wire::WlState>,
+                rune_wayland::Connection,
+                rune_wayland::globals::GlobalList,
+                rune_wayland::EventQueue<wire::WlState>,
                 wire::WlState,
             )> + Send
             + 'static,
@@ -235,12 +235,12 @@ impl DataControlBoard {
     }
 
     #[cfg(test)]
-    pub(super) fn open_with_connection(conn: wayland_client::Connection) -> Option<Self> {
+    pub(super) fn open_with_connection(conn: rune_wayland::Connection) -> Option<Self> {
         Self::open_with(move |ownership, wake| wire::connect_data_control_on(conn, ownership, wake))
     }
 
     #[cfg(test)]
-    pub(super) fn open_primary_with_connection(conn: wayland_client::Connection) -> Option<Self> {
+    pub(super) fn open_primary_with_connection(conn: rune_wayland::Connection) -> Option<Self> {
         Self::open_with(move |ownership, wake| {
             wire::connect_data_control_on(conn, ownership, wake)
                 .filter(|(_, _, _, state)| state.supports_primary_selection())

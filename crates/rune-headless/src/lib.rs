@@ -84,10 +84,12 @@ pub use combobox::combobox_option_key;
 pub use combobox::combobox_search_label;
 pub use combobox::filter_combobox_options;
 pub use combobox::handle_combobox_chip_key;
+pub use combobox::handle_combobox_chip_key_with;
 pub use combobox::handle_combobox_search_key;
 pub use combobox::handle_combobox_search_key_with;
 pub use combobox::handle_combobox_search_preview_key;
 pub use combobox::handle_combobox_trigger_chip_key;
+pub use combobox::handle_combobox_trigger_chip_key_with;
 pub use combobox::on_combobox_option_hover;
 pub use combobox::on_combobox_search_change;
 pub use combobox::resolve_combobox_multi_trigger_value;
@@ -161,6 +163,7 @@ pub use dock::DockNode;
 pub use dock::DockOutcome;
 pub use dock::DockPath;
 pub use dock::DockZoneConfig;
+pub use dock::MAX_DOCK_DEPTH;
 pub use dock::clamp_dock_ratio;
 pub use dock::hit_test_leaf;
 pub use dock::hit_test_outer_edge;
@@ -229,19 +232,20 @@ pub use navigation_stack::page_offsets;
 #[cfg(feature = "node-graph")]
 pub use node_graph::{
     ArrowKeys, COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest,
-    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_GRID_SPACING, DEFAULT_GROUP_SIZE,
-    DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_HIT_SIZE, DEFAULT_PORT_RADIUS,
-    DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, EdgeLabelCtx, EdgeRouter, EdgeStroke,
-    EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
-    GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph, NodeGraphChange,
-    NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase,
-    NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
-    PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
-    cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
-    distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint,
-    edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, path_midpoint, port_el_key,
-    port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points, step_phase,
-    validate_connection, would_create_cycle,
+    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_EDGE_MARKER_SIZE, DEFAULT_GRID_SPACING,
+    DEFAULT_GROUP_SIZE, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PARALLEL_EDGE_SPACING,
+    DEFAULT_PORT_HIT_SIZE, DEFAULT_PORT_RADIUS, DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN,
+    DEFAULT_SELF_LOOP_RADIUS, EdgeLabelCtx, EdgeMarker, EdgeMarkerKind, EdgeMarkers, EdgeRouter,
+    EdgeRouting, EdgeStroke, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId,
+    GraphPortId, GridStyle, GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph,
+    NodeGraphChange, NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook,
+    NodeGraphPhase, NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint,
+    PortRenderCtx, PortShape, PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot,
+    connection_count, cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with,
+    distance_to_edge, distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key,
+    edge_midpoint, edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, path_midpoint,
+    port_el_key, port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points,
+    step_phase, validate_connection, validate_connection_with_self_loops, would_create_cycle,
 };
 pub use number_field::CodecCommitOutcome;
 pub use number_field::CodecDraft;

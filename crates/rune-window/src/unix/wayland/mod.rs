@@ -5,6 +5,7 @@
 pub(crate) mod cursor;
 pub(crate) mod dispatch;
 pub(crate) mod event_loop;
+#[cfg(feature = "wayland-full")]
 pub(crate) mod icon;
 pub(crate) mod output;
 pub(crate) mod seat;
@@ -18,8 +19,8 @@ pub use self::window::WaylandWindow;
 use std::ptr::NonNull;
 
 use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, WaylandDisplayHandle};
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Proxy};
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Proxy};
 
 use crate::backend::DisplayBackend;
 use crate::dpi::{LogicalSize, PhysicalSize};
@@ -69,5 +70,7 @@ impl DisplayBackend for WaylandOwnedDisplay {
     }
 }
 
+#[cfg(test)]
+mod frame_callback_tests;
 #[cfg(test)]
 mod tests;

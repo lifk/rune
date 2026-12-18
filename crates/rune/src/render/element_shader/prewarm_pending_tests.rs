@@ -218,7 +218,7 @@ fn app_window_shared_and_overlay_prewarm_shaders_inherit_dedup_and_override() {
     let win = WindowSpec::new("secondary", mk_spec()).prewarm_shaders([a.clone(), a.clone()]);
     assert_eq!(win.app.prewarm_shaders, vec![a.clone()]);
 
-    let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+    let shared_defaults = crate::app::shared_runtime::SharedWindowDefaults::from_app(&app);
     assert_eq!(shared_defaults.prewarm_shaders, vec![a.clone(), b.clone()]);
     let shared_override =
         SharedWindowSpec::new("sec", "Secondary", (200.0, 120.0), |_: &(), _| el())
@@ -448,6 +448,7 @@ fn gpu_pending_hidden_broken_shader_falls_back_unshaded_once_settled() {
 #[test]
 fn gpu_build_renderer_and_overlay_prewarm_shaders_warm_shared_cache_for_first_frame() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    crate::runtime::hooks::register_shader();
     let reveal = ShaderSpec::new(REVEAL_WGSL);
     let specs = [reveal.clone()];
     let config = rune_gpu::SurfaceConfiguration {

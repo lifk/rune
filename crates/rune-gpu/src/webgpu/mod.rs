@@ -3,18 +3,20 @@
 //! `--cfg=web_sys_unstable_apis`), first-class async pipeline compilation, built-in deferred
 //! buffer `.destroy()`, and native monotonic `NonZeroU64` device identities.
 
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) mod bindings;
 pub(crate) mod cache;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod command;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod device;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub mod external;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod pipeline;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod resources;
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod surface;
 
 #[cfg(test)]
@@ -34,9 +36,11 @@ use crate::types::{
     TextureViewDimension, VertexFormat, VertexStepMode,
 };
 
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use device::{WebGpuAdapter, WebGpuDevice, WebGpuInstance, raw_js_device};
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub use external::{CopyExternalImageSourceInfo, ExternalImageSource};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use resources::WebGpuQueue;
 
 pub use crate::types::WriteOnly;
@@ -72,6 +76,15 @@ pub const fn padded_buffer_init_size(unpadded: BufferAddress) -> BufferAddress {
 #[must_use]
 pub const fn classify_adapter_device_type(is_fallback_adapter: bool) -> DeviceType {
     if is_fallback_adapter { DeviceType::Cpu } else { DeviceType::Other }
+}
+
+/// Returns `(update_width, update_height)` indicating which canvas backing-store axes differ from
+/// `current` so callers avoid redundant `set_width` / `set_height` assignments that reset the DOM
+/// canvas resource in browsers even when the dimensions are unchanged.
+#[inline]
+#[must_use]
+pub const fn canvas_dimension_updates(current: (u32, u32), target: (u32, u32)) -> (bool, bool) {
+    (current.0 != target.0, current.1 != target.1)
 }
 
 /// Classification of a synchronous JS exception thrown by `GPUCanvasContext.getCurrentTexture()`.
@@ -569,12 +582,11 @@ pub const fn query_type_to_webgpu(ty: QueryType) -> Option<&'static str> {
     match ty {
         QueryType::Occlusion => Some("occlusion"),
         QueryType::Timestamp => Some("timestamp"),
-        QueryType::PipelineStatistics(_) => None,
     }
 }
 
 /// Concrete public API re-exports active when `cfg(direct_webgpu)` is selected.
-#[cfg(direct_webgpu)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod exports {
     pub use raw_window_handle as rwh;
     pub use web_sys;
@@ -593,11 +605,10 @@ pub mod exports {
         crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
 
     pub use super::command::{
-        ComputePassDescriptor, ComputePassTimestampWrites, RenderBundleEncoderDescriptor,
+        ComputePassDescriptor, ComputePassTimestampWrites,
         RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
         RenderPassTimestampWrites, WebGpuCommandBuffer as CommandBuffer,
         WebGpuCommandEncoder as CommandEncoder, WebGpuComputePass as ComputePass,
-        WebGpuRenderBundle as RenderBundle, WebGpuRenderBundleEncoder as RenderBundleEncoder,
         WebGpuRenderPass as RenderPass,
     };
     pub use super::device::{

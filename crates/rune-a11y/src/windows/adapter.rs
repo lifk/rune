@@ -2,17 +2,24 @@
 //! `Active`), `WM_GETOBJECT` handling, idle deactivation, drop teardown, and [`QueuedEvents`].
 
 use std::fmt::{Debug, Formatter};
+use std::ptr;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
+use rune_core::com::{ComPtr, HResult};
 use rune_core::time::{Instant, now};
-
-use windows::{
-    Win32::{
-        Foundation::*,
-        UI::{Accessibility::*, WindowsAndMessaging::*},
+use rune_win32::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    System::Variant::VARIANT,
+    UI::{
+        Accessibility::{
+            AutomationIdentifierType_Property, ControlType_Property_GUID, UIA_EVENT_ID,
+            UIA_PROPERTY_ID, UiaClientsAreListening, UiaDisconnectProvider, UiaLookupId,
+            UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
+            UiaReturnRawElementProvider, UiaRootObjectId,
+        },
+        WindowsAndMessaging::{IsWindow, OBJID_CLIENT},
     },
-    core::ComObject,
 };
 
 use crate::{
@@ -22,14 +29,15 @@ use crate::{
 };
 
 use super::changes::{
-    AdapterChangeHandler, focus_event, raise_notification_with,
+    AdapterChangeHandler, UiaRaiseNotificationEventFn, focus_event, raise_notification_with,
     resolve_uia_raise_notification_event,
 };
+use super::com::IRawElementProviderSimple;
 use super::context::{
     ActionBatchHandler, ActionHandlerNoMut, ActionHandlerWrapper, Context, PartialScrollOffset,
     ScrollOffsetHandler, WindowHandle,
 };
-use super::node::PlatformNode;
+use super::node::PlatformNodeHandle;
 use super::util::QueuedEvent;
 
 /// Shortened idle-deactivation grace for bare root-only `WM_GETOBJECT` probes (Windows Shell,
@@ -154,9 +162,11 @@ impl Adapter {
                 context,
                 activated_at,
             } => {
+                let update = update_factory();
+                update.tree.as_ref()?;
                 let activated_at = *activated_at;
                 let is_window_focused = context.read_tree().is_host_focused();
-                let tree = A11yTree::new(update_factory(), is_window_focused);
+                let tree = A11yTree::new(update, is_window_focused);
                 *context.write_tree() = tree;
                 context.clear_pending_scroll_offsets();
                 context.is_placeholder.store(false, Ordering::SeqCst);
@@ -275,10 +285,15 @@ impl Adapter {
                 *is_window_focused = is_focused;
                 None
             }
-            State::Placeholder { context, .. } | State::Active { context, .. } => {
+            State::Placeholder { context, .. } => {
+                context.write_tree().set_host_focused(is_focused);
+                None
+            }
+            State::Active { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.write_tree();
                 tree.update_host_focus(is_focused, &mut handler);
+                handler.finish(&tree);
                 Some(QueuedEvents(handler.queue))
             }
         }
@@ -295,7 +310,7 @@ impl Adapter {
         activation_handler: &mut H,
     ) -> Option<impl Into<LRESULT> + use<H>> {
         let objid = normalize_objid(lparam);
-        if objid < 0 && objid != UiaRootObjectId && objid != OBJID_CLIENT.0 {
+        if objid < 0 && objid != UiaRootObjectId && objid != OBJID_CLIENT {
             return None;
         }
 
@@ -367,7 +382,7 @@ impl Adapter {
                 (context.hwnd, context.get_or_create_platform_node(node_id).ok()?)
             }
         };
-        let el: IRawElementProviderSimple = platform_node.into_interface();
+        let el = platform_node.into_simple();
         Some(WmGetObjectResult {
             hwnd,
             wparam,
@@ -422,7 +437,7 @@ impl Adapter {
     pub fn try_deactivate_idle(&mut self, min_idle: Duration) -> Option<impl FnOnce() + use<>> {
         let nodes = self.take_idle_nodes(now(), min_idle, || {
             // SAFETY: queries UI Automation's process-wide client-listener flag; takes no arguments.
-            unsafe { UiaClientsAreListening() }.as_bool()
+            unsafe { UiaClientsAreListening() != 0 }
         })?;
         Some(move || {
             for node in nodes {
@@ -452,7 +467,7 @@ impl Adapter {
         now: Instant,
         min_idle: Duration,
         clients_listening: impl FnOnce() -> bool,
-    ) -> Option<Vec<ComObject<PlatformNode>>> {
+    ) -> Option<Vec<PlatformNodeHandle>> {
         let (State::Placeholder {
             context,
             activated_at,
@@ -499,13 +514,11 @@ impl Adapter {
     }
 }
 
-fn disconnect_platform_node(node: ComObject<PlatformNode>) {
-    let el: IRawElementProviderSimple = node.into_interface();
-    // SAFETY: `el` is a live COM `IRawElementProviderSimple` backed by `PlatformNode`, and no
+fn disconnect_platform_node(node: PlatformNodeHandle) {
+    let el = node.into_simple();
+    // SAFETY: `el` is a live COM `IRawElementProviderSimple` backed by `PlatformNodeCom`, and no
     // `Context` mutex or tree lock is held while UI Automation disconnects it.
-    unsafe {
-        UiaDisconnectProvider(&el).ok();
-    }
+    let _ = unsafe { UiaDisconnectProvider(el.as_raw()) };
 }
 
 impl Drop for Adapter {
@@ -521,13 +534,8 @@ impl Drop for Adapter {
         // provider is only called while the HWND is still live, on the window's owning thread,
         // with no adapter, context, or tree lock held.
         unsafe {
-            if IsWindow(Some(context.hwnd.0)).as_bool() {
-                let _ = UiaReturnRawElementProvider(
-                    context.hwnd.0,
-                    WPARAM(0),
-                    LPARAM(0),
-                    None::<&IRawElementProviderSimple>,
-                );
+            if IsWindow(context.hwnd.0) != 0 {
+                let _ = UiaReturnRawElementProvider(context.hwnd.0, 0, 0, ptr::null_mut());
             }
         }
         for node in providers {
@@ -548,26 +556,28 @@ pub(crate) fn init_uia() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn normalize_objid(lparam: LPARAM) -> i32 {
-    (lparam.0 & 0xFFFF_FFFF) as _
+    (lparam & 0xFFFF_FFFF) as _
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn normalize_objid(lparam: LPARAM) -> i32 {
-    lparam.0 as _
+    lparam as _
 }
 
 struct WmGetObjectResult {
     hwnd: WindowHandle,
     wparam: WPARAM,
     lparam: LPARAM,
-    el: IRawElementProviderSimple,
+    el: ComPtr<IRawElementProviderSimple>,
 }
 
 impl From<WmGetObjectResult> for LRESULT {
     fn from(this: WmGetObjectResult) -> Self {
         // SAFETY: `this.hwnd` is the window receiving `WM_GETOBJECT` and `this.el` is a live COM
-        // `IRawElementProviderSimple` backed by `PlatformNode`.
-        unsafe { UiaReturnRawElementProvider(this.hwnd.0, this.wparam, this.lparam, &this.el) }
+        // `IRawElementProviderSimple` backed by `PlatformNodeCom`.
+        unsafe {
+            UiaReturnRawElementProvider(this.hwnd.0, this.wparam, this.lparam, this.el.as_raw())
+        }
     }
 }
 
@@ -576,13 +586,53 @@ impl From<WmGetObjectResult> for LRESULT {
 pub struct QueuedEvents(Vec<QueuedEvent>);
 
 impl QueuedEvents {
+    #[cfg(test)]
+    pub(crate) fn from_events(events: Vec<QueuedEvent>) -> Self {
+        Self(events)
+    }
+
     /// Raises all queued events synchronously on the window's owning thread outside locks.
+    ///
+    /// Non-fatal `HRESULT` failures (such as a closing `HWND`, removed node, or
+    /// `RPC_E_DISCONNECTED`) are discarded so one failing event never panics across `WndProc`
+    /// or drops subsequent events in the batch.
     pub fn raise(self) {
+        self.raise_with(
+            |element, event_id| {
+                // SAFETY: `element` is a live `IRawElementProviderSimple`.
+                HResult(unsafe { UiaRaiseAutomationEvent(element.as_raw(), event_id) })
+            },
+            |element, property_id, old_value, new_value| {
+                // SAFETY: `element` is a live `IRawElementProviderSimple` and both `Variant`s
+                // remain owned and cleared on drop after the synchronous call borrows them.
+                HResult(unsafe {
+                    UiaRaiseAutomationPropertyChangedEvent(
+                        element.as_raw(),
+                        property_id,
+                        old_value,
+                        new_value,
+                    )
+                })
+            },
+            resolve_uia_raise_notification_event(),
+        );
+    }
+
+    pub(crate) fn raise_with(
+        self,
+        mut raise_event: impl FnMut(&ComPtr<IRawElementProviderSimple>, UIA_EVENT_ID) -> HResult,
+        mut raise_property_changed: impl FnMut(
+            &ComPtr<IRawElementProviderSimple>,
+            UIA_PROPERTY_ID,
+            VARIANT,
+            VARIANT,
+        ) -> HResult,
+        raise_notification: Option<UiaRaiseNotificationEventFn>,
+    ) {
         for event in self.0 {
             match event {
                 QueuedEvent::Simple { element, event_id } => {
-                    // SAFETY: `element` is a live `IRawElementProviderSimple`.
-                    unsafe { UiaRaiseAutomationEvent(&element, event_id) }.unwrap();
+                    let _ = raise_event(&element, event_id);
                 }
                 QueuedEvent::PropertyChanged {
                     element,
@@ -590,17 +640,12 @@ impl QueuedEvents {
                     old_value,
                     new_value,
                 } => {
-                    // SAFETY: `element` is a live `IRawElementProviderSimple` and both `VARIANT`s
-                    // are owned for the duration of the synchronous call.
-                    unsafe {
-                        UiaRaiseAutomationPropertyChangedEvent(
-                            &element,
-                            property_id,
-                            &old_value,
-                            &new_value,
-                        )
-                    }
-                    .unwrap();
+                    let _ = raise_property_changed(
+                        &element,
+                        property_id,
+                        *old_value.as_raw(),
+                        *new_value.as_raw(),
+                    );
                 }
                 QueuedEvent::Notification {
                     element,
@@ -615,20 +660,16 @@ impl QueuedEvents {
                         processing,
                         &display_string,
                         &activity_id,
-                        resolve_uia_raise_notification_event(),
-                        |el, event_id| {
-                            // SAFETY: `el` is a live `IRawElementProviderSimple` and `event_id` is
-                            // `UIA_LiveRegionChangedEventId`.
-                            unsafe { UiaRaiseAutomationEvent(el, event_id) }
-                        },
+                        raise_notification,
+                        |el, event_id| raise_event(el, event_id).ok(),
                     )
-                    .unwrap();
+                    .ok();
                 }
             }
         }
     }
 }
 
-// SAFETY: `QueuedEvents` only holds free-threaded UIA provider COM interfaces and owned
-// `VARIANT`/`BSTR` values, safe to move across threads before `raise`.
+// SAFETY: `QueuedEvents` only holds free-threaded UIA provider COM interfaces (`PlatformNodeCom`)
+// and owned `Variant`/`BStr` values, safe to move across threads before `raise`.
 unsafe impl Send for QueuedEvents {}

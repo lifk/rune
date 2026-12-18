@@ -8,17 +8,21 @@
 
 mod adapter;
 mod changes;
+mod com;
 mod context;
 mod node;
+mod patterns;
 mod table_scroll;
 mod text;
+mod document;
+mod document_search;
 mod text_move;
 mod util;
 mod wrapper;
 
 pub use adapter::{Adapter, QueuedEvents};
 pub use context::PartialScrollOffset;
-pub use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+pub use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
 #[cfg(test)]
 mod adapter_tests;
@@ -26,5 +30,9 @@ mod adapter_tests;
 mod scroll_tests;
 #[cfg(test)]
 mod table_tests;
+#[cfg(test)]
+mod document_tests;
+#[cfg(test)]
+mod document_slice2_tests;
 #[cfg(test)]
 mod text_tests;

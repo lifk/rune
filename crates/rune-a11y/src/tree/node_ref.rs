@@ -96,12 +96,17 @@ impl<'a> NodeRef<'a> {
     }
 
     #[inline]
-    pub fn children(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + ExactSizeIterator + use<'a> {
+    pub fn children(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
         let tree = self.tree;
+        let parent_id = self.id;
         self.node
             .children()
             .iter()
-            .map(move |&id| tree.node_by_id(id).expect("child node must exist"))
+            .enumerate()
+            .filter_map(move |(idx, &id)| {
+                tree.node_by_id(id)
+                    .filter(|c| c.parent == Some((parent_id, idx)))
+            })
     }
 
     pub fn filtered_children<F: Fn(&NodeRef<'_>) -> FilterResult>(
@@ -170,11 +175,13 @@ impl<'a> NodeRef<'a> {
     pub fn bounding_box(&self) -> Option<Rect> {
         self.raw_bounds()
             .map(|rect| self.transform().transform_rect_bbox(rect))
+            .filter(Rect::is_finite)
     }
 
     pub fn bounding_box_in_coordinate_space(&self, other: &NodeRef<'_>) -> Option<Rect> {
         self.raw_bounds()
             .map(|rect| self.relative_transform(other).transform_rect_bbox(rect))
+            .filter(Rect::is_finite)
     }
 
     pub(crate) fn hit_test(
@@ -182,6 +189,9 @@ impl<'a> NodeRef<'a> {
         point: Point,
         filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
     ) -> Option<(NodeRef<'a>, Point)> {
+        if !point.is_finite() {
+            return None;
+        }
         enum Frame<'n> {
             Visit(NodeRef<'n>, Point),
             Test(NodeRef<'n>, Point),
@@ -203,9 +213,17 @@ impl<'a> NodeRef<'a> {
                     if res == FilterResult::Include {
                         stack.push(Frame::Test(node, pt));
                     }
-                    for child in node.children() {
+                    for (idx, &child_id) in node.node.children().iter().enumerate() {
+                        let Some(child) = node.tree.node_by_id(child_id) else {
+                            continue;
+                        };
+                        if child.parent != Some((node.id, idx)) {
+                            continue;
+                        }
                         let child_pt = child.direct_transform().inverse() * pt;
-                        stack.push(Frame::Visit(child, child_pt));
+                        if child_pt.is_finite() {
+                            stack.push(Frame::Visit(child, child_pt));
+                        }
                     }
                 }
             }
@@ -464,9 +482,7 @@ impl<'a> NodeRef<'a> {
 
     #[inline]
     pub fn live(&self) -> Live {
-        self.node
-            .live()
-            .unwrap_or_else(|| self.parent().map_or(Live::Off, |p| p.live()))
+        self.fetch_inherited_property(Node::live).unwrap_or(Live::Off)
     }
 
     #[inline]
@@ -691,4 +707,38 @@ pub(crate) fn has_distinct_items<T: PartialEq>(mut items: impl Iterator<Item = T
     items
         .next()
         .is_some_and(|first| items.any(|item| item != first))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
+    use crate::roles::Role;
+    use crate::tree::A11yTree;
+
+    #[test]
+    fn children_skips_missing_duplicate_and_non_canonical_edges() {
+        let mut root = Node::new(Role::Window);
+        root.set_children([NodeId(1), NodeId(99), NodeId(1), NodeId(2), NodeId(0)]);
+        let mut first = Node::new(Role::GenericContainer);
+        first.set_children([NodeId(2)]);
+        let tree = A11yTree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (NodeId(0), root),
+                    (NodeId(1), first),
+                    (NodeId(2), Node::new(Role::Button)),
+                ],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+                kind: UpdateKind::Full,
+            },
+            true,
+        );
+        let fwd: Vec<NodeId> = tree.root().children().map(|n| n.id()).collect();
+        let rev: Vec<NodeId> = tree.root().children().rev().map(|n| n.id()).collect();
+        assert_eq!(fwd, vec![NodeId(1), NodeId(2)]);
+        assert_eq!(rev, vec![NodeId(2), NodeId(1)]);
+        assert_eq!(tree.node_by_id(NodeId(1)).unwrap().children().count(), 0);
+    }
 }

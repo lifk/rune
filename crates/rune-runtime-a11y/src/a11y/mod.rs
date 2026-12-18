@@ -1,0 +1,142 @@
+//! Accessibility on the OS side: each window and overlay gets an AccessKit platform adapter
+//! (UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, TalkBack on Android,
+//! UIAccessibility on iOS). The adapter's handlers run wherever the OS calls them; they only
+//! queue what they heard and wake the host, whose thread then activates the runtime's tree
+//! (`a11y/tree.rs`), runs the actions and sends tree updates. Until a client asks, the runtime
+//! builds nothing.
+#![cfg_attr(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android", target_os = "ios"))), allow(dead_code))]
+
+#[doc(hidden)] pub use semantic::{SemanticActionFence, SemanticActionRejection, SemanticRevision};
+
+#[doc(hidden)] pub mod actions;
+#[cfg(any(target_os = "android", target_os = "ios", any(test, feature = "test-helpers")))]
+#[doc(hidden)] pub mod android;
+#[doc(hidden)] pub mod audit;
+pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+#[doc(hidden)] pub mod config;
+#[doc(hidden)]
+pub use config::env_a11y_disabled;
+use config::log;
+#[doc(hidden)] pub use rune_runtime::a11y::covered;
+#[doc(hidden)] pub mod dump;
+#[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
+#[doc(hidden)] pub mod ios;
+#[doc(hidden)] pub mod key_index;
+#[doc(hidden)] pub mod node;
+#[doc(hidden)] pub mod roles;
+#[doc(hidden)] pub mod semantic;
+#[doc(hidden)] pub mod text;
+#[doc(hidden)]
+pub use rune_runtime::runtime::semantic::throttle;
+#[doc(hidden)]
+pub mod tree;
+
+
+#[doc(hidden)] pub use rune_runtime::a11y::announcement;
+#[doc(hidden)] pub use announcement::Announcement;
+#[cfg(any(test, feature = "test-helpers"))]
+use announcement::MAX_QUEUED_PER_LANE;
+pub use rune_a11y::{
+    A11yTree, Action, ActionData, ActionHandler, ActionMask, ActionRequest, ActivationHandler,
+    Affine, AriaCurrent, AutoComplete, BridgeChangeHandler, ChangeFlags, CustomAction,
+    DeactivationHandler, FilterResult, HasPopup, Invalid, ListStyle, Live, Node, NodeEntry,
+    NodeFlags, NodeId, NodeRef, Orientation, Point, Rect, Role, ScrollHint, ScrollUnit,
+    SharedA11yTree, Size, SortDirection, TextDirection, TextPosition, TextSelection, Toggled,
+    Tree, TreeId, TreeInfo, TreeUpdate, UpdateKind, Vec2, common_filter,
+    common_filter_with_root_exception,
+};
+pub use roles::intern_role;
+
+#[cfg(any(
+    test,
+    feature = "test-helpers",
+    all(
+        feature = "accessibility",
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+        ),
+    ),
+))]
+#[doc(hidden)]
+pub use crate::runtime::semantic::host_bridge::{Actions, Activation};
+#[doc(hidden)]
+pub use crate::runtime::semantic::host_bridge::{Deactivation, Inbox, Shared};
+
+pub use rune_runtime::runtime::semantic::AccessibilityLink;
+
+/// Evaluates desktop accessibility sync pacing against `tree` dirty state and returns
+/// `Some(bounds_mode)` when a sync should execute now, or `None` when deferred.
+pub(crate) fn paced_bounds_mode(
+    view: crate::runtime::semantic::SemanticView<'_>,
+    throttle: &mut throttle::State,
+    now: crate::time::Instant,
+    interval: std::time::Duration,
+    turn: crate::runtime::semantic::hooks::PacedTurn,
+) -> Option<tree::BoundsMode> {
+    let mut streaming = turn.live_visible && tree::streaming_active(view);
+    let mut motion = turn.live_visible && view.non_streaming_motion_active();
+    let pending_commit = tree::has_pending_commit(view);
+    if streaming && !turn.dragging && !turn.scroll_active && !turn.window_motion_moving {
+        motion = false;
+    }
+    let commit_free_streaming = streaming
+        && !pending_commit
+        && !matches!(*throttle, throttle::State::Holding { .. });
+    let dirty = tree::dirty_state_for_turn(view, turn.dragging);
+    if commit_free_streaming {
+        if matches!(*throttle, throttle::State::Cooldown { last_sync } if now < last_sync + interval)
+            && !dirty.urgent_semantic_dirty
+        {
+            return None;
+        }
+        if !(dirty.urgent_semantic_dirty && matches!(*throttle, throttle::State::Cooldown { .. })) {
+            motion = true;
+            streaming = false;
+        }
+    }
+    let settling_motion = !motion
+        && !streaming
+        && matches!(
+            *throttle,
+            throttle::State::Defer { .. }
+                | throttle::State::Cooldown { .. }
+                | throttle::State::Holding { .. }
+        );
+    let event = if !motion
+        && !streaming
+        && !settling_motion
+        && tree::is_background_poll_commit(view)
+    {
+        throttle::Event::PollCommit {
+            now,
+            urgent: dirty.urgent_semantic_dirty,
+        }
+    } else {
+        let urgent = if motion {
+            dirty.urgent_semantic_dirty
+        } else {
+            *throttle != throttle::State::Rest && tree::urgent_from_dirty(view, dirty)
+        };
+        throttle::Event::Turn {
+            now,
+            motion,
+            streaming,
+            urgent,
+        }
+    };
+    let deadline_flush = throttle::is_defer_deadline(*throttle, event);
+    let mut sync = false;
+    for throttle::Effect::SyncNow in throttle::step_with_interval(throttle, event, interval) {
+        sync = true;
+    }
+    sync.then_some(if deadline_flush {
+        tree::BoundsMode::ForceFlush
+    } else if matches!(*throttle, throttle::State::Defer { .. }) {
+        tree::BoundsMode::DeferInMotion
+    } else {
+        tree::BoundsMode::Emit
+    })
+}

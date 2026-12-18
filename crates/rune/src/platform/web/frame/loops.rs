@@ -1,6 +1,7 @@
 //! Web loop-only step helper (`loop_step`), visible `Rest` trims (`10 s` idle / `30 s` sustained),
 //! `FrameCap` redraw gating, pre-rAF `resting_wake` timer polling, and host frame request commits.
 
+use crate::platform::web::app::WebAppExt as _;
 use rune_window::{platform::web::WindowExtWebSys, window::Window};
 
 use crate::frame::clock::FrameClock;
@@ -384,9 +385,7 @@ impl Running {
     pub(in crate::platform::web) fn step_rest(&mut self, event: RestEvent) -> bool {
         let _island = self.panic_target.enter();
         let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
-        if matches!(event, RestEvent::Drew { .. }) {
-            self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Pending;
-        }
+        web_math::raf_wake::note_web_rest_event(&mut self.raf_wake, event);
         let mut needs_redraw = false;
         for effect in crate::window::rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             needs_redraw |= match effect {
@@ -724,7 +723,7 @@ impl Running {
         let rt = self.app.rt_mut();
         let incoming = rt.take_prewarm_shaders();
         if !incoming.is_empty() {
-            rune_render::element_shader::merge_prewarm_specs(
+            rune_render_core::element_shader::merge_prewarm_specs(
                 &mut self.prewarm_shaders,
                 incoming.iter().cloned(),
             );

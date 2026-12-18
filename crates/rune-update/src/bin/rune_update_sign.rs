@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use rune_base64::STANDARD;
 use rune_update::feed::MAX_MANIFEST_BYTES;
 use rune_update::model::{Checksum, PatchFormat};
 use rune_update::packaging::bundle_receipt::{
@@ -23,7 +22,7 @@ use rune_update::packaging::manifest::{
     DeltaArtifactInput, ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest,
     generate_keypair, sha256_reader,
 };
-use zeroize::Zeroizing;
+use rune_update::zeroize::Zeroizing;
 
 const TOP_HELP: &str = "\
 Usage: rune-update-sign <command> [options]

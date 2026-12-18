@@ -3,12 +3,14 @@
 //! modal/inert guards, web DOM mirror (`a11y_json()`, `PatchState`, `web_a11y_action`), and
 //! vendored macOS/AT-SPI adapter regression checks.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData, Node, TreeUpdate};
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::{Cx, El, Env, Runtime, col, el, text};
 
-const MACOS_NODE_RS: &str = include_str!("../../../rune-a11y/src/macos/node.rs");
+const MACOS_NODE_CLASS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/class.rs");
 const MACOS_NODE_ACTIONS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/actions.rs");
 const MACOS_CARGO: &str = include_str!("../../../rune-a11y/Cargo.toml");
 const LINUX_WRAPPER_RS: &str = include_str!("../../../rune-a11y/src/linux/wrapper.rs");
@@ -329,7 +331,7 @@ fn web_mirror_exposes_custom_actions_patches_incrementally_and_dispatches() {
     );
     rt.frame(0.0);
 
-    let items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json()");
+    let items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json()").into_array().expect("json array");
     let row_idx = items
         .iter()
         .position(|v| v["k"] == "group" && v["g"] == "article" && v["t"] == "Row one")
@@ -366,10 +368,10 @@ fn web_mirror_exposes_custom_actions_patches_incrementally_and_dispatches() {
     assert!(!items.iter().any(|v| v["p"] == dis_path && v.get("ca").is_some()));
 
     // Dispatch via web_a11y_action.
-    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": row_path, "id": "more" })));
-    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": opt_path, "id": "pin" })));
-    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": dis_path, "id": "open" })));
-    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": row_path, "id": "missing" })));
+    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": &row_path, "id": "more" })));
+    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": &opt_path, "id": "pin" })));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": &dis_path, "id": "open" })));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_custom", "path": &row_path, "id": "missing" })));
     rt.frame(0.016);
     assert_eq!(rt.state.log, vec!["more", "pin"]);
 
@@ -382,7 +384,7 @@ fn web_mirror_exposes_custom_actions_patches_incrementally_and_dispatches() {
     rt.invalidate();
     rt.frame(0.032);
     let second = rt.core().web_a11y_patch(&mut mirror).expect("removal patch");
-    let patch: Value = serde_json::from_str(second).expect("valid patch json");
+    let patch: Value = rune_json::parse_owned(second).expect("valid patch json");
     let deleted = patch["d"].as_array().expect("deleted array");
     assert_eq!(deleted.len(), 1);
     assert_eq!(deleted[0].as_str(), Some(format!("button:{row_path}\x1fmore").as_str()));
@@ -390,9 +392,9 @@ fn web_mirror_exposes_custom_actions_patches_incrementally_and_dispatches() {
 
 #[test]
 fn vendored_macos_and_atspi_adapters_expose_custom_actions_and_patches_preserve_them() {
-    assert!(MACOS_CARGO.contains("\"NSAccessibilityCustomAction\""));
-    assert!(MACOS_NODE_RS.contains("#[unsafe(method_id(accessibilityCustomActions))]"));
-    assert!(MACOS_NODE_ACTIONS_RS.contains("NSAccessibilityCustomAction::initWithName_target_selector"));
+    assert!(MACOS_CARGO.contains("rune-objc") && MACOS_CARGO.contains("\"app-kit\""));
+    assert!(MACOS_NODE_CLASS_RS.contains("sel!(accessibilityCustomActions)"));
+    assert!(MACOS_NODE_ACTIONS_RS.contains("NSAccessibilityCustomAction::with_name_target_selector"));
     assert!(MACOS_NODE_ACTIONS_RS.contains("selector == sel!(accessibilityCustomActions)"));
     assert!(MACOS_NODE_ACTIONS_RS.contains("Action::CustomAction"));
 

@@ -1,8 +1,10 @@
 //! Headless tests for `El::aria_disabled_pressable(bool)` and raw-`El` keyboard suppression
 //! parity across pointer, touch, keyboard, AccessKit, and the web accessibility mirror.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use crate::a11y::Action as Ak;
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::el::{Cursor, Drag, El, col, el, row, text, text_input};
 use crate::runtime::motion::props::P_HOVER;
@@ -558,7 +560,7 @@ fn accesskit_and_web_mirror_advertise_and_dispatch_click_only_when_opted_in() {
     let _ = rt.a11y_update();
 
     let mut full_mirror = A11yMirror::default();
-    let full0: Vec<Value> = serde_json::from_str(rt.web_a11y(&mut full_mirror).unwrap()).unwrap();
+    let full0: Vec<Value> = rune_json::parse_owned(rt.web_a11y(&mut full_mirror).unwrap()).unwrap().into_array().unwrap();
     let mut mirror = A11yMirror::default();
     assert!(rt.web_a11y_patch(&mut mirror).is_some());
     assert!(rt.web_a11y_patch(&mut mirror).is_none());
@@ -574,7 +576,7 @@ fn accesskit_and_web_mirror_advertise_and_dispatch_click_only_when_opted_in() {
     assert!(node0.supports_action(Ak::Focus));
     assert!(!node0.supports_action(Ak::Click));
     assert!(!rt.accessibility_action("btn", Ak::Click, None));
-    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": btn0_item.path })));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &btn0_item.path })));
 
     // Toggle aria_disabled_pressable(true): invalidates AccessKit stamp & incremental patch.
     rt.update(|s, _| s.pressable = true);
@@ -599,13 +601,13 @@ fn accesskit_and_web_mirror_advertise_and_dispatch_click_only_when_opted_in() {
 
     // Web mirror incremental patch emits dp: true and accepts a11y_press for btn (not disabled input).
     let patch_str = rt.web_a11y_patch(&mut mirror).expect("web mirror patch must reflect dp: true");
-    let patch: Value = serde_json::from_str(patch_str).unwrap();
+    let patch: Value = rune_json::parse_owned(patch_str).unwrap();
     let upserts = patch["u"].as_array().unwrap();
     let btn_u = upserts.iter().find(|v| v["p"] == btn0_item.path).expect("btn upsert missing");
     assert_eq!(btn_u["dis"], json!(true));
     assert_eq!(btn_u["dp"], json!(true));
 
-    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": btn0_item.path })));
+    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &btn0_item.path })));
     assert!(
         !rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": field_item.path })),
         "disabled input without on_press must keep rejecting a11y_press"
@@ -693,7 +695,7 @@ fn hard_disabled_and_non_pressable_aria_disabled_ancestors_always_block_press() 
 
         let item = web_items.iter().find(|it| it.path.ends_with(&format!("/{key}"))).unwrap();
         assert!(!item.disabled_pressable, "{key} must not emit dp: true");
-        assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": item.path })));
+        assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_press", "path": &item.path })));
     }
 
     // Even when focused under a non-pressable aria_disabled ancestor, Space stays blocked.
@@ -702,4 +704,105 @@ fn hard_disabled_and_non_pressable_aria_disabled_ancestors_always_block_press() 
     send_key(&mut rt, Key::Text(" ".into()));
     send_key(&mut rt, Key::Enter);
     assert_eq!(rt.state.blocked, 0, "hard-disabled and non-pressable aria_disabled ancestors must block all press paths");
+}
+
+#[test]
+fn disabled_secondary_press_stays_blocked_on_active_descendant_and_modal_repost() {
+    #[derive(Default)]
+    struct App {
+        disabled: bool,
+        menu_open: bool,
+        active_desc: u32,
+        reposted: u32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut root = col()
+            .size(320.0, 140.0)
+            .child(
+                col()
+                    .key("list")
+                    .role("listbox")
+                    .size(160.0, 40.0)
+                    .focusable(true)
+                    .active_descendant("opt")
+                    .child(
+                        el().key("opt")
+                            .role("option")
+                            .size(160.0, 24.0)
+                            .aria_disabled(s.disabled)
+                            .on_secondary_press(|s: &mut App, _, _| s.active_desc += 1),
+                    ),
+            )
+            .child(
+                text("Copyable")
+                    .key("sel")
+                    .font(TextStyle::new(14.0, 400.0))
+                    .absolute(0.0, 60.0)
+                    .size(120.0, 30.0)
+                    .selectable(true)
+                    .aria_disabled(s.disabled)
+                    .on_secondary_press(|s: &mut App, _, _| s.reposted += 1),
+            );
+        if s.menu_open {
+            root = root.child(
+                col().key("menu")
+                    .role("menu")
+                    .absolute(180.0, 0.0)
+                    .size(100.0, 60.0)
+                    .modal_tx(true, |s: &mut App, tx| {
+                        s.menu_open = false;
+                        tx.instant();
+                    })
+                    .modal_secondary_repost(true),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        App { disabled: true, ..App::default() },
+        view,
+        (320.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. ContextMenu key skips disabled active descendant's on_secondary_press, then fires once enabled.
+    rt.update(|_, tx| tx.focus("list", true));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::ContextMenu);
+    assert_eq!(rt.state.active_desc, 0, "ContextMenu must not invoke disabled active descendant");
+
+    // 2. Same-frame modal repost onto a disabled selectable node must not invoke its on_secondary_press.
+    rt.update(|s, tx| {
+        s.menu_open = true;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    rt.secondary_down(40.0, 75.0);
+    rt.secondary_up(40.0, 75.0);
+    rt.frame(0.0);
+    assert!(!rt.state.menu_open, "outside secondary press must dismiss modal");
+    assert_eq!(rt.state.reposted, 0, "modal repost must not invoke disabled selectable node's on_secondary_press");
+
+    // 3. Re-enabling both nodes restores dispatch for both paths.
+    rt.update(|s, tx| {
+        s.disabled = false;
+        tx.focus("list", true);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    send_key(&mut rt, Key::ContextMenu);
+    assert_eq!(rt.state.active_desc, 1, "enabled active descendant must receive ContextMenu");
+
+    rt.update(|s, tx| {
+        s.menu_open = true;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    rt.secondary_down(40.0, 75.0);
+    rt.secondary_up(40.0, 75.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.reposted, 1, "enabled selectable node must receive modal repost");
 }

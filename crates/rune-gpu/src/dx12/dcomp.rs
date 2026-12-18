@@ -11,21 +11,19 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
-use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
-use windows::Win32::System::LibraryLoader::GetProcAddress;
-use windows::core::{GUID, HRESULT, Interface, PCSTR};
+use rune_win32::Win32::Foundation::{HMODULE, HWND};
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
-use crate::d3d11_interop::load_system_dll;
+use crate::win_com::{
+    ComInterface, ComUnknown, DxWrapper, Guid, HResult, IDCompositionDevice, IDCompositionTarget,
+    IDCompositionVisual, IDXGISwapChain3, hr_message, load_system_dll,
+};
 
 type DCompositionCreateDevice2Fn = unsafe extern "system" fn(
     rendering_device: *mut c_void,
-    iid: *const GUID,
+    iid: *const Guid,
     dcomposition_device: *mut *mut c_void,
-) -> HRESULT;
+) -> HResult;
 
 static DCOMP_CREATE_FN: OnceLock<Result<DCompositionCreateDevice2Fn, &'static str>> =
     OnceLock::new();
@@ -34,7 +32,7 @@ fn load_dcomp_create_fn() -> Result<DCompositionCreateDevice2Fn, &'static str> {
     *DCOMP_CREATE_FN.get_or_init(|| {
         let module: HMODULE = load_system_dll("dcomp.dll").ok_or("dcomp.dll missing in System32")?;
         // SAFETY: `module` is a process-lifetime System32 `HMODULE` and symbol name is NUL-terminated.
-        let sym = unsafe { GetProcAddress(module, PCSTR(c"DCompositionCreateDevice2".as_ptr().cast())) }
+        let sym = unsafe { GetProcAddress(module, c"DCompositionCreateDevice2".as_ptr().cast()) }
             .ok_or("DCompositionCreateDevice2 export missing")?;
         // SAFETY: `DCompositionCreateDevice2` matches `DCompositionCreateDevice2Fn` ABI.
         let func: DCompositionCreateDevice2Fn = unsafe { std::mem::transmute_copy(&sym) };
@@ -64,10 +62,10 @@ impl DCompBound {
         unsafe {
             self.visual
                 .SetContent(swapchain)
-                .map_err(|e| format!("IDCompositionVisual::SetContent: {}", e.message()))?;
+                .map_err(|e| format!("IDCompositionVisual::SetContent: {}", hr_message(e)))?;
             self.device
                 .Commit()
-                .map_err(|e| format!("IDCompositionDevice::Commit: {}", e.message()))?;
+                .map_err(|e| format!("IDCompositionDevice::Commit: {}", hr_message(e)))?;
         }
         Ok(())
     }
@@ -76,7 +74,7 @@ impl DCompBound {
     pub fn clear_content(&self) {
         // SAFETY: passing `None` detaches the current visual content cleanly.
         unsafe {
-            self.visual.SetContent(None).ok();
+            self.visual.SetContent(None::<&ComUnknown>).ok();
             self.device.Commit().ok();
         }
     }
@@ -115,26 +113,36 @@ pub enum DCompEffect {
     Cleared,
 }
 
+fn plan_dcomp_step(
+    bound_hwnd: Option<HWND>,
+    failed: Option<&str>,
+    event: DCompEvent,
+) -> (bool, DCompEffect) {
+    match (bound_hwnd, failed, event) {
+        (Some(cur), _, DCompEvent::Bind { hwnd }) if cur == hwnd => (false, DCompEffect::ReuseBound),
+        (_, Some(reason), DCompEvent::Bind { .. }) => (false, DCompEffect::Failed(reason.to_owned())),
+        (_, _, DCompEvent::Bind { hwnd }) => (true, DCompEffect::Initialize { hwnd }),
+        (_, _, DCompEvent::Reset) => (true, DCompEffect::Cleared),
+    }
+}
+
 impl DCompState {
-    /// Pure transition function separating state policy from COM FFI side effects.
+    /// Transitions `DCompState` and detaches any bound visual content before returning to `Cold`
+    /// on `Reset` or when rebinding to a different `HWND`.
     pub fn step(&mut self, event: DCompEvent) -> DCompEffect {
-        match (&*self, event) {
-            (Self::Bound(bound), DCompEvent::Bind { hwnd }) if bound.hwnd == hwnd => {
-                DCompEffect::ReuseBound
+        let (bound_hwnd, failed) = match &*self {
+            Self::Bound(bound) => (Some(bound.hwnd), None),
+            Self::Failed(reason) => (None, Some(reason.as_str())),
+            Self::Cold => (None, None),
+        };
+        let (reset_to_cold, effect) = plan_dcomp_step(bound_hwnd, failed, event);
+        if reset_to_cold {
+            if let Self::Bound(bound) = self {
+                bound.clear_content();
             }
-            (Self::Failed(reason), DCompEvent::Bind { .. }) => DCompEffect::Failed(reason.clone()),
-            (_, DCompEvent::Bind { hwnd }) => {
-                *self = Self::Cold;
-                DCompEffect::Initialize { hwnd }
-            }
-            (_, DCompEvent::Reset) => {
-                if let Self::Bound(bound) = self {
-                    bound.clear_content();
-                }
-                *self = Self::Cold;
-                DCompEffect::Cleared
-            }
+            *self = Self::Cold;
         }
+        effect
     }
 
     /// Binds DirectComposition to `hwnd` lazily on demand, returning the active [`DCompBound`].
@@ -172,7 +180,7 @@ fn init_dcomp(hwnd: HWND) -> Result<DCompBound, String> {
     unsafe {
         create_fn(ptr::null_mut(), &IDCompositionDevice::IID, &mut raw_device)
             .ok()
-            .map_err(|e| format!("DCompositionCreateDevice2: {}", e.message()))?;
+            .map_err(|e| format!("DCompositionCreateDevice2: {}", hr_message(e)))?;
     }
     if raw_device.is_null() {
         return Err("DCompositionCreateDevice2 returned null".into());
@@ -181,13 +189,13 @@ fn init_dcomp(hwnd: HWND) -> Result<DCompBound, String> {
     let device = unsafe { IDCompositionDevice::from_raw(raw_device) };
     // SAFETY: `hwnd` is a caller-validated window handle; `false` attaches behind child HWNDs.
     let target = unsafe { device.CreateTargetForHwnd(hwnd, false) }
-        .map_err(|e| format!("IDCompositionDevice::CreateTargetForHwnd: {}", e.message()))?;
+        .map_err(|e| format!("IDCompositionDevice::CreateTargetForHwnd: {}", hr_message(e)))?;
     // SAFETY: creates a fresh `IDCompositionVisual` on the live `IDCompositionDevice`.
     let visual = unsafe { device.CreateVisual() }
-        .map_err(|e| format!("IDCompositionDevice::CreateVisual: {}", e.message()))?;
+        .map_err(|e| format!("IDCompositionDevice::CreateVisual: {}", hr_message(e)))?;
     // SAFETY: attaches `visual` as the root visual of `target`.
-    unsafe { target.SetRoot(&visual) }
-        .map_err(|e| format!("IDCompositionTarget::SetRoot: {}", e.message()))?;
+    unsafe { target.SetRoot(Some(&visual)) }
+        .map_err(|e| format!("IDCompositionTarget::SetRoot: {}", hr_message(e)))?;
     Ok(DCompBound {
         visual,
         target,
@@ -203,7 +211,7 @@ mod tests {
     #[test]
     fn dcomp_state_transitions() {
         let mut state = DCompState::Cold;
-        let hwnd = HWND(ptr::without_provenance_mut(0x1234));
+        let hwnd: HWND = ptr::without_provenance_mut(0x1234);
         assert_eq!(
             state.step(DCompEvent::Bind { hwnd }),
             DCompEffect::Initialize { hwnd }
@@ -217,6 +225,50 @@ mod tests {
         assert_eq!(
             state.step(DCompEvent::Bind { hwnd }),
             DCompEffect::Initialize { hwnd }
+        );
+    }
+
+    #[test]
+    fn dcomp_step_plan_detaches_on_hwnd_rebind_and_reset_only() {
+        let hwnd1: HWND = ptr::without_provenance_mut(0x1234);
+        let hwnd2: HWND = ptr::without_provenance_mut(0x5678);
+
+        assert_eq!(
+            plan_dcomp_step(None, None, DCompEvent::Bind { hwnd: hwnd1 }),
+            (true, DCompEffect::Initialize { hwnd: hwnd1 })
+        );
+        assert_eq!(plan_dcomp_step(None, None, DCompEvent::Reset), (true, DCompEffect::Cleared));
+        assert_eq!(
+            plan_dcomp_step(Some(hwnd1), None, DCompEvent::Bind { hwnd: hwnd1 }),
+            (false, DCompEffect::ReuseBound)
+        );
+        assert_eq!(
+            plan_dcomp_step(Some(hwnd1), None, DCompEvent::Bind { hwnd: hwnd2 }),
+            (true, DCompEffect::Initialize { hwnd: hwnd2 })
+        );
+        assert_eq!(
+            plan_dcomp_step(Some(hwnd1), None, DCompEvent::Reset),
+            (true, DCompEffect::Cleared)
+        );
+        assert_eq!(
+            plan_dcomp_step(None, Some("boom"), DCompEvent::Bind { hwnd: hwnd2 }),
+            (false, DCompEffect::Failed("boom".into()))
+        );
+        assert_eq!(
+            plan_dcomp_step(None, Some("boom"), DCompEvent::Reset),
+            (true, DCompEffect::Cleared)
+        );
+
+        let mut state = DCompState::Failed("boom".into());
+        assert_eq!(
+            state.step(DCompEvent::Bind { hwnd: hwnd2 }),
+            DCompEffect::Failed("boom".into())
+        );
+        assert_eq!(state.step(DCompEvent::Reset), DCompEffect::Cleared);
+        assert!(!state.is_bound());
+        assert_eq!(
+            state.step(DCompEvent::Bind { hwnd: hwnd2 }),
+            DCompEffect::Initialize { hwnd: hwnd2 }
         );
     }
 }

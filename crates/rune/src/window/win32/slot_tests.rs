@@ -40,10 +40,10 @@ mod win32 {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{
+    use rune_win32::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::System::Threading::{CreateEventW, CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
+    use rune_win32::Win32::System::Threading::{CreateEventW, CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 
     use super::super::{
         CameBack, Slot, Take, TpContext, WAIT_FAILED_OUTCOME, WAIT_SIGNALLED, WAIT_TIMED_OUT,
@@ -976,7 +976,7 @@ mod win32 {
 
     #[test]
     fn turn_ends_paint_now_syncs_accessibility_in_the_same_turn() {
-        let src = include_str!("../host/any_host.rs");
+        let src = include_str!("../../../../rune-host/src/window/host/any_host/turn.rs");
         let start = src.find("RedrawEffect::PaintNow => {").expect("PaintNow arm in turn_ends_in_turn");
         let arm = &src[start..start + 260];
         let paint_at = arm.find("self.paint(event_loop);").expect("PaintNow calls self.paint");

@@ -3,11 +3,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use objc2::rc::{Retained, Weak};
-use objc2::runtime::{Bool, Sel};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, msg_send, sel};
-use objc2_app_kit::*;
-use objc2_foundation::{NSArray, NSInteger, NSObject, NSRange, NSString};
+use rune_objc::foundation::{NSArray, NSInteger};
+use rune_objc::{BOOL, Retained, Sel, Weak, from_objc_bool, msg_send, objc_bool, sel};
 
 use crate::{
     A11yTree, Action, ActionData, ActionHandler, ActionRequest, Node, NodeId, Rect, Role,
@@ -38,85 +35,95 @@ fn make_context(update: TreeUpdate) -> (Rc<Context>, Rc<RefCell<Vec<ActionReques
         Weak::default(),
         tree,
         Rc::new(ActionHandlerWrapper::new(RecordingActions(Rc::clone(&actions)))),
-        // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { MainThreadMarker::new_unchecked() },
     );
     (ctx, actions)
 }
 
-
 fn platform_node(ctx: &Rc<Context>, target: NodeId) -> Retained<PlatformNode> {
     let id = {
         let tree = ctx.read_tree();
-        tree.node_by_id(target).map(|n| n.id())
+        tree.node_by_id(target)
+            .map(|n| n.id())
             .unwrap_or_else(|| panic!("missing node {target:?}"))
     };
     ctx.get_or_create_platform_node(id)
 }
 
 fn allowed(node: &PlatformNode, selector: Sel) -> bool {
-    let ok: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, isAccessibilitySelectorAllowed: selector] };
-    ok.as_bool()
+    // SAFETY: macOS test invoking `isAccessibilitySelectorAllowed:` on test-thread PlatformNode.
+    let ok: BOOL = unsafe { msg_send![node, isAccessibilitySelectorAllowed: selector] };
+    from_objc_bool(ok)
 }
 
 fn ax_index(node: &PlatformNode) -> NSInteger {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    // SAFETY: macOS test invoking `accessibilityIndex` on test-thread PlatformNode.
     unsafe { msg_send![node, accessibilityIndex] }
 }
 
 fn ax_disclosure_level(node: &PlatformNode) -> NSInteger {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    // SAFETY: macOS test invoking `accessibilityDisclosureLevel` on test-thread PlatformNode.
     unsafe { msg_send![node, accessibilityDisclosureLevel] }
 }
 
 fn ax_disclosed(node: &PlatformNode) -> bool {
-    let ok: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, isAccessibilityDisclosed] };
-    ok.as_bool()
+    // SAFETY: macOS test invoking `isAccessibilityDisclosed` on test-thread PlatformNode.
+    let ok: BOOL = unsafe { msg_send![node, isAccessibilityDisclosed] };
+    from_objc_bool(ok)
 }
 
 fn set_ax_disclosed(node: &PlatformNode, disclosed: bool) {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    // SAFETY: macOS test invoking `setAccessibilityDisclosed:` on test-thread PlatformNode.
     unsafe {
-        let () = msg_send![node, setAccessibilityDisclosed: Bool::new(disclosed)];
+        let () = msg_send![node, setAccessibilityDisclosed: objc_bool(disclosed)];
     }
 }
 
 fn ax_expanded(node: &PlatformNode) -> bool {
-    let ok: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, isAccessibilityExpanded] };
-    ok.as_bool()
+    // SAFETY: macOS test invoking `isAccessibilityExpanded` on test-thread PlatformNode.
+    let ok: BOOL = unsafe { msg_send![node, isAccessibilityExpanded] };
+    from_objc_bool(ok)
 }
 
-fn ax_rows(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityRows] }
+fn ax_rows(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilityRows` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityRows] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
-fn ax_visible_rows(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityVisibleRows] }
+fn ax_visible_rows(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilityVisibleRows` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityVisibleRows] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
-fn ax_selected_rows(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilitySelectedRows] }
+fn ax_selected_rows(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilitySelectedRows` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilitySelectedRows] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
-fn ax_column_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityColumnHeaderUIElements] }
+fn ax_column_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilityColumnHeaderUIElements` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityColumnHeaderUIElements] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
-fn ax_row_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityRowHeaderUIElements] }
+fn ax_row_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray>> {
+    // SAFETY: macOS test invoking `accessibilityRowHeaderUIElements` returning `+0` `NSArray *` or nil.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityRowHeaderUIElements] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
 fn ax_header(node: &PlatformNode) -> Option<Retained<PlatformNode>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityHeader] }
+    // SAFETY: macOS test invoking `accessibilityHeader` returning `+0` `PlatformNode *` or nil.
+    let raw: *mut PlatformNode = unsafe { msg_send![node, accessibilityHeader] };
+    // SAFETY: `raw` is null or a valid `+0` `PlatformNode *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
 fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
@@ -124,13 +131,15 @@ fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
     tree.locate_node(node.ivars().node_id).unwrap().0
 }
 
-fn row_ids(rows: &NSArray<PlatformNode>, ctx: &Rc<Context>) -> Vec<NodeId> {
+fn row_ids(rows: &NSArray, ctx: &Rc<Context>) -> Vec<NodeId> {
     let tree = ctx.read_tree();
 
-    (0..rows.len())
+    (0..rows.count())
         .map(|i| {
-            let r = rows.objectAtIndex(i);
-            tree.locate_node(r.ivars().node_id).unwrap().0
+            let r = rows.object_at_index(i).expect("row index in bounds");
+            // SAFETY: Every element returned by `PlatformNode` row selectors is a `PlatformNode`.
+            let node = unsafe { &*r.as_ptr().cast::<PlatformNode>() };
+            tree.locate_node(node.ivars().node_id).unwrap().0
         })
         .collect()
 }
@@ -840,4 +849,141 @@ fn treegrid_virtual_indices_and_nested_table_headers_stay_scoped() {
         vec![NodeId(11)]
     );
     assert_eq!(row_ids(&ax_row_header_ui_elements(&inner_c).unwrap(), &ctx), vec![]);
+}
+
+#[test]
+fn action_selectors_drop_tree_borrow_before_reentrant_action_handler() {
+    super::super::adapter::tests::on_main();
+}
+
+fn action_selectors_drop_tree_borrow_before_reentrant_action_handler_on_main() {
+    use std::cell::Cell;
+    use rune_objc::foundation::{NSNumber, NSObject};
+    use rune_objc::{AnyObject, NSString};
+    use super::super::adapter::Adapter;
+    use super::super::ns_string;
+    use super::super::roles::{SCROLL_DOWN_BY_PAGE_ACTION, SCROLL_TO_VISIBLE_ACTION};
+
+    struct Reentrant(Rc<RefCell<Option<Adapter>>>, Rc<RefCell<Vec<Action>>>, Rc<Cell<usize>>);
+    impl ActionHandler for Reentrant {
+        fn do_action(&mut self, req: ActionRequest) {
+            self.1.borrow_mut().push(req.action);
+            let mut slot = self.0.borrow_mut();
+            let adapter = slot.as_mut().expect("adapter");
+            let n = self.2.get();
+            let mut root = Node::new(Role::Window);
+            root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+            root.set_label(format!("tick-{n}"));
+            let ev_u = adapter.update_if_active(|| TreeUpdate {
+                nodes: vec![(NodeId(0), root)], tree: None, tree_id: TreeId::ROOT, focus: NodeId(3), kind: UpdateKind::Incremental,
+            });
+            assert!(ev_u.is_some());
+            drop(ev_u);
+            let ev_f = adapter.update_view_focus_state(n % 2 == 0);
+            assert!(ev_f.is_some());
+            drop(ev_f);
+            self.2.set(n + 1);
+        }
+    }
+
+    let (slot, actions, reentered) = (Rc::new(RefCell::new(None)), Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(0)));
+    let mut adapter = Adapter::new_for_test(
+        true,
+        Reentrant(Rc::clone(&slot), Rc::clone(&actions), Rc::clone(&reentered)),
+    );
+    assert!(adapter.activate_placeholder());
+
+    let (mut root, mut slider, mut btn, mut tree, mut branch, mut leaf, mut scroll) = (
+        Node::new(Role::Window), Node::new(Role::Slider), Node::new(Role::Button),
+        Node::new(Role::Tree), Node::new(Role::TreeItem), Node::new(Role::TreeItem),
+        Node::new(Role::ScrollView),
+    );
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+    slider.add_action(Action::Increment); slider.add_action(Action::Decrement);
+    btn.add_action(Action::Focus); btn.add_action(Action::Click);
+    tree.set_children(vec![NodeId(6), NodeId(7)]);
+    branch.set_expanded(false); branch.add_action(Action::Expand);
+    leaf.set_selected(false); leaf.add_action(Action::Click);
+    scroll.set_scroll_y(0.0); scroll.set_scroll_y_min(0.0); scroll.set_scroll_y_max(400.0);
+    scroll.add_action(Action::ScrollIntoView); scroll.add_action(Action::ScrollDown);
+
+    let init_ev = adapter.update_if_active(|| TreeUpdate {
+        nodes: vec![
+            (NodeId(0), root), (NodeId(1), Node::new(Role::TextInput)), (NodeId(2), slider),
+            (NodeId(3), btn), (NodeId(4), tree), (NodeId(5), scroll),
+            (NodeId(6), branch), (NodeId(7), leaf),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))), tree_id: TreeId::ROOT, focus: NodeId(3), kind: UpdateKind::Full,
+    });
+    assert!(init_ev.is_some());
+    drop(init_ev);
+
+    let ctx = adapter.context_for_test().expect("active context");
+    *slot.borrow_mut() = Some(adapter);
+    let (text_el, slider_el, btn_el, branch_el, leaf_el, scroll_el) = (
+        platform_node(&ctx, NodeId(1)), platform_node(&ctx, NodeId(2)),
+        platform_node(&ctx, NodeId(3)), platform_node(&ctx, NodeId(6)),
+        platform_node(&ctx, NodeId(7)), platform_node(&ctx, NodeId(5)),
+    );
+    let (s, num) = (NSString::from_str("hello"), NSNumber::new_f64(7.0));
+    let (s_arg, num_arg): (*const AnyObject, *const AnyObject) =
+        (s.as_objc_ptr(), num.as_objc_ptr().cast_const());
+    let unsupported = NSObject::new();
+    let bad_arg: *const AnyObject = unsupported.as_objc_ptr().cast_const();
+    unsafe {
+        let () = msg_send![&*text_el, setAccessibilityValue: s_arg];
+        let () = msg_send![&*slider_el, setAccessibilityValue: num_arg];
+        let () = msg_send![&*text_el, setAccessibilityValue: bad_arg];
+        let () = msg_send![&*btn_el, setAccessibilityFocused: objc_bool(true)];
+        let ok: BOOL = msg_send![&*btn_el, accessibilityPerformPress]; assert!(from_objc_bool(ok));
+        let ok: BOOL = msg_send![&*slider_el, accessibilityPerformIncrement]; assert!(from_objc_bool(ok));
+        let ok: BOOL = msg_send![&*slider_el, accessibilityPerformDecrement]; assert!(from_objc_bool(ok));
+        let () = msg_send![&*leaf_el, setAccessibilitySelected: objc_bool(true)];
+        let () = msg_send![&*branch_el, setAccessibilityDisclosed: objc_bool(true)];
+        let ok: BOOL = msg_send![&*leaf_el, accessibilityPerformPick]; assert!(from_objc_bool(ok));
+        let () = msg_send![&*scroll_el, accessibilityPerformAction: ns_string!(SCROLL_TO_VISIBLE_ACTION)];
+        let () = msg_send![&*scroll_el, accessibilityPerformAction: ns_string!(SCROLL_DOWN_BY_PAGE_ACTION)];
+    }
+    *slot.borrow_mut() = None;
+    assert_eq!(reentered.get(), 11);
+    assert_eq!(*actions.borrow(), vec![
+        Action::SetValue, Action::SetValue, Action::Focus, Action::Click, Action::Increment,
+        Action::Decrement, Action::Click, Action::Expand, Action::Click,
+        Action::ScrollIntoView, Action::ScrollDown,
+    ]);
+}
+
+#[test]
+fn action_selector_catches_panicking_handler() {
+    struct PanickingActions;
+    impl ActionHandler for PanickingActions {
+        fn do_action(&mut self, _req: ActionRequest) {
+            panic!("handler failure");
+        }
+    }
+    let (mut root, mut btn) = (Node::new(Role::Window), Node::new(Role::Button));
+    root.set_children(vec![NodeId(1)]);
+    btn.add_action(Action::Click);
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root), (NodeId(1), btn)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let ctx = Context::new(
+        Weak::default(),
+        tree,
+        Rc::new(ActionHandlerWrapper::new(PanickingActions)),
+    );
+    let btn_el = platform_node(&ctx, NodeId(1));
+    let ok: BOOL = unsafe { msg_send![&*btn_el, accessibilityPerformPress] };
+    assert!(!from_objc_bool(ok));
+}
+
+super::super::adapter::tests::register_main_thread_tests! {
+    action_selectors_drop_tree_borrow_before_reentrant_action_handler => action_selectors_drop_tree_borrow_before_reentrant_action_handler_on_main,
 }

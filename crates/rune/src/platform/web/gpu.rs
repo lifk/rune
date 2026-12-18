@@ -24,7 +24,6 @@ pub(super) struct ReadyGpu {
 
 /// Startup parameters for [`gpu_side`].
 pub(super) struct GpuSideConfig {
-    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) size: (u32, u32),
     pub(super) start_covered: bool,
     pub(super) transparent: bool,
@@ -36,7 +35,6 @@ pub(super) struct GpuSide {
     _gpu_watch: health::GpuWatch,
     pub(super) gpu: Gpu,
     pub(super) surface: rune_gpu::Surface<'static>,
-    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) config: rune_gpu::SurfaceConfiguration,
     pub(super) renderer: Renderer,
     pub(super) backend: rune_gpu::Backend,
@@ -162,41 +160,16 @@ pub(super) async fn try_webgpu(
     Ok((gpu, surface))
 }
 
-/// Creates a WebGL2 surface and device on `canvas`. Unlike WebGPU, `wgpu-hal`'s WebGL2 backend
-/// discovers its adapter from the surface's `WebGL2RenderingContext`, so the surface comes first.
-/// Yields a browser macrotask between synchronous stages (`create_surface`, `request_adapter`,
-/// `request_device`) so the browser can paint and handle input between them.
+/// Deprecated WebGL2 fallback entrypoint (retired alongside `wgpu-hal/gles`; browser GPU rendering
+/// now requires WebGPU, falling back cleanly to 2D Canvas `CpuPainter` when unavailable).
 #[cfg(feature = "webgl")]
 pub(super) async fn try_webgl2(
-    canvas: &web_sys::HtmlCanvasElement,
-    features: rune_gpu::Features,
-    quitting: &std::sync::atomic::AtomicBool,
-    reject_software: bool,
+    _canvas: &web_sys::HtmlCanvasElement,
+    _features: rune_gpu::Features,
+    _quitting: &std::sync::atomic::AtomicBool,
+    _reject_software: bool,
 ) -> Result<(Gpu, rune_gpu::Surface<'static>), String> {
-    use std::sync::atomic::Ordering;
-    let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = rune_gpu::Backends::GL;
-    let instance = rune_gpu::Instance::new(descriptor);
-    let surface = instance.create_surface(rune_gpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())?;
-    super::yield_turn().await;
-    if quitting.load(Ordering::Acquire) { return Err("app quit".into()); }
-    let adapter = instance.request_adapter(&super::web_math::adapter_options(Some(&surface)))
-        .await.map_err(|e| e.to_string())?;
-    super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
-    super::yield_turn().await;
-    if quitting.load(Ordering::Acquire) { return Err("app quit".into()); }
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | rune_gpu::Features::TEXTURE_COMPRESSION_BC | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
-    let required_limits = Gpu::webgl2_required_limits_for(&adapter.limits(), required_features);
-    let (device, queue) = adapter.request_device(&rune_gpu::DeviceDescriptor {
-        label: Some("rune web"), required_features,
-        required_limits, experimental_features,
-        memory_hints: Default::default(), trace: Default::default(),
-    }).await.map_err(|e| format!("GPU device: {e}"))?;
-    if quitting.load(Ordering::Acquire) {
-        device.destroy();
-        return Err("app quit".into());
-    }
-    Ok((Gpu::from_device(instance, adapter, device, queue), surface))
+    Err("WebGL2 backend was retired; WebGPU is required".into())
 }
 
 pub(super) async fn gpu(
@@ -250,7 +223,7 @@ pub(super) fn gpu_side(
     proxy: EventLoopProxy<Wake>,
 ) -> Result<GpuSide, String> {
     let ReadyGpu { gpu, surface, renderer: prebuilt } = ready;
-    let GpuSideConfig { canvas, size, start_covered, transparent, policy } = init;
+    let GpuSideConfig { size, start_covered, transparent, policy } = init;
     let Some((config, format, effective_transparent)) = canvas_config(&gpu, &surface, size, rt.srgb_blend(), transparent) else {
         drop(prebuilt);
         gpu.device.destroy();
@@ -316,7 +289,6 @@ pub(super) fn gpu_side(
         _gpu_watch,
         gpu,
         surface,
-        canvas,
         config,
         renderer,
         backend,
@@ -367,7 +339,7 @@ pub(super) fn canvas_config(
 /// GPU frame resources prepared before encoding and submission.
 pub(super) struct PreparedGpu {
     frame: rune_gpu::SurfaceTexture,
-    encoder: rune_render::draw::TrackedEncoder,
+    encoder: rune_render_core::draw::TrackedEncoder,
     size: (u32, u32),
     armed_loop: bool,
     pub(super) pose_only: bool,
@@ -421,7 +393,7 @@ pub(super) fn prepare_gpu_frame(
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
     #[cfg(feature = "web-video")]
-    crate::runtime::hooks::prepare_gpu_surfaces(
+    crate::render::runtime_hooks::prepare_gpu_surfaces(
         &mut side.renderer,
         &side.gpu.device,
         &side.gpu.queue,
@@ -648,13 +620,14 @@ pub(super) struct SubmittedGpu {
 
 pub(super) fn submit_gpu_frame(
     side: &mut GpuSide,
+    in_canvas: &super::windows::WebWindows,
     prepared: PreparedGpu,
     frame_capture: &crate::frame::capture::CaptureClient,
     before_present: impl FnOnce(),
 ) -> SubmittedGpu {
     let PreparedGpu {
         frame,
-        encoder,
+        mut encoder,
         pose_only,
         encoded_present_frame_id,
         copy,
@@ -668,6 +641,7 @@ pub(super) fn submit_gpu_frame(
         drop((encoder, frame));
         return SubmittedGpu { present_ok: false, pose_only, encoded_present_frame_id, copy: None };
     }
+    in_canvas.before_submit(encoder.encoder_mut());
     side.renderer.core.submit_tracked(&side.gpu.queue, encoder);
     if side.gpu.is_lost() {
         if let Some((batch, _)) = capture {

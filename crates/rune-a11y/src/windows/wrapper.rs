@@ -6,10 +6,8 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use windows::{
-    Win32::{System::Variant::VARIANT, UI::Accessibility::*},
-    core::IUnknown,
-};
+use rune_core::com::{ComPtr, IUnknown, Variant as ComVariant};
+use rune_win32::Win32::UI::Accessibility::*;
 
 use crate::long_text::long_text;
 use crate::{
@@ -17,8 +15,9 @@ use crate::{
     Toggled, common_filter as filter,
 };
 
+use super::com::IRawElementProviderSimple;
 use super::context::Context;
-use super::util::{AriaProperties, QueuedEvent, StrWrapper, Variant, WideString};
+use super::util::{AriaProperties, LocaleName, QueuedEvent, StrWrapper, Variant, WideString};
 
 pub(crate) struct NodeWrapper<'a> {
     pub(crate) node: &'a NodeRef<'a>,
@@ -203,6 +202,10 @@ impl NodeWrapper<'_> {
         })
     }
 
+    pub(crate) fn culture(&self) -> Option<LocaleName<'_>> {
+        self.node.language().map(LocaleName)
+    }
+
     pub(crate) fn placeholder(&mut self) -> Option<StrWrapper<'_>> {
         self.node
             .placeholder()
@@ -309,7 +312,7 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn toggle_state(&self) -> ToggleState {
-        match self.node.toggled().unwrap() {
+        match self.node.toggled().unwrap_or(Toggled::False) {
             Toggled::False => ToggleState_Off,
             Toggled::True => ToggleState_On,
             Toggled::Mixed => ToggleState_Indeterminate,
@@ -317,12 +320,22 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn is_invoke_pattern_supported(&self) -> bool { self.node.is_invocable(&filter) }
-    pub(crate) fn is_range_value_pattern_supported(&self) -> bool { self.node.numeric_value().is_some() }
+    pub(crate) fn is_range_value_pattern_supported(&self) -> bool {
+        self.node.numeric_value().is_some_and(f64::is_finite)
+    }
     pub(crate) fn is_read_only(&self) -> bool { self.node.is_read_only() }
-    pub(crate) fn numeric_value(&self) -> f64 { self.node.numeric_value().unwrap() }
-    pub(crate) fn min_numeric_value(&self) -> f64 { self.node.min_numeric_value().unwrap_or(0.0) }
-    pub(crate) fn max_numeric_value(&self) -> f64 { self.node.max_numeric_value().unwrap_or(0.0) }
-    pub(crate) fn numeric_value_step(&self) -> f64 { self.node.numeric_value_step().unwrap_or(0.0) }
+    pub(crate) fn numeric_value(&self) -> f64 {
+        self.node.numeric_value().filter(|v| v.is_finite()).unwrap_or(0.0)
+    }
+    pub(crate) fn min_numeric_value(&self) -> f64 {
+        self.node.min_numeric_value().filter(|v| v.is_finite()).unwrap_or(0.0)
+    }
+    pub(crate) fn max_numeric_value(&self) -> f64 {
+        self.node.max_numeric_value().filter(|v| v.is_finite()).unwrap_or(0.0)
+    }
+    pub(crate) fn numeric_value_step(&self) -> f64 {
+        self.node.numeric_value_step().filter(|v| v.is_finite()).unwrap_or(0.0)
+    }
     pub(crate) fn is_required(&self) -> bool { self.node.is_required() }
     pub(crate) fn is_scroll_item_pattern_supported(&self) -> bool {
         self.node.supports_action(Action::ScrollIntoView, &filter)
@@ -368,8 +381,8 @@ impl NodeWrapper<'_> {
     pub(crate) fn position_in_set(&self) -> Option<i32> {
         self.node
             .position_in_set()
-            .and_then(|p| p.try_into().ok())
-            .map(|p: i32| p + 1)
+            .and_then(|p| p.checked_add(1))
+            .and_then(|p| i32::try_from(p).ok())
     }
 
     pub(crate) fn size_of_set(&self) -> Option<i32> {
@@ -402,6 +415,10 @@ impl NodeWrapper<'_> {
         self.node.supports_text_ranges() || long_text(self.node).is_some()
     }
 
+    pub(crate) fn is_text_child_pattern_supported(&self) -> bool {
+        super::document::enclosing_text_container(self.node).is_some()
+    }
+
     pub(crate) fn is_expand_collapse_pattern_supported(&self) -> bool {
         self.node.supports_expand_collapse()
     }
@@ -427,8 +444,8 @@ impl NodeWrapper<'_> {
         if self.node.role() != Role::Heading {
             return None;
         }
-        let level = self.node.level().map_or(2, |l| l + 1).clamp(1, 9) as i32;
-        Some(HeadingLevel1.0 + level - 1)
+        let level = self.node.level().map_or(2, |l| l.saturating_add(1)).clamp(1, 9) as i32;
+        Some(HeadingLevel1 + level - 1)
     }
 
     /// UIA landmark type IDs for Narrator and NVDA landmark navigation.
@@ -446,7 +463,7 @@ impl NodeWrapper<'_> {
             Role::Region if self.node.label().is_some() => UIA_CustomLandmarkTypeId,
             _ => return None,
         };
-        Some(id.0)
+        Some(id)
     }
 
     pub(crate) fn localized_landmark_type(&mut self) -> Option<StrWrapper<'_>> {
@@ -472,7 +489,7 @@ impl NodeWrapper<'_> {
         &mut self,
         queue: &mut Vec<QueuedEvent>,
         context: &Arc<Context>,
-        element: &IRawElementProviderSimple,
+        element: &ComPtr<IRawElementProviderSimple>,
         old: &mut NodeWrapper<'_>,
     ) {
         self.enqueue_simple_property_changes(queue, context, element, old);
@@ -483,7 +500,7 @@ impl NodeWrapper<'_> {
     fn enqueue_property_implied_events(
         &self,
         queue: &mut Vec<QueuedEvent>,
-        element: &IRawElementProviderSimple,
+        element: &ComPtr<IRawElementProviderSimple>,
         old: &NodeWrapper<'_>,
     ) {
         if self.is_text_pattern_supported()
@@ -504,13 +521,13 @@ pub(crate) fn long_value_unchanged(new: &NodeRef<'_>, old: &NodeRef<'_>) -> bool
 
 pub(crate) fn enqueue_property_change(
     queue: &mut Vec<QueuedEvent>,
-    element: &IRawElementProviderSimple,
+    element: &ComPtr<IRawElementProviderSimple>,
     property_id: UIA_PROPERTY_ID,
     old_value: Variant,
     new_value: Variant,
 ) {
-    let old_value: VARIANT = old_value.into();
-    let new_value: VARIANT = new_value.into();
+    let old_value: ComVariant = old_value.into();
+    let new_value: ComVariant = new_value.into();
     queue.push(QueuedEvent::PropertyChanged {
         element: element.clone(),
         property_id,
@@ -533,7 +550,7 @@ macro_rules! properties {
                 &mut self,
                 queue: &mut Vec<QueuedEvent>,
                 context: &Arc<Context>,
-                element: &IRawElementProviderSimple,
+                element: &ComPtr<IRawElementProviderSimple>,
                 old: &mut NodeWrapper<'_>,
             ) {
                 $({
@@ -581,10 +598,10 @@ macro_rules! properties {
                     }
                 }
                 if changed {
-                    let controls: Vec<IUnknown> = new_ids
+                    let controls: Vec<ComPtr<IUnknown>> = new_ids
                         .into_iter()
                         .filter_map(|id| context.get_or_create_platform_node(id).ok())
-                        .map(|n| n.into_interface::<IRawElementProviderSimple>().into())
+                        .map(|n| n.into_unknown())
                         .collect();
                     enqueue_property_change(
                         queue,
@@ -605,6 +622,7 @@ properties! {
     (UIA_AriaRolePropertyId, aria_role),
     (UIA_NamePropertyId, name),
     (UIA_FullDescriptionPropertyId, description),
+    (UIA_CulturePropertyId, culture),
     (UIA_HelpTextPropertyId, placeholder),
     (UIA_IsContentElementPropertyId, is_content_element),
     (UIA_IsControlElementPropertyId, is_content_element),

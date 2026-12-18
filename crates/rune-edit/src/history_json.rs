@@ -1,11 +1,11 @@
-//! JSON serialization and validation for [`TextEdit`] undo/redo history (`history_json` /
-//! `restore_history_json`). Version 2 stores each step's text diff and metadata; version 1
-//! stored full document snapshots and is still accepted on restore.
+//! JSON serialization and validation for [`TextEdit`] undo/redo history (`history_json`,
+//! `restore_history_json`, `restore_history_json_str`). Version 2 stores each step's text diff
+//! and metadata; version 1 stored full document snapshots and is still accepted on restore.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::*;
-use crate::history::{Change, History, Meta, Snapshot, shared};
+use crate::history::{Change, History, Hunk, Meta, Snapshot, shared, shift_offset, update_delta};
 
 const HISTORY_FORMAT: u64 = 2;
 
@@ -28,13 +28,22 @@ impl TextEdit {
         }
         let mut all = h.undo.iter().chain(h.redo.iter());
         let any_styled = all.any(|c| !c.before.blocks.is_empty() || !c.after.blocks.is_empty());
-        // Line count once `add` replaces `sub`, tracked only when some step has blocks.
+        // Line count across `c`'s hunks, tracked only when some step has blocks.
         let n = |s: &str| count_newlines(s.as_bytes());
-        let shift = |lines: usize, add: &str, sub: &str| match any_styled {
-            true => lines.saturating_add(n(add)).saturating_sub(n(sub)),
-            false => 0,
+        let doc_lines = if any_styled { 1 + n(self.text.as_str()) } else { 0 };
+        let shift = |lines: usize, c: &Change, back: bool| {
+            if !any_styled {
+                return 0;
+            }
+            let (mut add, mut sub) = (0usize, 0usize);
+            for hunk in c.hunks() {
+                let (a, s) =
+                    if back { (hunk.removed, hunk.inserted) } else { (hunk.inserted, hunk.removed) };
+                add = add.saturating_add(n(a));
+                sub = sub.saturating_add(n(s));
+            }
+            lines.saturating_add(add).saturating_sub(sub)
         };
-        let doc_lines = shift(1, self.text.as_str(), "");
         let (mut steps, mut bytes) = (0usize, 0usize);
         let mut fits = |c: &Change, before_l: usize, after_l: usize| {
             steps += 1;
@@ -44,7 +53,7 @@ impl TextEdit {
         // The newest undo step first: it's the way back from what was done last.
         let mut undo_lines = doc_lines;
         let newest = h.undo.back().map(|c| {
-            let before_l = shift(undo_lines, c.removed.as_str(), c.inserted.as_str());
+            let before_l = shift(undo_lines, c, true);
             fits(c, before_l, undo_lines);
             let step = change_json(c, before_l, undo_lines);
             undo_lines = before_l;
@@ -53,7 +62,7 @@ impl TextEdit {
         let mut redo_lines = doc_lines;
         let mut redo = Vec::with_capacity(h.redo.len());
         for c in h.redo.iter().rev() {
-            let after_l = shift(redo_lines, c.inserted.as_str(), c.removed.as_str());
+            let after_l = shift(redo_lines, c, false);
             if !fits(c, redo_lines, after_l) {
                 break;
             }
@@ -63,7 +72,7 @@ impl TextEdit {
         let older = h.undo.len().saturating_sub(1);
         let mut undo = Vec::with_capacity(older + usize::from(newest.is_some()));
         for c in h.undo.iter().take(older).rev() {
-            let before_l = shift(undo_lines, c.removed.as_str(), c.inserted.as_str());
+            let before_l = shift(undo_lines, c, true);
             if !fits(c, before_l, undo_lines) {
                 break;
             }
@@ -128,6 +137,15 @@ impl TextEdit {
         self.history = Arc::new(h);
         true
     }
+
+    /// Parses `json` and restores it with [`TextEdit::restore_history_json`]. Returns `false`
+    /// without altering the field's history when `json` is not valid JSON or is rejected by
+    /// [`TextEdit::restore_history_json`].
+    pub fn restore_history_json_str(&mut self, json: &str) -> bool {
+        rune_json::parse_owned(json)
+            .ok()
+            .is_some_and(|v| self.restore_history_json(&v))
+    }
 }
 
 /// Maps every item of the JSON array `v`; `None` when `v` isn't an array or an item doesn't map.
@@ -171,15 +189,21 @@ fn chain_holds(doc: &str, undo: &[Step], redo: &[Step]) -> bool {
         let (from, to) = (usize::from(back), usize::from(!back));
         steps.iter().rev().all(|(c, k)| {
             let metas = [&c.before, &c.after];
-            let texts = [c.removed.as_str(), c.inserted.as_str()];
             if !c.leads_to(&text, back) || !meta_holds(metas[from], k[from], &text) {
                 return false;
             }
-            text.replace_range(c.at..c.at + texts[from].len(), texts[to]);
+            if c.extra.is_empty() {
+                let texts = [c.removed.as_str(), c.inserted.as_str()];
+                text.replace_range(c.at..c.at + texts[from].len(), texts[to]);
+            } else {
+                let next_text = c.apply_to(&text, back);
+                wipe(&mut text);
+                text = next_text;
+            }
             meta_holds(metas[to], k[to], &text)
         })
     });
-    text.zeroize();
+    wipe(&mut text);
     holds
 }
 
@@ -207,30 +231,83 @@ fn change_json_bytes(c: &Change, before_lines: usize, after_lines: usize) -> usi
         let parts = [m.secondary.bytes(), m.marks.bytes(), m.soft_breaks.bytes()];
         parts.into_iter().fold(blocks, usize::saturating_add)
     };
-    let text = c.removed.len().saturating_add(c.inserted.len());
+    let text = c.hunks().fold(c.extra.len().saturating_mul(8), |acc, h| {
+        acc.saturating_add(h.removed.len()).saturating_add(h.inserted.len())
+    });
     let before = text.saturating_add(meta_cost(&c.before, before_lines));
     before.saturating_add(meta_cost(&c.after, after_lines))
 }
 
 fn change_json(c: &Change, before_lines: usize, after_lines: usize) -> Value {
-    json!({
-        "at": c.at, "r": c.removed.as_str(), "i": c.inserted.as_str(), "bl": c.lens[0], "al": c.lens[1],
-        "b": meta_json(&c.before, before_lines), "a": meta_json(&c.after, after_lines),
-    })
+    if c.extra.is_empty() {
+        json!({
+            "at": c.at, "r": c.removed.as_str(), "i": c.inserted.as_str(), "bl": c.lens[0], "al": c.lens[1],
+            "b": meta_json(&c.before, before_lines), "a": meta_json(&c.after, after_lines),
+        })
+    } else {
+        let hunks: Vec<_> = c.hunks().map(|h| json!([h.at, h.removed, h.inserted])).collect();
+        json!({
+            "h": hunks, "bl": c.lens[0], "al": c.lens[1],
+            "b": meta_json(&c.before, before_lines), "a": meta_json(&c.after, after_lines),
+        })
+    }
 }
 
 fn change_from(v: &Value) -> Option<Step> {
+    if !v.is_object() {
+        return None;
+    }
     let (before, before_k_len) = meta_from(&v["b"])?;
     let (after, after_k_len) = meta_from(&v["a"])?;
-    let change = Change {
-        at: index(&v["at"])?,
-        removed: shared(v["r"].as_str()?),
-        inserted: shared(v["i"].as_str()?),
-        lens: [index(&v["bl"])?, index(&v["al"])?],
-        before,
-        after,
-        shifts: Vec::new(),
+    let lens = [index(&v["bl"])?, index(&v["al"])?];
+    let (at, removed, inserted, extra) = if let Some(raw_hunks) = v.get("h") {
+        if v.get("at").is_some() || v.get("r").is_some() || v.get("i").is_some() {
+            return None;
+        }
+        let items = raw_hunks.as_array()?;
+        if items.is_empty() {
+            return None;
+        }
+        let mut parsed = Vec::with_capacity(items.len());
+        let mut prev_end: Option<usize> = None;
+        let mut delta = 0isize;
+        for item in items {
+            let arr = item.as_array()?;
+            if arr.len() != 3 {
+                return None;
+            }
+            let at = index(&arr[0])?;
+            let rem = arr[1].as_str()?;
+            let ins = arr[2].as_str()?;
+            if rem == ins {
+                return None;
+            }
+            if let Some(prev) = prev_end && at <= prev {
+                return None;
+            }
+            let a_end = at.checked_add(rem.len())?;
+            if a_end > lens[0] {
+                return None;
+            }
+            let b_at = shift_offset(at, delta)?;
+            let b_end = b_at.checked_add(ins.len())?;
+            if b_end > lens[1] {
+                return None;
+            }
+            delta = update_delta(delta, ins.len(), rem.len())?;
+            prev_end = Some(a_end);
+            parsed.push(Hunk { at, removed: shared(rem), inserted: shared(ins) });
+        }
+        if shift_offset(lens[0], delta) != Some(lens[1]) {
+            return None;
+        }
+        let mut iter = parsed.into_iter();
+        let first = iter.next()?;
+        (first.at, first.removed, first.inserted, iter.collect())
+    } else {
+        (index(&v["at"])?, shared(v["r"].as_str()?), shared(v["i"].as_str()?), Vec::new())
     };
+    let change = Change { at, removed, inserted, extra, lens, before, after, shifts: Vec::new() };
     Some((change, [before_k_len, after_k_len]))
 }
 
@@ -267,7 +344,7 @@ fn meta_json(m: &Meta, lines: usize) -> Value {
     let s = m.soft_breaks.as_slice();
     let mut out = json!({ "a": m.anchor, "f": m.focus, "m": marks, "k": blocks, "s": s });
     if !m.secondary.is_empty() {
-        out["sc"] = json!(m.secondary.as_slice());
+        out["sc"] = Value::Array(m.secondary.iter().map(|&(a, f)| json!([a, f])).collect());
     }
     out
 }
@@ -290,7 +367,7 @@ fn meta_from(v: &Value) -> Option<(Meta, Option<usize>)> {
         };
         Some(MarkRange { start, end, mark })
     })?;
-    let k_len = v["k"].as_array().map(Vec::len).filter(|&n| n > 0);
+    let k_len = v["k"].as_array().map(<[Value]>::len).filter(|&n| n > 0);
     let list = |l: u64| (l as u8).min(MAX_LIST_LEVEL);
     let blocks_dense = each(&v["k"], |b| {
         match (b.as_str(), b[0].as_str(), b[1].as_u64()) {
@@ -325,4 +402,37 @@ fn snapshot_from(v: &Value) -> Option<Snapshot> {
     let text = v["t"].as_str()?.to_owned();
     let (m, k_len) = meta_from(v)?;
     meta_holds(&m, k_len, &text).then(|| Snapshot::from_text_and_meta(Arc::new(Wiped(text)), m))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::TextEdit;
+
+    #[test]
+    fn restore_history_json_str_round_trips_and_rejects_invalid_json() {
+        let mut source = TextEdit::new("hello");
+        source.set_caret(source.text.len());
+        source.insert(" world");
+        let json = source
+            .history_json(8, 1 << 20)
+            .expect("history json")
+            .to_string();
+
+        let mut restored = TextEdit::new("hello world");
+        assert!(!restored.restore_history_json_str(""));
+        assert!(!restored.restore_history_json_str("{not json"));
+        assert!(!restored.restore_history_json_str("{}"));
+        assert_eq!(restored.history_len(), (0, 0));
+
+        assert!(restored.restore_history_json_str(&json));
+        assert_eq!(restored.history_len(), (1, 0));
+
+        assert!(!restored.restore_history_json_str("{bad"));
+        assert_eq!(restored.history_len(), (1, 0));
+
+        restored.undo();
+        assert_eq!(restored.text, "hello");
+        restored.redo();
+        assert_eq!(restored.text, "hello world");
+    }
 }

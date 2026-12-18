@@ -1,6 +1,10 @@
 //! Unit tests for zero-shift (`delta == 0`) `VersionedShapeSlot` splicing under tree-order
 //! reordering (`paint_order`, `sticky`, `.raise()`, lifted anchors) and open layers.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -176,7 +180,7 @@ fn loop_step_zero_shift_shape_splice_succeeds_under_paint_order_sticky_raise_and
     assert!(checked.core().tree.has_sticky);
     assert!(checked.core().tree.has_raise);
     assert!(checked.core().paint.has_lifted_anchors());
-    assert!(checked.core().paint.fast.last_build_tree_order);
+    assert!(checked.core().paint.fast.or_init().last_build_tree_order);
 
     // Virtual-clock `loop_step_checked` matches ordinary paint bit-for-bit.
     rev_c.set(1);
@@ -396,7 +400,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
         );
         let chart_id = checked.core().tree.nodes[node_idx_of(&checked, "chart")].id;
         assert!(
-            checked.core().paint.fast.shape_slots[&chart_id].in_open_layer,
+            checked.core().paint.fast.or_init().shape_slots[&chart_id].in_open_layer,
             "{label}: chart slot must record in_open_layer == true"
         );
         rev_c.set(1);
@@ -457,14 +461,14 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                     "{label}: single-primitive opacity layer must fold during build"
                 );
                 assert!(
-                    !rt.core().paint.keep.recs[chart_idx].keep(),
+                    !rt.core().paint.keep.or_init().recs[chart_idx].keep(),
                     "{label}: folded single-primitive chart must have rec.keep == false"
                 );
             }
             Case::WrappedSingleCutout => {
                 let chart_idx = node_idx_of(&rt, "chart");
-                let rec = rt.core().paint.keep.recs[chart_idx];
-                let slot = rt.core().paint.fast.shape_slots[&rec.id];
+                let rec = rt.core().paint.keep.or_init().recs[chart_idx];
+                let slot = rt.core().paint.fast.or_init().shape_slots[&rec.id];
                 let start = (rec.inst_start + slot.rel_inst[0]) as usize;
                 let end = (rec.inst_start + slot.rel_inst[1]) as usize;
                 assert!(
@@ -479,11 +483,11 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                 let chart_idx = node_idx_of(&rt, "chart");
                 let chart_id = rt.core().tree.nodes[chart_idx].id;
                 assert!(
-                    !rt.core().paint.keep.recs[chart_idx].keep(),
+                    !rt.core().paint.keep.or_init().recs[chart_idx].keep(),
                     "{label}: Pass-1 lifted chart must have rec.keep == false"
                 );
                 assert!(
-                    !rt.core().paint.fast.shape_slots.contains_key(&chart_id),
+                    !rt.core().paint.fast.or_init().shape_slots.contains_key(&chart_id),
                     "{label}: Pass-1 lifted chart must not populate shape_slots"
                 );
             }

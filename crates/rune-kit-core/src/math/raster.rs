@@ -1,9 +1,9 @@
-//! Host-side KaTeX font rasteriser (`skrifa` + `rune-svg` on native, `skrifa` + browser
+//! Host-side KaTeX font rasteriser (`rune-font` + `rune-svg` on native, `rune-font` + browser
 //! Canvas 2D on `wasm32`) for validated `RM01` display lists.
 //!
 //! - Zero work at startup: the deflated 20-font KaTeX pack (embedded on native, lazily fetched
 //!   on browser `wasm32` via `web_worker`) inflates once on the first math rasterisation, and
-//!   each individual TTF is parsed with `skrifa::FontRef` lazily on first use.
+//!   each individual TTF is parsed with `rune_font::FontRef` lazily on first use.
 //! - Hard texture and memory bounds: `px_w <= 4096`, `px_h <= 4096` (safe on both `ImageAtlas`
 //!   8192 and WebGL2 `max_texture_dimension_2d = 4096`), `px_w * px_h <= 1_048_576` (4 MiB max
 //!   RGBA against an 8 MiB LRU cache, preventing self-eviction / whole-cache wipes).
@@ -12,12 +12,9 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{Color, Pixels};
-use skrifa::outline::OutlineGlyph;
-use skrifa::{FontRef, MetadataProvider};
+use rune_font::{Cmap, FontRef, GlyphId, GlyphScratch};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use skrifa::outline::DrawSettings;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use skrifa::prelude::{LocationRef, Size};
+use rune_font::OutlineSink;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use rune_svg::Pixmap;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -85,9 +82,21 @@ fn font_index(name: &str) -> Option<usize> {
     FONT_NAMES.binary_search(&stripped).ok()
 }
 
+/// Inflates a raw RFC 1951 math asset with strict output and block caps (matching the former
+/// `rune_core::deflate::inflate_raw_stream` bounds for fetched `wasm32` payloads).
+pub(super) fn inflate_raw_asset(src: &[u8], max_out_bytes: usize) -> Option<Vec<u8>> {
+    let mut limits = rune_deflate::InflateLimits::new(max_out_bytes);
+    limits.max_blocks = Some(4_096usize.saturating_add(max_out_bytes / 256));
+    limits.max_consecutive_empty_blocks = Some(64);
+    limits.max_total_empty_blocks = Some(64);
+    let mut out = Vec::new();
+    let mut scratch = rune_deflate::InflateScratch::new();
+    rune_deflate::inflate_raw_stream_with_limits(src, 0, &mut out, limits, &mut scratch).ok()?;
+    Some(out)
+}
+
 pub(super) fn load_font_store_from_deflate(deflated: &[u8]) -> Option<FontStore> {
-    let mut pack = Vec::new();
-    rune_core::deflate::inflate_raw_stream(deflated, 0, &mut pack, MAX_FONT_PACK_BYTES).ok()?;
+    let mut pack = inflate_raw_asset(deflated, MAX_FONT_PACK_BYTES)?;
     if pack.len() < 8 || &pack[..4] != b"KF01" {
         return None;
     }
@@ -170,9 +179,22 @@ pub(super) fn font_store_bytes() -> usize {
     FONTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.pack.capacity())
 }
 
+struct ParsedFace<'a> {
+    font: FontRef<'a>,
+    cmap: Cmap<'a>,
+    units_per_em: f32,
+}
+
+impl ParsedFace<'_> {
+    #[inline]
+    fn map_glyph(&self, ch: char) -> Option<GlyphId> {
+        self.cmap.map(ch).filter(|&g| g != GlyphId::NOTDEF)
+    }
+}
+
 pub(super) struct FontFaces<'a> {
     store: &'a FontStore,
-    parsed: [OnceLock<Option<FontRef<'a>>>; 20],
+    parsed: [OnceLock<Option<ParsedFace<'a>>>; 20],
 }
 
 impl<'a> FontFaces<'a> {
@@ -180,16 +202,19 @@ impl<'a> FontFaces<'a> {
         Self { store, parsed: [const { OnceLock::new() }; 20] }
     }
 
-    pub(super) fn at(&self, idx: usize) -> Option<&FontRef<'a>> {
+    fn at(&self, idx: usize) -> Option<&ParsedFace<'a>> {
         self.parsed[idx]
             .get_or_init(|| {
                 let (start, end) = self.store.ranges[idx]?;
-                FontRef::new(&self.store.pack[start..end]).ok()
+                let font = FontRef::from_data(&self.store.pack[start..end]).ok()?;
+                let head = font.head().ok()?;
+                let cmap = font.cmap().ok()?;
+                Some(ParsedFace { font, cmap, units_per_em: f32::from(head.units_per_em).max(1.0) })
             })
             .as_ref()
     }
 
-    pub(super) fn resolve(&self, name: &str) -> Option<&FontRef<'a>> {
+    fn resolve(&self, name: &str) -> Option<&ParsedFace<'a>> {
         if let Some(idx) = font_index(name)
             && let Some(f) = self.at(idx)
         {
@@ -207,7 +232,7 @@ struct OutlinePathPen {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-impl skrifa::outline::OutlinePen for OutlinePathPen {
+impl OutlineSink for OutlinePathPen {
     fn move_to(&mut self, x: f32, y: f32) {
         self.builder.move_to(self.ox + x, self.oy - y);
     }
@@ -233,6 +258,25 @@ fn color_rgba8(c: Color) -> [u8; 4] {
         (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
         (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
     ]
+}
+
+/// Validates and clamps math rasterization inputs to the KaTeX `1.21em` domain shared with the
+/// cache key, returning `(em_pt, default_rgba, scale)` or `None` on non-finite or non-positive input.
+#[inline]
+pub(super) fn resolve_params(body_pt: f32, ink: Color, scale: f32) -> Option<(f32, [u8; 4], f32)> {
+    if !body_pt.is_finite()
+        || body_pt <= 0.0
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !ink.r.is_finite()
+        || !ink.g.is_finite()
+        || !ink.b.is_finite()
+        || !ink.a.is_finite()
+    {
+        return None;
+    }
+    let em_pt = (body_pt * KATEX_EM_RATIO).clamp(8.0, 72.0);
+    Some((em_pt, color_rgba8(ink), scale.clamp(0.5, 3.0)))
 }
 
 #[inline]
@@ -322,8 +366,10 @@ pub(super) struct Rasterized {
 pub(super) trait RasterBackend {
     fn draw_glyph(
         &mut self,
-        outline: OutlineGlyph<'_>,
-        font_px: f32,
+        font: &FontRef<'_>,
+        gid: GlyphId,
+        scale: f32,
+        scratch: &mut GlyphScratch,
         ox: f32,
         oy: f32,
         rgba: [u8; 4],
@@ -357,6 +403,7 @@ pub(super) fn walk_display_list<B: RasterBackend>(
     let top = margin_px;
     let canvas_w = px_w as f32;
     let canvas_h = px_h as f32;
+    let mut scratch = GlyphScratch::new();
 
     for item in &dl.items {
         match item {
@@ -368,11 +415,11 @@ pub(super) fn walk_display_list<B: RasterBackend>(
                     continue;
                 }
                 let primary = faces.resolve(font)?;
-                let (face, gid) = match primary.charmap().map(*char_code) {
+                let (face, gid) = match primary.map_glyph(ch) {
                     Some(g) => (primary, g),
                     None => {
                         let fallback = faces.at(MAIN_REGULAR_IDX)?;
-                        let g = fallback.charmap().map(*char_code)?;
+                        let g = fallback.map_glyph(ch)?;
                         (fallback, g)
                     }
                 };
@@ -383,10 +430,15 @@ pub(super) fn walk_display_list<B: RasterBackend>(
                     continue;
                 }
                 let font_px = (g_scale * em_px).clamp(1.0, 512.0);
-                let Some(outline) = face.outline_glyphs().get(gid) else {
-                    continue;
-                };
-                backend.draw_glyph(outline, font_px, gx, gy, resolve_color(*color, default_rgba))?;
+                backend.draw_glyph(
+                    &face.font,
+                    gid,
+                    font_px / face.units_per_em,
+                    &mut scratch,
+                    gx,
+                    gy,
+                    resolve_color(*color, default_rgba),
+                )?;
             }
             DisplayItem::Line { x, y, width, thickness, color, dashed } => {
                 let lx = margin_px + x * em_px;
@@ -464,15 +516,16 @@ struct NativeBackend {
 impl RasterBackend for NativeBackend {
     fn draw_glyph(
         &mut self,
-        outline: OutlineGlyph<'_>,
-        font_px: f32,
+        font: &FontRef<'_>,
+        gid: GlyphId,
+        scale: f32,
+        scratch: &mut GlyphScratch,
         ox: f32,
         oy: f32,
         rgba: [u8; 4],
     ) -> Option<()> {
         let mut pen = OutlinePathPen { builder: PathBuilder::new(), ox, oy };
-        let settings = DrawSettings::unhinted(Size::new(font_px), LocationRef::default());
-        if outline.draw(settings, &mut pen).is_err() {
+        if font.outline_glyph_scaled(gid, &[], scale, scratch, &mut pen).is_err() {
             return Some(());
         }
         if let Some(path) = pen.builder.finish()
@@ -563,8 +616,7 @@ fn rasterize_native(
 /// Rasterises a validated `DisplayList` into straight-alpha RGBA `Pixels`.
 /// Returns `None` if dimensions exceed host texture/pixel caps or a printable glyph is unsupported.
 pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
-    let em_pt = (body_pt * KATEX_EM_RATIO).clamp(8.0, 72.0);
-    let scale = scale.clamp(0.5, 3.0);
+    let (em_pt, default_rgba, scale) = resolve_params(body_pt, ink, scale)?;
     let logical_w = dl.width * em_pt + 2.0 * RASTER_MARGIN_PT;
     let logical_h = (dl.height + dl.depth) * em_pt + 2.0 * RASTER_MARGIN_PT;
     if !logical_w.is_finite()
@@ -591,7 +643,6 @@ pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f
     let faces = FontFaces::new(&store);
     let em_px = em_pt * scale;
     let margin_px = RASTER_MARGIN_PT * scale;
-    let default_rgba = color_rgba8(ink);
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     let out = rasterize_native(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;

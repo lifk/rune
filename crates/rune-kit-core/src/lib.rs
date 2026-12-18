@@ -57,6 +57,9 @@ pub mod syntax;
 pub mod timeline;
 mod tokens;
 mod tree;
+#[cfg(test)]
+#[path = "math/wasm_hash_tests.rs"]
+mod wasm_hash_tests;
 #[cfg(feature = "wheel-picker")]
 pub mod wheel_picker;
 #[cfg(feature = "zoom-pan")]
@@ -136,9 +139,11 @@ pub use controls::date_picker::DatePickerPhase;
 pub use controls::date_picker::DatePickerState;
 pub use controls::date_picker::DatePopoverPhase;
 pub use controls::date_picker::DateRange;
+pub use controls::date_picker::DateSegment;
 pub use controls::date_picker::DateSelectionMode;
 pub use controls::date_picker::MonthGrid;
 pub use controls::date_picker::RangeRole;
+pub use controls::date_picker::SegmentEditPhase;
 pub use controls::field::Field;
 pub use controls::find_bar::FindBar;
 pub use controls::find_bar::FindBarAppearance;
@@ -178,12 +183,14 @@ pub use controls::time_field::DateOrder;
 pub use controls::time_field::DateSep;
 pub use controls::time_field::DateTimeField;
 pub use controls::time_field::DateTimeFieldState;
+pub use controls::time_field::DateTimeSegment;
 pub use controls::time_field::DateTimeValue;
 pub use controls::time_field::DateValue;
 pub use controls::time_field::HourCycle;
 pub use controls::time_field::ParseDateTimeError;
 pub use controls::time_field::TimeField;
 pub use controls::time_field::TimeFieldState;
+pub use controls::time_field::TimeSegment;
 pub use controls::time_field::TimeValue;
 pub use controls::time_field::Weekday;
 pub use feedback::Loader;
@@ -231,19 +238,21 @@ pub use media_viewer::{
 #[cfg(feature = "node-graph")]
 pub use node_graph::{
     ArrowKeys, COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest,
-    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_EDGE_WIDTH, DEFAULT_GRID_SPACING,
-    DEFAULT_GROUP_SIZE, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_HIT_SIZE,
-    DEFAULT_PORT_RADIUS, DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, EdgeLabelCtx, EdgeRouter,
-    EdgeStroke, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
-    GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph, NodeGraphChange,
-    NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase,
-    NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
-    PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
-    cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
-    distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint,
-    edge_path, eval_cubic, has_cycle, look_from_kit, node_el_key, normalize_rect, path_midpoint,
-    port_el_key, port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points,
-    step_phase, validate_connection, would_create_cycle,
+    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_EDGE_MARKER_SIZE, DEFAULT_EDGE_WIDTH,
+    DEFAULT_GRID_SPACING, DEFAULT_GROUP_SIZE, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP,
+    DEFAULT_PARALLEL_EDGE_SPACING, DEFAULT_PORT_HIT_SIZE, DEFAULT_PORT_RADIUS,
+    DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, DEFAULT_SELF_LOOP_RADIUS, EdgeLabelCtx,
+    EdgeMarker, EdgeMarkerKind, EdgeMarkers, EdgeRouter, EdgeRouting, EdgeStroke, EdgeStyle,
+    GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle, GroupLayout,
+    GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph, NodeGraphChange, NodeGraphEffect,
+    NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase, NodeGraphState, NodeMove,
+    NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape, PortSide, PortSpec,
+    PortStyle, PortTone, ViewportSnapshot, connection_count, cubic_bezier_controls,
+    decode_node_graph_key, decode_node_graph_key_with, distance_to_edge, distance_to_path,
+    distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint, edge_path, eval_cubic,
+    has_cycle, look_from_kit, node_el_key, normalize_rect, path_midpoint, port_el_key,
+    port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points, step_phase,
+    validate_connection, validate_connection_with_self_loops, would_create_cycle,
 };
 #[cfg(feature = "markdown")]
 pub use notes::Note;

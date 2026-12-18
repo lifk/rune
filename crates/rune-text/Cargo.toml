@@ -2,127 +2,174 @@
 name = "rune-text"
 version = "0.0.1"
 edition.workspace = true
-# Crate code is MIT (`src/path_stroke` is derived from Skia / `tiny-skia-path`, BSD-3-Clause;
-# see `LICENSE-BSD-3-CLAUSE`); bundled Inter and IBM Plex Mono fonts under assets/ are OFL-1.1.
-license = "MIT AND BSD-3-Clause AND OFL-1.1"
+license.workspace = true
 description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
 
 [features]
-default = ["embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
+default = ["text-full", "embedded-fonts", "icons", "png", "svg", "web-browser", "rune-image/default"]
+# Full deterministic cross-platform text stack (`rune-font`, `rune-unicode`, Windfoil
+# GPU outlines, rich spans, SVG icons, and system-font discovery). Enabled by default so Rune
+# and downstream apps preserve existing rendering behaviour unchanged.
+text-full = [
+    "dep:libc",
+    "dep:procwatch",
+    "dep:rune-core",
+    "dep:rune-font",
+    "dep:rune-image",
+    "dep:rune-justify",
+    "dep:rune-motion",
+    "dep:rune-objc",
+    "dep:rune-paint",
+    "dep:rune-svg",
+    "dep:rune-text-fonts",
+    "dep:rune-text-raster",
+    "dep:rune-text-types",
+    "dep:rune-unicode",
+    "dep:rune-win32",
+    "rune-image/runtime",
+    "rune-text-types/full-raster",
+]
+# Minimal OS-native text shaper and `R8Unorm` glyph mask rasterizer (`system_text` /
+# `SystemTextEngine` and Windows `dwrite_com` only), omitting the `lite_api` compatibility facade
+# (`TextSystem`, shelf `Atlas`, and stub re-exports) plus `rune-image`, `rune-paint`, `bytemuck`,
+# `procwatch`, and the direct `rune-motion` edge. Backed by DirectWrite (`dwrite.dll` via
+# `rune_core::com`) on Windows, CoreText + CoreGraphics on Apple, and runtime `dlopen` Fontconfig
+# + FreeType on Unix (single-font LTR simple-script lookup + kerning; complex shaping, bidi, and
+# multi-font fallback require `text-full`). `dep:rune-core` stays enabled here because Windows
+# `dwrite_com` and `system_text::win32*` use `rune_core::com` and Cargo features cannot be scoped
+# per target (Linux and Apple backends do not import `rune-core` directly).
+text-system-core = [
+    "dep:libc",
+    "dep:rune-core",
+    "dep:rune-objc",
+    "dep:rune-win32",
+]
+# Non-`text-full` `exports.rs` / `TextSystem` compatibility surface (`lite_api`) and
+# `rune_paint::atlas` bridge impls without `rune-font`, `rune-svg`, or `rune-justify`
+# (reusing the shared POD definitions from `rune-text-types`). Enabled alongside
+# `text-system-core` by `text-system`, and by `rune` / `rune-el` so non-`text-full` builds retain
+# inert stubs; compiled out whenever `text-full` is enabled.
+lite-api = [
+    "dep:rune-core",
+    "dep:rune-image",
+    "dep:rune-motion",
+    "dep:rune-paint",
+    "dep:rune-shape",
+    "dep:rune-text-types",
+]
+# Opt-in lean OS-native text shaper (`text-system-core`) paired with the non-`text-full`
+# `TextSystem` / `Atlas` compatibility surface (`lite-api`). Note that `lite-api` enables
+# `rune-paint` (and thus `bytemuck`) plus `rune-text-types` (and thus `rune-unicode`); enable
+# `text-system-core` alone to omit `bytemuck`, `rune-paint`, `rune-image`, `rune-text-types`, and
+# `rune-unicode`.
+text-system = ["text-system-core", "lite-api"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
 # `fonts/collate/web.js`, `raster/browser_platform.js`, `segmenter/web.js`, and Canvas 2D color
 # SVG icons via `web-sys`). Off (for example with `default-features = false`), `rune-text` emits
 # no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`, using the built-in Latin collator,
-# non-complex ICU4X word segmentation, and app/embedded fonts. No effect on native or WASI targets.
-web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]
+# rule-based `rune-unicode` word segmentation, and app/embedded fonts. No effect on native or WASI targets.
+web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text-fonts/web-browser", "rune-text-raster/web-browser", "rune-text-types/web-browser", "dep:wasm-bindgen"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
 # `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
 # with `default-features = false`.
-embedded-fonts = ["embedded-sans", "embedded-mono"]
+embedded-fonts = ["text-full", "embedded-sans", "embedded-mono"]
 # Bundle Inter (Regular, Medium, SemiBold). On native and WASI targets, Inter faces are pre-packed
 # as raw RFC 1951 DEFLATE streams (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on
 # first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
 # demand.
-embedded-sans = []
+embedded-sans = ["text-full", "rune-text-fonts/embedded-sans"]
 # Alias for `embedded-sans`.
 embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
 # No effect on native or WASI targets (which discover installed monospace fonts on demand).
-embedded-mono = []
-# Windows, Apple (macOS/iOS), and Linux: link ICU4X's complex-script word and line dictionaries
-# (~3.8 MB: ~2.0 MB CJK word data plus ~1.8 MB Thai/Lao/Khmer/Burmese word and line data) instead
-# of delegating to the OS (`icu.dll` on Windows 10 1903+, `/usr/lib/libicucore.A.dylib` on macOS
-# and iOS, `libicuuc.so` on Linux). Useful for Windows Server Core / pre-1903 hosts or minimal /
-# air-gapped Linux containers without `libicuuc.so`. Other native platforms (such as Android)
-# always link ICU4X complex-script dictionaries.
+embedded-mono = ["text-full", "rune-text-fonts/embedded-mono"]
+# Compatibility feature alias retained after retiring ICU4X's bundled complex-script dictionaries
+# (~3.8 MB). `rune-text` now uses `rune-unicode` for rule-based UAX #29/#14 segmentation plus
+# OS system ICU delegation (`icu.dll` on Windows, `libicucore.A.dylib` on Apple, `libicu.so` on
+# Android, `libicuuc.so` on Linux/BSD) and browser `Intl.Segmenter` on web.
 segmenter-dictionaries = []
 # Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
 # Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
-png = ["rune-image/png"]
-# Colour SVG icons rasterized directly via pure-Rust `rune-svg`. Off, native targets draw
-# every icon monochrome, while browser `wasm32` rasterizes restricted colour SVG icons
-# synchronously via native Canvas 2D (`Path2D` + 2D context) driven by `rune-svg`.
-svg = ["rune-image/svg", "rune-svg/svg"]
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor`.
-# Off by default on native targets so minimal windows omit `brotli-decompressor` (and its
+png = ["text-full", "rune-image/png", "rune-text-raster/png"]
+# Monochrome analytic-AA and SMIL-animated SVG icon rasterization (`rune-text-raster/icons`).
+# Enabled by `default`, `svg`, and `web-browser`; omit under `default-features = false` (for
+# example `text-full` alone) so `rune-text-raster` compiles `icon/stub.rs` instead of `icon/**`.
+icons = ["text-full", "rune-text-raster?/icons"]
+# Colour SVG icons rasterized directly via pure-Rust `rune-svg`. Implies `icons`. Off, native
+# targets draw every icon monochrome (when `icons` is on), while browser `wasm32` rasterizes
+# restricted colour SVG icons synchronously via native Canvas 2D (`Path2D` + 2D context) driven by
+# `rune-svg`.
+svg = ["text-full", "icons", "rune-image/svg", "rune-svg/svg", "rune-text-raster/svg"]
+# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli`.
+# Off by default on native targets so minimal windows omit `rune-brotli` (and its
 # 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
 # enables WOFF2 decoding for fetched web fonts.
-woff2 = ["dep:brotli-decompressor"]
-# Opt-in `skrifa` OpenType GSUB autohint shaping (`ShaperMode::BestEffort`) for FreeType-style
-# light autohinting. Off by default across all targets (`ShaperMode::Nominal`) so binaries omit
-# `skrifa`'s autohint GSUB shaping tables while preserving TrueType hinting (`Engine::Interpreter`),
-# DirectWrite/CoreText smoothing, and nominal light autohinting.
-autohint-shaping = ["skrifa/autohint_shaping"]
+woff2 = ["text-full", "rune-text-fonts/woff2"]
+# No-op compatibility feature alias retained after migrating from `skrifa` to `rune-font` (DEP-6).
+# `text-full` provides TrueType v40 hinting (`SmoothLcd`/`Vertical`) and light vertical
+# autohinting (`AutoLight`) directly via `rune-font`.
+autohint-shaping = ["text-full"]
 
 [dependencies]
-bytemuck = { workspace = true }
-harfrust = { workspace = true }
-icu_locale_core = { version = "2.4", default-features = false }
-icu_normalizer = { workspace = true }
-# Bidi classes and script/property tables for first-party text analysis (`Direction::Auto`, `engine::analyze`).
-icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
-# Word, grapheme, and UAX #14 line segmentation (`engine::analyze`, double-click words, pretty line breaks).
-icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
-procwatch = { workspace = true }
-rune-core = { workspace = true }
-rune-image = { workspace = true }
-rune-justify = { workspace = true }
-rune-motion = { workspace = true }
-rune-svg = { workspace = true }
-skrifa = { workspace = true }
-zeno = { workspace = true }
-zeroize = { workspace = true }
-
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-# Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
-# links it unconditionally below for fetched WOFF2 web fonts.
-brotli-decompressor = { workspace = true, optional = true }
+procwatch = { workspace = true, optional = true }
+rune-core = { workspace = true, optional = true }
+rune-font = { workspace = true, optional = true }
+rune-image = { workspace = true, optional = true }
+rune-justify = { workspace = true, optional = true }
+rune-motion = { workspace = true, optional = true }
+rune-paint = { workspace = true, optional = true }
+rune-shape = { workspace = true, optional = true }
+rune-svg = { workspace = true, optional = true }
+rune-text-fonts = { workspace = true, optional = true }
+rune-text-raster = { workspace = true, optional = true }
+rune-text-types = { workspace = true, optional = true }
+# Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
+rune-unicode = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-# Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).
-brotli-decompressor = { workspace = true }
-js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
-# Synchronous browser Canvas 2D rasterization of restricted colour SVG icons when `svg` is off.
-web-sys = { workspace = true, optional = true, features = [
-    "CanvasGradient",
-    "CanvasRenderingContext2d",
-    "CanvasWindingRule",
-    "Document",
-    "Element",
-    "HtmlCanvasElement",
-    "ImageData",
-    "OffscreenCanvas",
-    "OffscreenCanvasRenderingContext2d",
-    "Path2d",
-    "Window",
-] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFLocale", "CFNumber", "CFPreferences", "CFString", "CFURL"] }
-# CoreText's font fallback and family lookups (`fonts/system_fonts/core_text.rs`) and iOS colour
-# emoji rasterization (`raster/color_glyph/core_text.rs`).
-objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontCollection", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "objc2-core-graphics"] }
-
-[target.'cfg(target_os = "ios")'.dependencies]
-objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2 = { workspace = true }
+# Minimal Apple runtime, CoreFoundation, CoreGraphics bitmap context rasterization (iOS colour
+# emoji under `text-full`, and grayscale glyph masks across Apple platforms under `text-system-core`),
+# and CoreText font fallback/family lookups and `CTLine`/`CTRun`/`CTTypesetter` shaping.
+rune-objc = { workspace = true, optional = true, features = ["core-graphics", "core-text"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi"] }
-windows-core = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
+rune-win32 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
-# Differential UAX #29 oracle in unit tests (`segmenter/grapheme_tests.rs`, `fonts/fallback_tests.rs`, `measure/middle_tests.rs`).
-unicode-segmentation = { workspace = true }
+rune-json = { workspace = true }
+rune-text-fonts = { workspace = true, features = ["test-hooks"] }
+rune-text-raster = { workspace = true, features = ["test-hooks"] }
+
+[[test]]
+name = "add_font"
+required-features = ["text-full"]
+
+[[test]]
+name = "measure_worker"
+required-features = ["text-full"]
+
+[[test]]
+name = "no_system_fonts"
+required-features = ["text-full"]
+
+[[test]]
+name = "no_user_font_smoothing_probe"
+required-features = ["text-full"]
+
+[[test]]
+name = "on_demand_fonts"
+required-features = ["text-full"]
+
+[[test]]
+name = "shaper_hit_alloc"
+required-features = ["text-full"]
 
 [lints]
 workspace = true

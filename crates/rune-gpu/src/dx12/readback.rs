@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use super::Dx12Error;
-use super::sync::{Dx12SyncState, PendingMapCallback};
+use super::sync::PendingMapCallback;
 use super::upload::{Dx12Buffer, UploadSlice};
 use crate::types;
 
@@ -191,25 +191,56 @@ impl BufferMapState {
     }
 }
 
+/// Releases a single view lease and, if the buffer was destroyed while views were still live and
+/// no leases remain, drops any deferred `creation_staging` slice strictly outside all locks.
+fn release_view_lease(owner: &Dx12Buffer, range: &Range<u64>, is_write: bool) {
+    let became_empty = {
+        let mut leases = owner.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+        if is_write {
+            leases.release_write(range);
+        } else {
+            leases.release_read(range);
+        }
+        leases.is_empty()
+    };
+    if !became_empty {
+        return;
+    }
+    // Preserve global lock order (`map_state -> map_leases -> creation_staging`) and re-check
+    // `map_leases.is_empty()` under `map_state` so a concurrent remap + destroy cannot drop a
+    // staging slice still pinned by a newer view.
+    let staged = {
+        let st = owner.map_state.lock().unwrap_or_else(|e| e.into_inner());
+        if *st == BufferMapState::Destroyed {
+            let leases = owner.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+            leases
+                .is_empty()
+                .then(|| owner.creation_staging.lock().unwrap_or_else(|e| e.into_inner()).take())
+                .flatten()
+        } else {
+            None
+        }
+    };
+    drop(staged);
+}
+
 /// RAII read-only view into a persistently mapped `Dx12Buffer`.
 /// Releases its reader range lease on `Drop` and prevents `unmap()` while live.
 pub struct Dx12BufferView<'a> {
-    _owner: &'a Dx12Buffer,
+    owner: &'a Dx12Buffer,
     ptr: NonNull<u8>,
     len: usize,
     range: Range<u64>,
-    leases: Arc<Mutex<ActiveMapLeases>>,
 }
 
 /// Owned RAII read-only view into a persistently mapped `Dx12Buffer` (zero lifetime parameter).
 pub struct Dx12OwnedBufferView {
-    _owner: Dx12Buffer,
+    owner: Dx12Buffer,
     ptr: NonNull<u8>,
     len: usize,
     range: Range<u64>,
-    leases: Arc<Mutex<ActiveMapLeases>>,
 }
-// SAFETY: `_owner` pins the persistently mapped buffer and `leases` enforces read-only access.
+// SAFETY: `owner` pins the persistently mapped buffer and `owner.map_leases` enforces read-only access.
 unsafe impl Send for Dx12OwnedBufferView {}
 impl Deref for Dx12OwnedBufferView {
     type Target = [u8];
@@ -221,19 +252,18 @@ impl Deref for Dx12OwnedBufferView {
 }
 impl Drop for Dx12OwnedBufferView {
     fn drop(&mut self) {
-        self.leases.lock().unwrap_or_else(|e| e.into_inner()).release_read(&self.range);
+        release_view_lease(&self.owner, &self.range, false);
     }
 }
 
 /// Owned RAII exclusive mutable view into a persistently mapped `Dx12Buffer` (zero lifetime parameter).
 pub struct Dx12OwnedBufferViewMut {
-    _owner: Dx12Buffer,
+    owner: Dx12Buffer,
     ptr: NonNull<u8>,
     len: usize,
     range: Range<u64>,
-    leases: Arc<Mutex<ActiveMapLeases>>,
 }
-// SAFETY: `_owner` pins the persistently mapped buffer and `leases` enforces exclusive write access.
+// SAFETY: `owner` pins the persistently mapped buffer and `owner.map_leases` enforces exclusive write access.
 unsafe impl Send for Dx12OwnedBufferViewMut {}
 impl Deref for Dx12OwnedBufferViewMut {
     type Target = [u8];
@@ -252,7 +282,7 @@ impl DerefMut for Dx12OwnedBufferViewMut {
 }
 impl Drop for Dx12OwnedBufferViewMut {
     fn drop(&mut self) {
-        self.leases.lock().unwrap_or_else(|e| e.into_inner()).release_write(&self.range);
+        release_view_lease(&self.owner, &self.range, true);
     }
 }
 
@@ -261,7 +291,7 @@ impl Deref for Dx12BufferView<'_> {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        // SAFETY: `self.ptr` points into `_owner`'s persistently mapped host-visible buffer,
+        // SAFETY: `self.ptr` points into `owner`'s persistently mapped host-visible buffer,
         // `self.range` is exclusively leased against writers, and `unmap()` is blocked while live.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
@@ -269,21 +299,17 @@ impl Deref for Dx12BufferView<'_> {
 
 impl Drop for Dx12BufferView<'_> {
     fn drop(&mut self) {
-        self.leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release_read(&self.range);
+        release_view_lease(self.owner, &self.range, false);
     }
 }
 
 /// RAII exclusive mutable view into a persistently mapped `Dx12Buffer`.
 /// Releases its writer range lease on `Drop` and prevents `unmap()` while live.
 pub struct Dx12BufferViewMut<'a> {
-    _owner: &'a Dx12Buffer,
+    owner: &'a Dx12Buffer,
     ptr: NonNull<u8>,
     len: usize,
     range: Range<u64>,
-    leases: Arc<Mutex<ActiveMapLeases>>,
 }
 
 impl Deref for Dx12BufferViewMut<'_> {
@@ -307,16 +333,65 @@ impl DerefMut for Dx12BufferViewMut<'_> {
 
 impl Drop for Dx12BufferViewMut<'_> {
     fn drop(&mut self) {
-        self.leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release_write(&self.range);
+        release_view_lease(self.owner, &self.range, true);
     }
 }
 
 /// Backwards-compatible aliases matching the initial M2-D exports.
 pub type Dx12MappedRange<'a> = Dx12BufferView<'a>;
 pub type Dx12MappedRangeMut<'a> = Dx12BufferViewMut<'a>;
+
+type MapAsyncCb = Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>;
+type PendingMapSlot = Arc<Mutex<Option<(u64, MapAsyncCb)>>>;
+
+fn take_pending_map_cb(slot: &PendingMapSlot, expected_gen: u64) -> Option<MapAsyncCb> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|(stored_gen, _)| *stored_gen == expected_gen) {
+        guard.take().map(|(_, cb)| cb)
+    } else {
+        None
+    }
+}
+
+fn cancel_pending_map(
+    st: &mut BufferMapState,
+    pending_map_cb: &PendingMapSlot,
+    event: BufferMapEvent,
+) -> Option<MapAsyncCb> {
+    let eff = st.step(event);
+    (eff == BufferMapEffect::CompleteErr)
+        .then(|| pending_map_cb.lock().unwrap_or_else(|e| e.into_inner()).take())
+        .flatten()
+        .map(|(_, cb)| cb)
+}
+
+fn complete_pending_map(
+    map_state: &Mutex<BufferMapState>,
+    pending_map_cb: &PendingMapSlot,
+    expected_gen: u64,
+    ok: bool,
+) {
+    let ev = if ok {
+        BufferMapEvent::GpuComplete { generation: expected_gen }
+    } else {
+        BufferMapEvent::DeviceLost { generation: expected_gen }
+    };
+    let (eff, cb) = {
+        let mut st = map_state.lock().unwrap_or_else(|e| e.into_inner());
+        let eff = st.step(ev);
+        let cb = take_pending_map_cb(pending_map_cb, expected_gen);
+        (eff, cb)
+    };
+    if let Some(callback) = cb {
+        match eff {
+            BufferMapEffect::CompleteOk => callback(Ok(())),
+            BufferMapEffect::CompleteErr | BufferMapEffect::IgnoreStale => {
+                callback(Err(types::BufferAsyncError));
+            }
+            BufferMapEffect::AwaitSubmission { .. } | BufferMapEffect::None => {}
+        }
+    }
+}
 
 impl Dx12Buffer {
     /// Requests asynchronous CPU mapping of `range` on this host-visible buffer (zero `Map` FFI).
@@ -326,15 +401,19 @@ impl Dx12Buffer {
         range: Range<u64>,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
+        let Ok(sync) = self.upgrade_sync() else {
+            callback(Err(types::BufferAsyncError));
+            return;
+        };
         let immediate = {
-            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let submission = self
-                .sync
+            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let submission = sync
                 .fence
                 .last_submitted()
                 .max(self.last_used_serial.load(Ordering::Acquire));
             self.schedule_map_deferred(mode, range, submission, callback)
         };
+        drop(sync);
         if let Some(cb) = immediate {
             cb();
         }
@@ -347,18 +426,24 @@ impl Dx12Buffer {
         range: Range<u64>,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
+        let Ok(sync) = self.upgrade_sync() else {
+            callback(Err(types::BufferAsyncError));
+            return;
+        };
         let immediate = {
-            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let next_submission = self.sync.fence.last_submitted().saturating_add(1);
+            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let next_submission = sync.fence.last_submitted().saturating_add(1);
             self.schedule_map_deferred(mode, range, next_submission, callback)
         };
+        drop(sync);
         if let Some(cb) = immediate {
             cb();
         }
     }
 
     /// Schedules a buffer map without invoking any immediate callback under caller locks;
-    /// caller must hold `self.sync.submit_lock` and run any returned callback strictly outside it.
+    /// caller must hold the upgraded `Dx12SyncState::submit_lock` and run any returned callback
+    /// strictly outside it.
     pub(crate) fn schedule_map_deferred(
         &self,
         mode: types::MapMode,
@@ -376,62 +461,59 @@ impl Dx12Buffer {
         if !valid_usage {
             return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
         }
-        let already_done = match self.sync.fence.reached(&self.sync.device) {
+        let Ok(sync) = self.upgrade_sync() else {
+            return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
+        };
+        let already_done = match sync.fence.reached(&sync.device) {
             None => return Some(Box::new(move || callback(Err(types::BufferAsyncError)))),
             Some(done) => done >= submission,
         };
         let generation = self.map_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let effective_sub = if already_done { 0 } else { submission };
-        let effect = {
+        let mut awaiting = None;
+        let mut stale_cb = None;
+        let immediate: Option<Box<dyn FnOnce() + Send>> = {
             let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.step(BufferMapEvent::RequestMap {
+            match st.step(BufferMapEvent::RequestMap {
                 mode,
                 range,
                 submission: effective_sub,
                 generation,
-            })
-        };
-        match effect {
-            BufferMapEffect::CompleteOk => Some(Box::new(move || callback(Ok(())))),
-            BufferMapEffect::CompleteErr => Some(Box::new(move || callback(Err(types::BufferAsyncError)))),
-            BufferMapEffect::AwaitSubmission {
-                submission: sub,
-                generation: expected_gen,
-            } => {
-                let map_state = Arc::clone(&self.map_state);
-                let sync: Arc<Dx12SyncState> = Arc::clone(&self.sync);
-                sync.map_callbacks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(PendingMapCallback {
-                        submission: sub,
-                        callback: Box::new(move |res| {
-                            let ev = if res.is_ok() {
-                                BufferMapEvent::GpuComplete {
-                                    generation: expected_gen,
-                                }
-                            } else {
-                                BufferMapEvent::DeviceLost {
-                                    generation: expected_gen,
-                                }
-                            };
-                            let eff = map_state.lock().unwrap_or_else(|e| e.into_inner()).step(ev);
-                            match eff {
-                                BufferMapEffect::CompleteOk => callback(Ok(())),
-                                BufferMapEffect::CompleteErr => callback(Err(types::BufferAsyncError)),
-                                BufferMapEffect::IgnoreStale => {
-                                    // Superseded by `unmap()` / newer map request: notify caller
-                                    // cleanly with `Err` without altering the newer state!
-                                    callback(Err(types::BufferAsyncError));
-                                }
-                                BufferMapEffect::AwaitSubmission { .. } | BufferMapEffect::None => {}
-                            }
-                        }),
-                    });
-                None
+            }) {
+                BufferMapEffect::CompleteOk => Some(Box::new(move || callback(Ok(())))),
+                BufferMapEffect::CompleteErr => {
+                    Some(Box::new(move || callback(Err(types::BufferAsyncError))))
+                }
+                BufferMapEffect::AwaitSubmission {
+                    submission: sub,
+                    generation: expected_gen,
+                } => {
+                    stale_cb = self
+                        .pending_map_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace((expected_gen, Box::new(callback)));
+                    awaiting = Some((sub, expected_gen));
+                    None
+                }
+                BufferMapEffect::IgnoreStale | BufferMapEffect::None => None,
             }
-            BufferMapEffect::IgnoreStale | BufferMapEffect::None => None,
+        };
+        drop(stale_cb);
+        if let Some((sub, expected_gen)) = awaiting {
+            let map_state = Arc::clone(&self.map_state);
+            let pending_map_cb = Arc::clone(&self.pending_map_cb);
+            sync.map_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(PendingMapCallback {
+                    submission: sub,
+                    callback: Box::new(move |res| {
+                        complete_pending_map(&map_state, &pending_map_cb, expected_gen, res.is_ok());
+                    }),
+                });
         }
+        immediate
     }
 
     fn resolve_mapped_base_ptr(&self) -> Result<NonNull<u8>, types::MapRangeError> {
@@ -505,7 +587,7 @@ impl Dx12Buffer {
         range: Range<u64>,
     ) -> Result<Dx12BufferView<'_>, types::MapRangeError> {
         let (ptr, len, range) = self.acquire_read_mapping(range)?;
-        Ok(Dx12BufferView { _owner: self, ptr, len, range, leases: Arc::clone(&self.map_leases) })
+        Ok(Dx12BufferView { owner: self, ptr, len, range })
     }
 
     /// Acquires an RAII exclusive mutable view over `range`, rejecting overlap with any live view.
@@ -514,33 +596,76 @@ impl Dx12Buffer {
         range: Range<u64>,
     ) -> Result<Dx12BufferViewMut<'_>, types::MapRangeError> {
         let (ptr, len, range) = self.acquire_write_mapping(range)?;
-        Ok(Dx12BufferViewMut { _owner: self, ptr, len, range, leases: Arc::clone(&self.map_leases) })
+        Ok(Dx12BufferViewMut { owner: self, ptr, len, range })
     }
 
     /// Transitions the buffer back to [`BufferMapState::Unmapped`], rejecting the call if any
     /// [`Dx12BufferView`] or [`Dx12BufferViewMut`] guard is still alive, and enqueues any
     /// `DEFAULT`-heap `mapped_at_creation` staging slice for GPU copy on the next submit.
     pub fn unmap(&self) -> Result<(), Dx12Error> {
-        let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
-        let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
-        if !leases.is_empty() {
-            return Err(Dx12Error::InvalidArgument(
-                "cannot unmap buffer while mapped range views are still alive".into(),
-            ));
-        }
-        let _ = st.step(BufferMapEvent::Unmap);
-        let staged = self
-            .creation_staging
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(slice) = staged {
-            self.sync
-                .upload_ring
-                .enqueue_staged_buffer_slice(slice, self.clone(), 0, self.size());
+        let sync = self.upgrade_sync().ok();
+        let (cancelled, dropped_staged) = {
+            let _submit_guard =
+                sync.as_ref().map(|s| s.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
+            let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+            if !leases.is_empty() {
+                return Err(Dx12Error::InvalidArgument(
+                    "cannot unmap buffer while mapped range views are still alive".into(),
+                ));
+            }
+            let cancelled = cancel_pending_map(&mut st, &self.pending_map_cb, BufferMapEvent::Unmap);
+            let staged = self
+                .creation_staging
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let dropped_staged = if let Some(slice) = staged {
+                if *st == BufferMapState::Destroyed {
+                    Some(slice)
+                } else if let Some(s) = sync.as_ref() {
+                    let copy_len = slice.upload_ref.size;
+                    s.upload_ring.enqueue_staged_buffer_slice(slice, self.clone(), 0, copy_len);
+                    None
+                } else {
+                    Some(slice)
+                }
+            } else {
+                None
+            };
+            (cancelled, dropped_staged)
+        };
+        drop(dropped_staged);
+        drop(sync);
+        if let Some(cb) = cancelled {
+            cb(Err(types::BufferAsyncError));
         }
         Ok(())
+    }
+
+    /// Transitions the buffer to [`BufferMapState::Destroyed`], drops any unqueued
+    /// `mapped_at_creation` staging slice without enqueueing it to the upload ring (once no mapped
+    /// range views are live), and immediately cancels any pending map callback outside all locks.
+    pub(crate) fn destroy_buffer(&self) {
+        let sync = self.upgrade_sync().ok();
+        let (cancelled, staged) = {
+            let _submit_guard =
+                sync.as_ref().map(|s| s.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
+            let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+            let staged = leases
+                .is_empty()
+                .then(|| self.creation_staging.lock().unwrap_or_else(|e| e.into_inner()).take())
+                .flatten();
+            let cancelled =
+                cancel_pending_map(&mut st, &self.pending_map_cb, BufferMapEvent::Destroy);
+            (cancelled, staged)
+        };
+        drop(staged);
+        drop(sync);
+        if let Some(cb) = cancelled {
+            cb(Err(types::BufferAsyncError));
+        }
     }
 
     /// Owned counterpart of [`Self::get_mapped_range`] with no lifetime parameter.
@@ -549,13 +674,7 @@ impl Dx12Buffer {
         range: Range<u64>,
     ) -> Result<Dx12OwnedBufferView, types::MapRangeError> {
         let (ptr, len, range) = self.acquire_read_mapping(range)?;
-        Ok(Dx12OwnedBufferView {
-            _owner: self.clone(),
-            ptr,
-            len,
-            range,
-            leases: Arc::clone(&self.map_leases),
-        })
+        Ok(Dx12OwnedBufferView { owner: self.clone(), ptr, len, range })
     }
 
     /// Owned counterpart of [`Self::get_mapped_range_mut`] with no lifetime parameter.
@@ -564,13 +683,7 @@ impl Dx12Buffer {
         range: Range<u64>,
     ) -> Result<Dx12OwnedBufferViewMut, types::MapRangeError> {
         let (ptr, len, range) = self.acquire_write_mapping(range)?;
-        Ok(Dx12OwnedBufferViewMut {
-            _owner: self.clone(),
-            ptr,
-            len,
-            range,
-            leases: Arc::clone(&self.map_leases),
-        })
+        Ok(Dx12OwnedBufferViewMut { owner: self.clone(), ptr, len, range })
     }
 
     /// Returns the current [`BufferMapState`].
@@ -580,49 +693,5 @@ impl Dx12Buffer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn buffer_map_state_machine_enforces_generation_matching() {
-        let mut st = BufferMapState::Unmapped;
-        assert_eq!(
-            st.step(BufferMapEvent::RequestMap {
-                mode: types::MapMode::Read,
-                range: 0..64,
-                submission: 3,
-                generation: 1,
-            }),
-            BufferMapEffect::AwaitSubmission {
-                submission: 3,
-                generation: 1,
-            }
-        );
-        // Cancel first map, then start a second map (generation 2).
-        assert_eq!(st.step(BufferMapEvent::Unmap), BufferMapEffect::CompleteErr);
-        assert_eq!(
-            st.step(BufferMapEvent::RequestMap {
-                mode: types::MapMode::Read,
-                range: 0..64,
-                submission: 4,
-                generation: 2,
-            }),
-            BufferMapEffect::AwaitSubmission {
-                submission: 4,
-                generation: 2,
-            }
-        );
-        // Stale generation-1 completion MUST be ignored and leave generation-2 pending!
-        assert_eq!(
-            st.step(BufferMapEvent::GpuComplete { generation: 1 }),
-            BufferMapEffect::IgnoreStale
-        );
-        assert!(matches!(st, BufferMapState::PendingMap { generation: 2, .. }));
-        // Matching generation-2 completion transitions to Mapped.
-        assert_eq!(
-            st.step(BufferMapEvent::GpuComplete { generation: 2 }),
-            BufferMapEffect::CompleteOk
-        );
-        assert!(matches!(st, BufferMapState::Mapped { .. }));
-    }
-}
+#[path = "readback_tests.rs"]
+mod tests;

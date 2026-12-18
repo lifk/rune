@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use super::{Face, line_glyph_bytes};
+use rune_font::{FontRef, tags};
+
+use super::line_glyph_bytes;
 use crate::*;
 
 pub(in crate::atlas) fn first_line_in_band(layout: &BrokenParagraph, band_start: f32) -> usize {
@@ -70,7 +72,6 @@ pub fn certified_run_x_limits(
     extra_pad: f32,
     x_band: &Range<f32>,
 ) -> Option<(f32, f32)> {
-    use skrifa::raw::TableProvider;
     if !x_band.start.is_finite() || !x_band.end.is_finite() || !k.is_finite() || k <= 0.0 {
         return None;
     }
@@ -80,16 +81,16 @@ pub fn certified_run_x_limits(
     }
     let font = run.font();
     let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
-    if font_ref.colr().is_ok()
-        || font_ref.svg().is_ok()
-        || font_ref.cbdt().is_ok()
-        || font_ref.sbix().is_ok()
+    if font_ref.table_data(tags::COLR).is_some()
+        || font_ref.table_data(tags::SVG).is_some()
+        || font_ref.table_data(tags::CBDT).is_some()
+        || font_ref.table_data(tags::SBIX).is_some()
     {
         return None;
     }
     let head = font_ref.head().ok()?;
-    let upem = head.units_per_em();
-    let (x_min, x_max) = (head.x_min(), head.x_max());
+    let upem = head.units_per_em;
+    let (x_min, x_max) = (head.x_min, head.x_max);
     if upem == 0 || x_min > x_max || (x_min == 0 && x_max == 0) {
         return None;
     }
@@ -101,7 +102,7 @@ pub fn certified_run_x_limits(
     let x_min_px = f32::from(x_min) * scale;
     let x_max_px = f32::from(x_max) * scale;
     let skew_pad = if run.synthesis().skew().is_some() {
-        let y_ext = f32::from(head.y_min().unsigned_abs().max(head.y_max().unsigned_abs()));
+        let y_ext = f32::from(head.y_min.unsigned_abs().max(head.y_max.unsigned_abs()));
         y_ext * scale * f32::from(SYNTHETIC_OBLIQUE).to_radians().tan().abs()
     } else {
         0.0
@@ -234,7 +235,7 @@ impl TextSystem {
         out: &mut Vec<GlyphQuad>,
         offset: Option<&dyn Fn(&LineView<'_>, u32) -> [f32; 2]>,
     ) {
-        let glide = self.glide;
+        let glide = self.raster.glide;
         let end = line_range.end.min(layout.len());
         let start = line_range.start.min(end);
         if start >= end {
@@ -243,7 +244,7 @@ impl TextSystem {
         let x_band = x_band.filter(|xb| !xb.start.is_nan() && !xb.end.is_nan());
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
-        let need_bytes = bytes || offset.is_some() || !self.ink_spans.is_empty();
+        let need_bytes = bytes || offset.is_some() || !self.raster.ink_spans.is_empty();
         let mut cursor = 0usize;
         for li in start..end {
             let Some(line) = layout.get(li) else { break };
@@ -257,12 +258,12 @@ impl TextSystem {
                     gi += if need_bytes { glyph_run.glyphs().count() } else { 0 };
                     continue;
                 }
-                let face = Face::of(&glyph_run, &mut coords);
+                let face = super::face_of(&glyph_run, &mut coords);
                 let shift_x = glyph_run.mono_shift_px();
                 let baseline = (origin[1] + face.baseline * k).round();
                 let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
                 let x_limits = x_band.as_ref().and_then(|xb| {
-                    let fx_pad = match self.glyph_effect {
+                    let fx_pad = match self.raster.glyph_effect {
                         None => 0.0,
                         Some(GlyphEffect::Stroke { width_px }) => width_px.max(0.0) + 4.0,
                         Some(GlyphEffect::Shadow { stroke_px, blur_px }) => {
@@ -288,7 +289,7 @@ impl TextSystem {
                     (at, [glide[0] + dx, glide[1] + dy])
                 };
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                if self.glyph_effect.is_none() && platform {
+                if self.raster.glyph_effect.is_none() && platform {
                     let mut pre_glyphs = glyph_run.positioned_glyphs();
                     let mut pre_reqs: Vec<(u32, f32)> = Vec::new();
                     let mut index = 0usize;
@@ -326,19 +327,19 @@ impl TextSystem {
                     } else {
                         0
                     };
-                    let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
+                    let ink = if self.raster.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
                     let byte = if bytes { cluster_byte } else { 0 };
                     let gy = mark_y.next_y(&glyph_run, g);
                     let (at, motion) = position([px, baseline + gy * k], cluster_byte);
                     if offset.is_some() {
-                        self.glide = motion;
+                        self.raster.glide = motion;
                     }
                     self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
                 }
             }
             debug_assert!(!need_bytes || gi == table.len());
         }
-        self.glide = glide;
+        self.raster.glide = glide;
         self.cluster_scratch = table;
         self.coords_scratch = coords;
     }

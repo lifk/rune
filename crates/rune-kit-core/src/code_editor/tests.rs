@@ -826,7 +826,7 @@ fn code_editor_span_cache_shares_rc_str_with_syntax_cache_and_caches_over_max_so
 
         // Builtin highlighter skips caching plain/non-code tags in SPAN_CACHE, while unknown
         // code tags resolve through Lang::AUTO.
-        for lang in [None, Some(""), Some("plain"), Some("text"), Some("log")] {
+        for lang in [None, Some(""), Some("plain"), Some("text"), Some("logs")] {
             assert!(highlight::resolve_spans(None, None, lang, &theme, &src).is_empty());
         }
         assert_eq!(highlight::span_cache_stats().0, 0);
@@ -959,4 +959,31 @@ fn swar_count_newlines_matches_scalar_across_alignments_and_utf8() {
     }
     let big = "let x = 42;\n".repeat(4099);
     assert_eq!(super::view::count_newlines(big.as_bytes()), 4099);
+}
+
+#[test]
+fn code_editor_suppresses_smart_period_substitution() {
+    struct S { code: TextEdit }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col().padding(8.0).child(
+            CodeEditor::new(&s.code)
+                .label("Code")
+                .width(Some(320.0))
+                .rows(3)
+                .on_edit(|s: &mut S| &mut s.code)
+                .build(&k)
+                .key("ed"),
+        )
+    }
+    let mut code = TextEdit::new("let").with_substitutions(rune::TextSubstitutions::PROSE);
+    code.set_caret(3);
+    let mut rt = Runtime::new(S { code }, view, (400.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    focus_input(&mut rt);
+    rt.update(|s, _| s.code.set_caret(3));
+    rt.frame(0.0);
+    press(&mut rt, Key::Text(" ".into()));
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.code.text, "let  ");
 }

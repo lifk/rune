@@ -5,6 +5,7 @@
 //! entry point returns on one null check with zero allocations, zero extra GPU buffers, and zero
 //! frame-time cost.
 
+use rune_runtime_paint::paint_ext::PaintRetainedLatchCoreExt as _;
 use super::{
     Running,
     gpu::Draw,
@@ -129,7 +130,7 @@ impl Running {
             );
         if gpu_ready && let Draw::Gpu(side) = &mut self.draw {
             side.renderer
-                .stage_pose_op(&side.gpu.device, StagedPoseOp::PoseOnly(plan));
+                .stage_pose_op_if_latched(&side.gpu.device, StagedPoseOp::PoseOnly(plan));
             return (Some(plan.encoded_frame_id), true);
         }
         let reason = if matches!(&self.draw, Draw::Gpu(side) if side.gpu.is_lost()) {
@@ -238,7 +239,7 @@ impl Running {
             }
             return false;
         };
-        side.renderer.stage_pose_op(
+        side.renderer.stage_pose_op_if_latched(
             &side.gpu.device,
             StagedPoseOp::ArmAndDraw {
                 plan,

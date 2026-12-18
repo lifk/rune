@@ -14,8 +14,18 @@ pub mod deceleration {
 /// Where a fling released at `x` with velocity `v` (units/s) comes to rest under UIKit's
 /// per-millisecond deceleration `rate` (WWDC18 "Designing Fluid Interfaces"):
 /// `x + (v / 1000) · rate / (1 − rate)`.
+///
+/// Returns `0.0` when `x` is non-finite, and returns `x` when `v` is non-finite, `rate` is
+/// outside `(0, 1)` (or non-finite), or the projected offset overflows `f32`.
 pub fn project(x: f32, v: f32, rate: f32) -> f32 {
-    x + (v / 1000.0) * rate / (1.0 - rate)
+    if !x.is_finite() {
+        return 0.0;
+    }
+    if !v.is_finite() || !rate.is_finite() || rate <= 0.0 || rate >= 1.0 {
+        return x;
+    }
+    let projected = x + (v / 1000.0) * rate / (1.0 - rate);
+    if projected.is_finite() { projected } else { x }
 }
 
 /// iOS rubber-band: how far content moves when dragged `overshoot` points past its edge, in a
@@ -25,21 +35,52 @@ pub fn rubber_band(overshoot: f32, dimension: f32) -> f32 {
 }
 
 /// [`rubber_band`] with an explicit constant `c`. Odd in `overshoot`, so it works both ways.
+/// Returns `0.0` for invalid (non-finite or non-positive) `dimension`/`c` and `NaN` `overshoot`;
+/// returns `±dimension` for `±inf` `overshoot`.
 pub fn rubber_band_with(overshoot: f32, dimension: f32, c: f32) -> f32 {
-    if dimension <= 0.0 {
+    if !dimension.is_finite() || dimension <= 0.0 || !c.is_finite() || c <= 0.0 || overshoot.is_nan() {
         return 0.0;
     }
+    if overshoot.is_infinite() {
+        return dimension.copysign(overshoot);
+    }
     let x = overshoot.abs();
-    let y = (1.0 - 1.0 / (x * c / dimension + 1.0)) * dimension;
+    let xc = x * c;
+    let denom = xc / dimension + 1.0;
+    let y = if xc.is_finite() && denom.is_finite() {
+        (1.0 - 1.0 / denom) * dimension
+    } else {
+        let d = f64::from(dimension);
+        let ratio = (f64::from(x) * f64::from(c)) / d;
+        ((1.0 - 1.0 / (ratio + 1.0)) * d) as f32
+    };
     y.copysign(overshoot)
 }
 
 /// Maps a raw drag position into `[min, max]`, rubber-banding whatever lies outside.
+/// Swapped finite bounds are ordered, non-finite bounds leave their side unbounded, and non-finite
+/// `x` returns a finite bound fallback (or `0.0` when neither bound is finite).
 pub fn rubber_band_clamp(x: f32, min: f32, max: f32, dimension: f32) -> f32 {
-    if x < min {
-        min + rubber_band(x - min, dimension)
-    } else if x > max {
-        max + rubber_band(x - max, dimension)
+    let (lo, hi) = (
+        if min.is_finite() { min } else { f32::NEG_INFINITY },
+        if max.is_finite() { max } else { f32::INFINITY },
+    );
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    if !x.is_finite() {
+        return if x == f32::INFINITY {
+            if hi.is_finite() { hi } else if lo.is_finite() { lo } else { 0.0 }
+        } else if lo.is_finite() {
+            lo
+        } else if hi.is_finite() {
+            hi
+        } else {
+            0.0
+        };
+    }
+    if x < lo {
+        lo + rubber_band(x - lo, dimension)
+    } else if x > hi {
+        hi + rubber_band(x - hi, dimension)
     } else {
         x
     }
@@ -73,9 +114,15 @@ impl<T: Animatable> VelocityTracker<T> {
         VelocityTracker { t: [0.0; SAMPLES], x: [[0.0; 4]; SAMPLES], len: 0, head: 0, _t: core::marker::PhantomData }
     }
 
-    /// Records a position at event time `t` (seconds).
+    /// Records a position at event time `t` (seconds). Non-finite timestamps or values are ignored.
     pub fn add(&mut self, t: f64, value: T) {
+        if !t.is_finite() {
+            return;
+        }
         let l = lanes(&value);
+        if !l[..T::LANES].iter().all(|v| v.is_finite()) {
+            return;
+        }
         self.t[self.head] = t;
         self.x[self.head] = [l[0], l[1], l[2], l[3]];
         self.head = (self.head + 1) % SAMPLES;
@@ -99,7 +146,7 @@ impl<T: Animatable> VelocityTracker<T> {
             for k in 0..self.len {
                 let i = (newest + SAMPLES - k) % SAMPLES;
                 let t = self.t[i];
-                if t_new - t > Self::HORIZON || prev_t - t > Self::STOP_GAP {
+                if prev_t < t || t_new - t > Self::HORIZON || prev_t - t > Self::STOP_GAP {
                     break;
                 }
                 idx[n] = i;
@@ -122,7 +169,8 @@ impl<T: Animatable> VelocityTracker<T> {
                             .iter()
                             .map(|&i| (self.t[i] - t_new - mean_t) * (self.x[i][lane] as f64 - mean_x))
                             .sum();
-                        *o = (cov / var) as f32;
+                        let v = (cov / var) as f32;
+                        *o = if v.is_finite() { v } else { 0.0 };
                     }
                 }
             }

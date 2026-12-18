@@ -149,7 +149,7 @@ if [ "$run_features" -eq 1 ] || [ "$run_all" -eq 1 ]; then
   if [ "$(uname -s)" = "Linux" ]; then
     run_step "cargo check-linux-noop" cargo check-linux-noop
   fi
-  run_step "rune optional features" cargo check -p rune --features tooling,keys-overlay,frame-profile,native-file-dialog,baseline-taffy --tests
+  run_step "rune optional features" cargo check -p rune --features tooling,keys-overlay,frame-profile,native-file-dialog --tests
   run_step "rune-headless node-graph" cargo check -p rune-headless --features node-graph --tests
   run_step "rune-kit-core lean (no studio)" cargo check -p rune-kit-core --tests
   run_step "rune-theme-opencode lean (no studio)" cargo check -p rune-theme-opencode --lib
@@ -158,7 +158,8 @@ if [ "$run_features" -eq 1 ] || [ "$run_all" -eq 1 ]; then
     run_step "rune-kit-core feature $feat" cargo check -p rune-kit-core --no-default-features --features "$feat" --tests
   done
   run_step "rune-kit --all-features" cargo check -p rune-kit-core -p rune-kit --all-features --tests
-  run_step "no-default-features tests" cargo check --no-default-features -p rune -p rune-gpu -p rune-image -p rune-media -p rune-text -p rune-spell -p rune-headless -p rune-kit-core --tests
+  run_step "rune-el/rune desktop-shell lean" cargo check --no-default-features --features desktop-shell -p rune-el -p rune --lib
+  run_step "no-default-features tests" cargo check --no-default-features -p rune -p rune-gpu -p rune-image -p rune-media-surface -p rune-media-av -p rune-text -p rune-spell -p rune-headless -p rune-kit-core --tests
   run_step "rune-kit facade no-default-features" cargo check --no-default-features -p rune-kit --tests
 fi
 

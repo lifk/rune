@@ -1,10 +1,10 @@
 //! Pierre's Highlights, the code highlighter OpenCode's desktop app colours diffs, files and
 //! Markdown with (`@pierre/highlights`, Apache-2.0), as Rust.
 //!
-//! Highlights is a set of hand-written lexers, one per language (80 of them), shipped as one
-//! WebAssembly module. On native and non-browser targets, `build.rs` translates
-//! `vendor/highlights.wasm` to Rust at build time so the lexers run with no WebAssembly runtime.
-//! On browser `wasm32-unknown-unknown`, `build.rs` omits the generated Rust translation and
+//! Highlights is a set of hand-written lexers, one per language (190 bundled; 4 disabled), shipped as one
+//! WebAssembly module. On native and non-browser targets, `codegen/translate.rs` pre-translates
+//! `vendor/highlights.wasm` into `src/generated_highlights.rs.inc` so the lexers run with no WebAssembly runtime.
+//! On browser `wasm32-unknown-unknown`, `src/generated_highlights.rs.inc` is excluded and the crate
 //! fetches `highlights.wasm` on demand via the browser's native `WebAssembly` engine (delegating
 //! to [`Lang::AUTO`] until ready), producing the exact same tokens while keeping the main web
 //! bundle small.
@@ -41,6 +41,8 @@ mod bridge;
 mod env;
 mod langs;
 mod rt;
+#[cfg(test)]
+mod rt_cursor_tests;
 mod session;
 #[cfg(test)]
 mod session_tests;
@@ -76,7 +78,7 @@ pub use web_state::web_ready_generation;
 pub(crate) use wasm_host::Wasm;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-include!(concat!(env!("OUT_DIR"), "/highlights.rs"));
+include!("generated_highlights.rs.inc");
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -89,6 +91,44 @@ pub struct Lang(u8);
 
 const AUTO_ID: u8 = u8::MAX;
 
+/// Language IDs disabled because their upstream lexer never returns on some inputs: `asciidoc`
+/// (`9`) and `rst` (`143`) on lines starting with VT (`\x0b`) or FF (`\x0c`), `imba` (`80`) on
+/// `<[----`, and `marko` (`105`) on `<a ==` followed by FF.
+pub(crate) const DISABLED_LANG_IDS: [u8; 4] = [9, 80, 105, 143];
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = {
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[0] as usize].as_bytes(), b"asciidoc"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[1] as usize].as_bytes(), b"imba"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[2] as usize].as_bytes(), b"marko"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[3] as usize].as_bytes(), b"rst"));
+};
+
+#[inline]
+pub(crate) const fn is_disabled_lang_id(id: u8) -> bool {
+    let mut i = 0;
+    while i < DISABLED_LANG_IDS.len() {
+        if DISABLED_LANG_IDS[i] == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 impl Lang {
     /// Text without a lexer: no tokens.
     pub const PLAIN: Lang = Lang(0);
@@ -97,9 +137,24 @@ impl Lang {
 
     /// The language `name` names, ignoring ASCII case: Highlights' names and aliases (`ts`,
     /// `typescript`, `c++`, `dockerfile`, `text`), as its `isSupportedLanguage` accepts them.
+    #[inline]
+    pub(crate) const fn is_disabled(self) -> bool {
+        is_disabled_lang_id(self.0)
+    }
+
+    #[inline]
+    pub(crate) const fn normalize(self) -> Self {
+        if self.is_disabled() { Self::PLAIN } else { self }
+    }
+
     pub fn from_name(name: &str) -> Option<Lang> {
         let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
-        langs::ALIASES.binary_search_by(|(k, _)| k.bytes().cmp(lower())).ok().map(|i| Lang(langs::ALIASES[i].1))
+        langs::ALIASES
+            .binary_search_by(|(k, _)| k.bytes().cmp(lower()))
+            .ok()
+            .map(|i| langs::ALIASES[i].1)
+            .filter(|&id| !is_disabled_lang_id(id))
+            .map(Lang)
     }
 
     /// Resolves a code language tag or alias, ignoring ASCII case and surrounding ASCII
@@ -110,14 +165,11 @@ impl Lang {
     /// `prisma`, `cue`, `nu`, `v`, `kdl`, `ron`, `wit`, `capnp`, ...).
     pub fn from_name_or_auto(name: &str) -> Lang {
         let name = name.trim_ascii();
-        if name.is_empty() {
+        if name.is_empty() || auto::is_plain_tag(name) {
             return Self::PLAIN;
         }
         if let Some(lang) = Self::from_name(name) {
             return lang;
-        }
-        if auto::is_plain_tag(name) {
-            return Self::PLAIN;
         }
         Self::AUTO
     }
@@ -133,12 +185,15 @@ impl Lang {
 
     /// Every language with a lexer, in Highlights' order.
     pub fn all() -> impl Iterator<Item = Lang> {
-        (1..langs::NAMES.len() as u8).map(Lang)
+        (1..langs::NAMES.len() as u8).filter(|&id| !is_disabled_lang_id(id)).map(Lang)
     }
 
     /// Every name and alias of a language with a lexer, with its language.
     pub fn aliases() -> impl Iterator<Item = (&'static str, Lang)> {
-        langs::ALIASES.iter().filter(|(_, l)| *l != 0).map(|&(k, l)| (k, Lang(l)))
+        langs::ALIASES
+            .iter()
+            .filter(|(_, l)| *l != 0 && !is_disabled_lang_id(*l))
+            .map(|&(k, l)| (k, Lang(l)))
     }
 }
 
@@ -182,8 +237,10 @@ pub struct Highlighter {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const KEEP_PAGES: usize = 32;
 
-/// Where the source starts in the module's memory, and the room it needs after its end.
-pub(crate) const INPUT: usize = PAGE;
+/// Where the source starts in the module's memory (`inputPtr` global in `@pierre/highlights`
+/// 0.7.0), and the room it needs after its end.
+#[cfg(test)]
+pub(crate) const INPUT: usize = 86_016;
 pub(crate) const SLACK: usize = 96;
 
 /// Output mode 3: (UTF-16 end, token type) records per run, `u32::MAX` types marking where
@@ -219,9 +276,10 @@ impl Highlighter {
     /// Like [`Self::highlight`], also returning `true` when the tokens are provisional: either a
     /// temporary [`Lang::AUTO`] fallback on browser `wasm32` while `highlights.wasm` is downloading
     /// or an off-thread Web Worker job is still in flight, or an empty result after a Wasm lexer
-    /// trap (so host caches never permanently pin provisional or faulted results as settled).
+    /// trap (so host caches never permanently pin provisional or faulted results as settled). A
+    /// lexer that runs out of fuel (see `rt::fuel_budget`) returns no tokens, settled.
     pub fn highlight_checked(&mut self, lang: Lang, src: &str) -> (Vec<(Range<usize>, Token)>, bool) {
-        if lang == Lang::PLAIN || src.is_empty() {
+        if lang == Lang::PLAIN || lang.is_disabled() || src.is_empty() {
             return (Vec::new(), false);
         }
         if lang == Lang::AUTO {
@@ -249,20 +307,23 @@ impl Highlighter {
                 let records = wasm.highlight_records(lang, src);
                 push_runs_bytes(&mut out, src, records);
             }));
+            let out_of_fuel = result.is_err() && wasm.out_of_fuel();
             drop(wasm);
             return match result {
                 Ok(()) => (out, false),
-                Err(_) => (Vec::new(), true),
+                // Out of fuel is settled: retrying would only spend the budget again.
+                Err(_) => (Vec::new(), !out_of_fuel),
             };
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            let wasm = self.wasm.get_or_insert_with(Wasm::new);
+            let wasm = self.wasm.get_or_insert_with(Wasm::new_patched);
             let mut out = Vec::new();
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let records = wasm.highlight_records(lang, src);
                 push_runs_bytes(&mut out, src, records);
             }));
+            let out_of_fuel = result.is_err() && wasm.out_of_fuel();
             if self.wasm.as_ref().is_some_and(|w| w.memory_bytes() > KEEP_PAGES * PAGE) {
                 self.wasm = None;
             }
@@ -270,9 +331,11 @@ impl Highlighter {
                 Ok(()) => (out, false),
                 // A trap is a bug in the lexers; the code draws plain rather than taking the app
                 // down, and marks the result provisional so host caches never pin empty highlights.
+                // A lexer that ran out of fuel (never returns on this input) is settled plain:
+                // retrying would only spend the whole budget again.
                 Err(_) => {
                     self.wasm = None;
-                    (Vec::new(), true)
+                    (Vec::new(), !out_of_fuel)
                 }
             }
         }
@@ -282,6 +345,27 @@ impl Highlighter {
 impl Default for Highlighter {
     fn default() -> Highlighter {
         Highlighter::new()
+    }
+}
+
+fn push_non_eol_runs(
+    out: &mut Vec<(Range<usize>, Token)>,
+    src: &str,
+    range: Range<usize>,
+    token: Token,
+) {
+    let mut seg_start = range.start;
+    for (rel, &b) in src.as_bytes()[range.clone()].iter().enumerate() {
+        if b == b'\n' || b == b'\r' {
+            let pos = range.start + rel;
+            if pos > seg_start {
+                out.push((seg_start..pos, token));
+            }
+            seg_start = pos + 1;
+        }
+    }
+    if range.end > seg_start {
+        out.push((seg_start..range.end, token));
     }
 }
 
@@ -295,13 +379,13 @@ pub(crate) fn push_runs_bytes(out: &mut Vec<(Range<usize>, Token)>, src: &str, r
         for pair in record_bytes.as_chunks::<8>().0 {
             let end_u16 = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
             let ty = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
-            let end = end_u16.min(len);
+            let end = end_u16.min(len).max(start);
             if ty == u32::MAX {
                 start = end;
                 continue;
             }
             if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-                out.push((start..end, Token(ty as u8)));
+                push_non_eol_runs(out, src, start..end, Token(ty as u8));
             }
             start = end;
         }
@@ -311,19 +395,19 @@ pub(crate) fn push_runs_bytes(out: &mut Vec<(Range<usize>, Token)>, src: &str, r
     for pair in record_bytes.as_chunks::<8>().0 {
         let end_u16 = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
         let ty = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
+        let end = cursor.byte_at(end_u16).max(start);
         if ty == u32::MAX {
-            start = cursor.byte_at(end_u16);
+            start = end;
             continue;
         }
-        let end = cursor.byte_at(end_u16);
         if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-            out.push((start..end, Token(ty as u8)));
+            push_non_eol_runs(out, src, start..end, Token(ty as u8));
         }
         start = end;
     }
 }
 
-/// Walks `src` forward, turning UTF-16 offsets into byte offsets.
+/// Walks `src` monotonically forward, turning UTF-16 offsets into byte offsets.
 struct Utf16Cursor<'a> {
     src: &'a str,
     byte: usize,
@@ -332,15 +416,15 @@ struct Utf16Cursor<'a> {
 
 impl Utf16Cursor<'_> {
     fn byte_at(&mut self, unit: usize) -> usize {
-        if unit < self.unit {
-            *self = Utf16Cursor { src: self.src, byte: 0, unit: 0 };
+        if unit <= self.unit {
+            return self.byte;
         }
         for c in self.src[self.byte..].chars() {
+            self.unit += c.len_utf16();
+            self.byte += c.len_utf8();
             if self.unit >= unit {
                 break;
             }
-            self.unit += c.len_utf16();
-            self.byte += c.len_utf8();
         }
         self.byte
     }

@@ -4,7 +4,7 @@
 //! go by the text's order; Up and Down keep the column they started in.
 
 use rune_core::Affinity;
-use rune_text::BrokenParagraph;
+use rune_text_types::{BoundingBox, EditFlow, EditFlowRef, EditParagraph, EditPiece, Flow};
 
 
 use super::{TextEdit, next_char, prev_char};
@@ -59,7 +59,7 @@ pub(crate) fn take_line_runs_stats() -> (usize, usize) {
 
 /// A word back and forward in the text's order, as Chromium steps on each platform: words by
 /// Unicode's word boundaries with the platform's dictionaries (`日本語` is one word) and
-/// Chromium's tailoring (`rune_text::segmenter::word_ends`: `foo.bar` is `foo`, `.`, `bar`), a run
+/// Chromium's tailoring (`rune_text_types::segmenter::word_ends`: `foo.bar` is `foo`, `.`, `bar`), a run
 /// of punctuation is a stop of its own (`src/util/format.ts` stops at `src`, `/`, `util`, `/`,
 /// `format`, `.` and `ts`), and spaces are stepped over. A word back goes to the start of the
 /// word or punctuation before the caret. A word forward goes to its end on macOS; elsewhere past
@@ -69,33 +69,55 @@ fn line_start_in(s: &str, j: usize) -> usize {
     s[..j].rfind('\n').map_or(0, |k| k + 1)
 }
 
-/// Cached word-run segmentation for the active `\n`-bounded line so multi-step word motion
-/// segments each visited line at most once.
+/// Cached word-run segmentation for a safe window inside the active `\n`-bounded line so
+/// multi-step word motion reuses nearby runs without segmenting an entire long paragraph.
 struct CachedLine {
+    line_start: usize,
+    line_end: usize,
     start: usize,
     end: usize,
     runs: Vec<(usize, usize, Run)>,
 }
 
-fn ensure_cached_line<'a>(s: &str, j: usize, cache: &'a mut Option<CachedLine>) -> &'a CachedLine {
-    let reuse = cache.as_ref().is_some_and(|c| c.start <= j && j <= c.end);
+fn ensure_cached_line<'a>(
+    s: &str,
+    j: usize,
+    backward: bool,
+    half: usize,
+    cache: &'a mut Option<CachedLine>,
+) -> &'a CachedLine {
+    let reuse = cache.as_ref().is_some_and(|c| {
+        c.start <= j
+            && j <= c.end
+            && if backward {
+                c.start < j || c.start == c.line_start
+            } else {
+                j < c.end || c.end == c.line_end
+            }
+    });
     if !reuse {
-        let start = line_start_in(s, j);
-        let end = s[j..].find('\n').map_or(s.len(), |k| j + k);
-        *cache = Some(CachedLine { start, end, runs: runs(&s[start..end]) });
+        let (line_start, line_end) = match cache.as_ref() {
+            Some(c) if c.line_start <= j && j <= c.line_end => (c.line_start, c.line_end),
+            _ => (line_start_in(s, j), super::input::str_line_edge(s, j, true)),
+        };
+        let (rel_start, rel_end) =
+            rune_text_types::segmenter::word_window(&s[line_start..line_end], j - line_start, half);
+        let start = line_start + rel_start;
+        let end = line_start + rel_end;
+        *cache = Some(CachedLine { line_start, line_end, start, end, runs: runs(&s[start..end]) });
     }
     cache.as_ref().expect("cached line populated")
 }
 
 /// The run ending at byte `j` in `s` (a line break is a run of its own): its start, and what it is.
-fn run_before_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
+fn run_before_in(s: &str, j: usize, half: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
     if j == 0 {
         return None;
     }
     if s.as_bytes()[j - 1] == b'\n' {
         return Some((prev_char(s, j), Run::Break));
     }
-    let c = ensure_cached_line(s, j, cache);
+    let c = ensure_cached_line(s, j, true, half, cache);
     let rel = j - c.start;
     let idx = c.runs.partition_point(|r| r.1 < rel);
     c.runs
@@ -105,14 +127,15 @@ fn run_before_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(u
 }
 
 /// The run starting at or holding byte `j` in `s`: its end, and what it is.
-fn run_after_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
-    if j >= s.len() {
+fn run_after_in(s: &str, j: usize, half: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
+    let b = s.as_bytes();
+    if j >= b.len() {
         return None;
     }
-    if s.as_bytes()[j] == b'\n' {
+    if b[j] == b'\n' || (b[j] == b'\r' && b.get(j + 1) == Some(&b'\n')) {
         return Some((next_char(s, j), Run::Break));
     }
-    let c = ensure_cached_line(s, j, cache);
+    let c = ensure_cached_line(s, j, false, half, cache);
     let rel = j - c.start;
     let idx = c.runs.partition_point(|r| r.1 <= rel);
     c.runs
@@ -121,36 +144,62 @@ fn run_after_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(us
         .map(|r| (c.start + r.1, r.2))
 }
 
+#[inline]
+fn clamp_pill(s: &str, (pa, pb): (usize, usize)) -> Option<(usize, usize)> {
+    let len = s.len();
+    let a = s.floor_char_boundary(pa.min(len));
+    let b = s.floor_char_boundary(pb.min(len));
+    (a < b).then_some((a, b))
+}
+
 /// One word back from byte `i` in `s`, treating each byte range in `pills` as an atomic word.
 /// Shared by `TextEdit` and selectable-text caret browsing.
 #[doc(hidden)]
 pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
-    let pill_before = |at: usize| pills.iter().find(|&&(a, b)| a < at && at <= b).map(|&(a, _)| a);
+    prev_word_in_with_half(s, i, pills, rune_text_types::segmenter::WORD_WINDOW_HALF)
+}
+
+pub(super) fn prev_word_in_with_half(s: &str, i: usize, pills: &[(usize, usize)], half: usize) -> usize {
+    let pill_before = |at: usize| {
+        pills.iter().find_map(|&p| {
+            let (a, b) = clamp_pill(s, p)?;
+            (a < at && at <= b).then_some(a)
+        })
+    };
+    let bytes = s.as_bytes();
+    let snap_back = |at: usize| super::input::snap_mid_crlf(bytes, at);
     let mut cache: Option<CachedLine> = None;
-    let mut j = i.min(s.len());
-    loop {
+    let mut j = snap_back(s.floor_char_boundary(i.min(s.len())));
+    let out = loop {
         if let Some(start) = pill_before(j) {
-            return start;
+            break start;
         }
-        let Some((start, run)) = run_before_in(s, j, &mut cache) else { return 0 };
+        let Some((start, run)) = run_before_in(s, j, half, &mut cache) else { break 0 };
         match run {
             // Spaces back to the line's start stop there, as Chromium's caret does.
-            Run::Space if start > 0 && s.as_bytes()[start - 1] == b'\n' => return start,
+            Run::Space if start > 0 && bytes[start - 1] == b'\n' => break start,
             Run::Space | Run::Break => {
                 // A pill is one word: stepping back over the spaces before it stops at its
                 // end, and the step after that takes the pill whole.
                 if pill_before(start).is_some() {
-                    return start;
+                    break start;
                 }
                 j = start;
             }
             Run::Word | Run::Punct => {
                 // A word runs back to a pill's end at most.
-                let pill_end = pills.iter().filter(|&&(_, b)| start < b && b < j).map(|&(_, b)| b).max();
-                return pill_end.unwrap_or(start);
+                let pill_end = pills
+                    .iter()
+                    .filter_map(|&p| {
+                        let (_, b) = clamp_pill(s, p)?;
+                        (start < b && b < j).then_some(b)
+                    })
+                    .max();
+                break pill_end.unwrap_or(start);
             }
         }
-    }
+    };
+    snap_back(out)
 }
 
 /// One word forward from byte `i` in `s`, treating each byte range in `pills` as an atomic word.
@@ -163,41 +212,67 @@ pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
 /// [`next_word_in`] evaluated under `platform`'s word-landing conventions.
 #[doc(hidden)]
 pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: super::KeyPlatform) -> usize {
-    let pill_after = |at: usize| pills.iter().find(|&&(a, b)| a <= at && at < b).map(|&(_, b)| b);
-    let clip_to_pill_start = |from: usize, end: usize| {
-        pills.iter().filter(|&&(a, _)| from < a && a < end).map(|&(a, _)| a).min().unwrap_or(end)
+    next_word_in_on_with_half(s, i, pills, platform, rune_text_types::segmenter::WORD_WINDOW_HALF)
+}
+
+pub(super) fn next_word_in_on_with_half(
+    s: &str,
+    i: usize,
+    pills: &[(usize, usize)],
+    platform: super::KeyPlatform,
+    half: usize,
+) -> usize {
+    let pill_after = |at: usize| {
+        pills.iter().find_map(|&p| {
+            let (a, b) = clamp_pill(s, p)?;
+            (a <= at && at < b).then_some(b)
+        })
     };
+    let clip_to_pill_start = |from: usize, end: usize| {
+        pills
+            .iter()
+            .filter_map(|&p| {
+                let (a, _) = clamp_pill(s, p)?;
+                (from < a && a < end).then_some(a)
+            })
+            .min()
+            .unwrap_or(end)
+    };
+    let bytes = s.as_bytes();
+    let snap_fwd = |at: usize| if super::input::snap_mid_crlf(bytes, at) < at { at + 1 } else { at };
     let len = s.len();
     let mut cache: Option<CachedLine> = None;
-    let mut j = i.min(len);
-    if !platform.mac() {
+    let mut j = s.floor_char_boundary(i.min(len));
+    let out = if !platform.mac() {
         match pill_after(j) {
             Some(end) => j = end,
-            None => match run_after_in(s, j, &mut cache) {
+            None => match run_after_in(s, j, half, &mut cache) {
                 Some((end, Run::Word | Run::Punct)) => j = clip_to_pill_start(j, end),
                 // From spaces (or a line's end), the next word's start (or the next line's).
-                Some((end, Run::Space | Run::Break)) => return end,
+                Some((end, Run::Space | Run::Break)) => return snap_fwd(end),
                 None => return len,
             },
         }
         // Past the spaces after it when a word or pill follows on the line.
-        if let Some((end, Run::Space)) = run_after_in(s, j, &mut cache)
-            && (pill_after(end).is_some() || matches!(run_after_in(s, end, &mut cache), Some((_, Run::Word | Run::Punct))))
+        if let Some((end, Run::Space)) = run_after_in(s, j, half, &mut cache)
+            && (pill_after(end).is_some() || matches!(run_after_in(s, end, half, &mut cache), Some((_, Run::Word | Run::Punct))))
         {
             j = end;
         }
-        return j;
-    }
-    loop {
-        if let Some(end) = pill_after(j) {
-            return end;
+        j
+    } else {
+        loop {
+            if let Some(end) = pill_after(j) {
+                break end;
+            }
+            let Some((end, run)) = run_after_in(s, j, half, &mut cache) else { break len };
+            match run {
+                Run::Space | Run::Break => j = end,
+                Run::Word | Run::Punct => break clip_to_pill_start(j, end),
+            }
         }
-        let Some((end, run)) = run_after_in(s, j, &mut cache) else { return len };
-        match run {
-            Run::Space | Run::Break => j = end,
-            Run::Word | Run::Punct => return clip_to_pill_start(j, end),
-        }
-    }
+    };
+    snap_fwd(out)
 }
 
 impl TextEdit {
@@ -281,7 +356,7 @@ fn push_segmented_chunk(chunk: &str, base: usize, out: &mut Vec<(usize, usize, R
     }
     record_segmented_bytes(chunk.len());
     let mut start = 0;
-    for end in rune_text::segmenter::word_ends(chunk) {
+    for end in rune_text_types::segmenter::word_ends(chunk) {
         let seg = &chunk[start..end];
         let run = if seg.chars().all(char::is_whitespace) {
             Run::Space
@@ -345,12 +420,47 @@ pub(super) enum CaretMotion {
 }
 
 impl CaretMotion {
-    pub(super) fn of(layout: &BrokenParagraph, hidden: bool) -> CaretMotion {
+    pub(super) fn of(layout: &dyn EditParagraph, hidden: bool) -> CaretMotion {
         if hidden {
             return CaretMotion::Logical;
         }
-        let bidi = layout.is_rtl() || layout.shaped().runs.iter().any(|r| r.bidi_level.is_rtl());
+        let bidi = layout.is_rtl() || layout.has_rtl_runs();
         if bidi { CaretMotion::Visual } else { CaretMotion::Logical }
+    }
+}
+
+/// Single-paragraph adapter matching `TextFlow::Single` over an erased [`EditParagraph`].
+pub(crate) struct SingleFlow<'a>(pub(crate) &'a dyn EditParagraph);
+
+impl EditFlow for SingleFlow<'_> {
+    #[inline]
+    fn is_custom(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn piece_at(&self, _at: usize) -> Option<EditPiece<'_>> {
+        Some(EditPiece::whole(self.0, Flow::of_layout(self.0)))
+    }
+
+    #[inline]
+    fn caret(&self, at: usize, side: Affinity, size: f32) -> BoundingBox {
+        self.0.caret(at, side, size)
+    }
+
+    #[inline]
+    fn line_edge(&self, at: usize, end: bool) -> usize {
+        self.0.line_edge_with_affinity(at, Affinity::Downstream, end).0
+    }
+
+    #[inline]
+    fn line_edge_with_affinity(&self, at: usize, side: Affinity, end: bool) -> (usize, Affinity) {
+        self.0.line_edge_with_affinity(at, side, end)
+    }
+
+    #[inline]
+    fn move_line(&self, at: usize, down: bool, goal: Option<f32>) -> Option<(usize, f32)> {
+        self.0.move_line(at, down, goal)
     }
 }
 
@@ -474,15 +584,16 @@ pub fn classify_caret_key_on(ev: &super::KeyEvent, platform: super::KeyPlatform,
 /// Arabic line goes to its logical end), else the end the arrow steps toward in the focus's
 /// paragraph direction. Shared by `TextEdit::collapse_to` and caret browsing.
 #[doc(hidden)]
-pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize, focus: usize, right: bool) -> usize {
+pub fn collapse_edge(layout: Option<EditFlowRef<'_>>, a: usize, b: usize, focus: usize, right: bool) -> usize {
     let Some(l) = layout else { return if right { b } else { a } };
     let (ca, cb) = (l.caret(a, Affinity::Downstream, 0.0), l.caret(b, Affinity::Upstream, 0.0));
     if (ca.y0 - cb.y0).abs() < 1.0 {
         return if (ca.x0 <= cb.x0) != right { a } else { b };
     }
-    let is_ltr = match l {
-        rune_text::TextFlow::Custom(_) => true,
-        _ => l.piece_at(focus).flow == rune_text::Flow::Ltr,
+    let is_ltr = if l.is_custom() {
+        true
+    } else {
+        l.piece_at(focus).is_none_or(|p| p.flow == Flow::Ltr)
     };
     let forward = right == is_ltr;
     if forward { b } else { a }
@@ -493,11 +604,11 @@ pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize
 /// paragraph of only left-to-right runs, or a `hidden` secret). A pill's isolate marks are
 /// stops of their own that leave the caret on the same byte, so it steps on past them.
 #[doc(hidden)]
-pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow: Arrow, hidden: bool) -> Option<(Landing, rune_text::Flow)> {
-    if matches!(text, rune_text::TextFlow::Custom(_)) {
+pub fn visual_in(text: EditFlowRef<'_>, at: usize, side: Affinity, arrow: Arrow, hidden: bool) -> Option<(Landing, Flow)> {
+    if text.is_custom() {
         return None;
     }
-    let p = text.piece_at(at);
+    let p = text.piece_at(at)?;
     if CaretMotion::of(p.layout, hidden) == CaretMotion::Logical {
         return None;
     }
@@ -509,7 +620,7 @@ pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow
     };
     let (mut from, mut side) = (p.shaped(at), side);
     for _ in 0..4 {
-        match rune_text::visual_step(p.layout, from, side, right, word) {
+        match p.layout.visual_step(from, side, right, word) {
             Some((j, s)) if p.content(j) == at && j != from => (from, side) = (j, s),
             Some((j, s)) => return Some((Landing::At(p.content(j), s), p.flow)),
             None => return Some((Landing::Edge, p.flow)),
@@ -522,12 +633,12 @@ pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow
 /// of it) is a space the text runs on into that way: in a left-to-right run to the right, in a
 /// right-to-left run to the left. A word forward goes on past it off macOS.
 #[doc(hidden)]
-pub fn space_ahead(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, right: bool) -> bool {
-    if matches!(text, rune_text::TextFlow::Custom(_)) {
+pub fn space_ahead(text: EditFlowRef<'_>, at: usize, side: Affinity, right: bool) -> bool {
+    if text.is_custom() {
         return false;
     }
-    let p = text.piece_at(at);
-    rune_text::space_ahead(p.layout, p.shaped(at), side, right)
+    let Some(p) = text.piece_at(at) else { return false };
+    p.layout.space_ahead(p.shaped(at), side, right)
 }
 
 #[cfg(test)]

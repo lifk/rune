@@ -1,3 +1,7 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::ScrollSpec;
 use crate::render::Instance;
 use crate::{Color, Cx, El, Env, Link, LinkPaint, Runtime, col, el, row, text};
@@ -188,7 +192,7 @@ fn steady_state_paint_keep_with_sticky_clips_and_hover_matches_fresh_paint() {
         rt.update(|_, tx| tx.scroll_to_y("list", 40.0));
     }
     copy.frame(DT);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(DT);
 
     // Sweep hover across multiple cards so PaintKeep copies untouched sibling subtrees with
@@ -198,7 +202,7 @@ fn steady_state_paint_keep_with_sticky_clips_and_hover_matches_fresh_paint() {
         copy.pointer_move(80.0, y);
         fresh.pointer_move(80.0, y);
         copy.frame(DT);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(DT);
         assert_eq!(copy.paint_keep_mismatches(), 0, "step={step}: zero PaintKeep mismatches");
         assert!(copy.paint_keep_last_kept() >= 40, "step={step}: untouched cards must keep-copy");
@@ -319,12 +323,12 @@ fn settled_post_hover_quiet_frame_skips_build_while_hover_change_repaints() {
         "entering hover button must repaint immediately"
     );
     for _ in 0..120 {
-        if !rt.frame(DT) && rt.core().paint.fast.idle_stamp.is_some() {
+        if !rt.frame(DT) && rt.core().paint.fast.or_init().idle_stamp.is_some() {
             break;
         }
     }
     assert!(
-        rt.core().paint.fast.idle_stamp.is_some(),
+        rt.core().paint.fast.or_init().idle_stamp.is_some(),
         "settled post-hover frame must arm idle_stamp"
     );
 
@@ -356,11 +360,11 @@ fn settled_post_hover_quiet_frame_skips_build_while_hover_change_repaints() {
         "leaving hover button must repaint immediately"
     );
     for _ in 0..120 {
-        if !rt.frame(DT) && rt.core().paint.fast.idle_stamp.is_some() {
+        if !rt.frame(DT) && rt.core().paint.fast.or_init().idle_stamp.is_some() {
             break;
         }
     }
-    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some());
     let paints_left = rt.core().paint_count();
     let skips_left = rt.core().idle_skip_counts().0;
     rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Hold;

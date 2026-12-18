@@ -1,6 +1,6 @@
 //! Cross-platform D-Bus v1 wire codec, alignment, nesting depth, message framing, and match rule tests.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{
     DbusDecode, DbusEncode, Decoder, EncodeBody, EncodedBody, Encoder, Error, MatchRule, Message,
@@ -334,4 +334,474 @@ fn new_decoder(bytes: &[u8], big_endian: bool) -> Decoder<'_> {
     {
         Decoder::new(bytes, big_endian)
     }
+}
+
+fn parse_wire(bytes: &[u8]) -> crate::Result<Message> {
+    #[cfg(unix)]
+    {
+        Message::from_wire(bytes, Vec::new(), false)
+    }
+    #[cfg(not(unix))]
+    {
+        Message::from_wire(bytes, false)
+    }
+}
+
+#[test]
+fn frame_header_rejects_oversized_fields_nonzero_padding_overrun_trailing_and_fd_mismatch() {
+    for bad_fields_len in [64u32 * 1024 * 1024 + 1, u32::MAX] {
+        let mut prefix = [0u8; 16];
+        prefix[0] = b'l';
+        prefix[1] = MessageType::Signal as u8;
+        prefix[3] = 1;
+        prefix[8..12].copy_from_slice(&1u32.to_le_bytes());
+        prefix[12..16].copy_from_slice(&bad_fields_len.to_le_bytes());
+        assert!(matches!(Message::parse_frame_lengths(&prefix), Err(Error::Protocol(_))));
+    }
+
+    // Minimal 32-byte little-endian frame with one PATH="/p" field (11 bytes, 5 NUL pad bytes).
+    let build_frame = |fields_len: u32, pad_byte: u8| -> Vec<u8> {
+        let mut hdr = Encoder::new();
+        hdr.write_u8(b'l');
+        hdr.write_u8(MessageType::Signal as u8);
+        hdr.write_u8(0);
+        hdr.write_u8(1);
+        hdr.write_u32(0);
+        hdr.write_u32(1);
+        hdr.write_u32(fields_len);
+        hdr.write_struct(|e| {
+            e.write_u8(1);
+            e.write_variant(&Signature::from_static("o"), |e| {
+                e.write_object_path(&ObjectPath::from_static("/p"))
+            })
+        })
+        .unwrap();
+        let fields_end = hdr.len();
+        assert_eq!(fields_end, 27);
+        hdr.align(8);
+        let mut raw = hdr.into_bytes();
+        raw[fields_end] = pad_byte;
+        raw
+    };
+
+    let valid = build_frame(11, 0);
+    assert!(parse_wire(&valid).is_ok());
+    assert!(matches!(parse_wire(&build_frame(11, 0x01)), Err(Error::Protocol(_))));
+    assert!(matches!(parse_wire(&build_frame(10, 0)), Err(Error::Protocol(_))));
+
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    assert!(matches!(parse_wire(&trailing), Err(Error::Protocol(_))));
+
+    let mut fd_hdr = Encoder::new();
+    fd_hdr.write_u8(b'l');
+    fd_hdr.write_u8(MessageType::Signal as u8);
+    fd_hdr.write_u8(0);
+    fd_hdr.write_u8(1);
+    fd_hdr.write_u32(0);
+    fd_hdr.write_u32(2);
+    fd_hdr
+        .write_array(8, |e| {
+            e.write_struct(|e| {
+                e.write_u8(9);
+                e.write_variant(&Signature::from_static("u"), |e| {
+                    e.write_u32(1);
+                    Ok(())
+                })
+            })
+        })
+        .unwrap();
+    fd_hdr.align(8);
+    assert!(matches!(parse_wire(&fd_hdr.into_bytes()), Err(Error::Protocol(_))));
+
+    #[cfg(unix)]
+    {
+        let (_r, w) = std::os::unix::net::UnixStream::pair().unwrap();
+        let extra = std::os::fd::OwnedFd::from(w);
+        assert!(matches!(Message::from_wire(&valid, vec![extra], false), Err(Error::Protocol(_))));
+    }
+}
+
+#[test]
+fn encoder_enforces_depth_limit_and_variant_single_complete_type() {
+    let mut enc = Encoder::new();
+    assert!(matches!(enc.write_variant(&Signature::empty(), |_| Ok(())), Err(Error::Protocol(_))));
+    assert!(matches!(
+        enc.write_variant(&Signature::from_static("us"), |_| Ok(())),
+        Err(Error::Protocol(_))
+    ));
+
+    fn nest_structs(enc: &mut Encoder, depth: usize) -> crate::Result<()> {
+        if depth == 0 {
+            enc.write_u8(1);
+            Ok(())
+        } else {
+            enc.write_struct(|e| nest_structs(e, depth - 1))
+        }
+    }
+    fn nest_arrays(enc: &mut Encoder, depth: usize) -> crate::Result<()> {
+        if depth == 0 {
+            enc.write_u8(1);
+            Ok(())
+        } else {
+            enc.write_array(1, |e| nest_arrays(e, depth - 1))
+        }
+    }
+
+    assert!(nest_structs(&mut Encoder::new(), 64).is_ok());
+    assert!(matches!(nest_structs(&mut Encoder::new(), 65), Err(Error::Protocol(_))));
+    assert!(nest_arrays(&mut Encoder::new(), 64).is_ok());
+    assert!(matches!(nest_arrays(&mut Encoder::new(), 65), Err(Error::Protocol(_))));
+
+    let mut deep_variant = Value::U8(1);
+    for _ in 0..64 {
+        deep_variant = Value::Variant(Box::new(deep_variant));
+    }
+    assert!(matches!(deep_variant.encode(&mut Encoder::new()), Err(Error::Protocol(_))));
+}
+
+#[test]
+fn value_signature_and_encode_reject_invalid_containers_and_mismatched_elements() {
+    let invalid_values = [
+        Value::Array(Signature::empty(), Vec::new()),
+        Value::Array(Signature::from_static("us"), Vec::new()),
+        Value::Array(Signature::from_static("u"), vec![Value::Str("bad".into())]),
+        Value::Array(Signature::from_static("u"), vec![Value::Variant(Box::new(Value::U32(1)))]),
+        Value::Dict(Signature::empty(), Signature::from_static("s"), Vec::new()),
+        Value::Dict(Signature::from_static("ss"), Signature::from_static("s"), Vec::new()),
+        Value::Dict(Signature::from_static("v"), Signature::from_static("s"), Vec::new()),
+        Value::Dict(Signature::from_static("as"), Signature::from_static("s"), Vec::new()),
+        Value::Dict(Signature::from_static("(s)"), Signature::from_static("s"), Vec::new()),
+        Value::Dict(Signature::from_static("s"), Signature::empty(), Vec::new()),
+        Value::Dict(Signature::from_static("s"), Signature::from_static("us"), Vec::new()),
+        Value::Dict(
+            Signature::from_static("s"),
+            Signature::from_static("u"),
+            vec![(Value::U32(1), Value::U32(2))],
+        ),
+        Value::Dict(
+            Signature::from_static("s"),
+            Signature::from_static("u"),
+            vec![(Value::Str("k".into()), Value::Str("v".into()))],
+        ),
+    ];
+    for bad in &invalid_values {
+        assert!(matches!(bad.value_signature(), Err(Error::Protocol(_))), "bad={bad:?}");
+        assert!(matches!(bad.encode(&mut Encoder::new()), Err(Error::Protocol(_))), "bad={bad:?}");
+        assert!(
+            matches!(Encoder::new().write_value_raw(bad), Err(Error::Protocol(_))),
+            "bad={bad:?}"
+        );
+    }
+
+    let mut deep_struct = Value::U8(1);
+    for _ in 0..65 {
+        deep_struct = Value::Struct(vec![deep_struct]);
+    }
+    assert!(matches!(deep_struct.value_signature(), Err(Error::Protocol(_))));
+
+    let valid_var_dict = Value::Dict(
+        Signature::from_static("s"),
+        Signature::from_static("v"),
+        vec![
+            (Value::Str("a".into()), Value::U32(1)),
+            (Value::Str("b".into()), Value::Variant(Box::new(Value::Bool(true)))),
+        ],
+    );
+    assert_eq!(valid_var_dict.value_signature().unwrap().as_str(), "a{sv}");
+    assert!(valid_var_dict.encode(&mut Encoder::new()).is_ok());
+}
+
+#[test]
+fn bytes_and_nested_dict_match_max_depth_across_encoder_and_signature() {
+    fn wrap_structs(mut val: Value, count: usize) -> Value {
+        for _ in 0..count {
+            val = Value::Struct(vec![val]);
+        }
+        val
+    }
+    fn nest_byte_vec(enc: &mut Encoder, count: usize) -> crate::Result<()> {
+        if count == 0 {
+            Vec::from([7u8]).encode(enc)
+        } else {
+            enc.write_struct(|e| nest_byte_vec(e, count - 1))
+        }
+    }
+    fn decode_byte_vec(dec: &mut Decoder<'_>, count: usize) -> crate::Result<Vec<u8>> {
+        if count == 0 {
+            Vec::<u8>::decode(dec)
+        } else {
+            dec.read_struct(|d| decode_byte_vec(d, count - 1))
+        }
+    }
+    fn variant_bytes_wire(variants: usize) -> Vec<u8> {
+        let mut wire = [1u8, b'v', 0].repeat(variants - 1);
+        wire.extend_from_slice(&[2, b'a', b'y', 0]);
+        wire.resize(wire.len().next_multiple_of(4), 0);
+        wire.extend_from_slice(&1u32.to_le_bytes());
+        wire.push(7);
+        wire
+    }
+    fn nest_typed_dicts(mut val: Value, count: usize) -> Value {
+        for _ in 0..count {
+            let v_sig = val.value_signature().unwrap();
+            val = Value::Dict(
+                Signature::from_static("s"),
+                v_sig,
+                vec![(Value::Str("k".into()), val)],
+            );
+        }
+        val
+    }
+    fn nest_var_dicts(mut val: Value, count: usize) -> Value {
+        for _ in 0..count {
+            val = Value::Dict(
+                Signature::from_static("s"),
+                Signature::from_static("v"),
+                vec![(Value::Str("k".into()), val)],
+            );
+        }
+        val
+    }
+
+    // `Value::Bytes`, `Vec<u8>`, and `Array("ay", [Bytes])` count 1 container per array.
+    let bytes_64 = wrap_structs(Value::Bytes(vec![7]), 63);
+    let bytes_65 = wrap_structs(Value::Bytes(vec![7]), 64);
+    let bytes_64_sig = bytes_64.value_signature().unwrap();
+    let bytes_65_sig = format!("{}ay{}", "(".repeat(64), ")".repeat(64));
+    let mut bytes_64_raw = Encoder::new();
+    assert!(bytes_64_raw.write_value_raw(&bytes_64).is_ok());
+    assert_eq!(
+        new_decoder(bytes_64_raw.as_bytes(), false)
+            .decode_value_with_sig(bytes_64_sig.as_str())
+            .unwrap(),
+        bytes_64
+    );
+    assert!(matches!(bytes_65.value_signature(), Err(Error::Protocol(_))));
+    assert!(matches!(Encoder::new().write_value_raw(&bytes_65), Err(Error::Protocol(_))));
+    assert!(matches!(
+        new_decoder(bytes_64_raw.as_bytes(), false).decode_value_with_sig(&bytes_65_sig),
+        Err(Error::Protocol(msg)) if msg.contains("signature exceeds maximum nesting depth")
+    ));
+    let mut vec_64_raw = Encoder::new();
+    assert!(nest_byte_vec(&mut vec_64_raw, 63).is_ok());
+    assert_eq!(
+        decode_byte_vec(&mut new_decoder(vec_64_raw.as_bytes(), false), 63).unwrap(),
+        vec![7]
+    );
+    assert!(matches!(nest_byte_vec(&mut Encoder::new(), 64), Err(Error::Protocol(_))));
+    assert!(matches!(
+        decode_byte_vec(&mut new_decoder(vec_64_raw.as_bytes(), false), 64),
+        Err(Error::Protocol(msg)) if msg.contains("wire nesting")
+    ));
+    assert_eq!(
+        new_decoder(&variant_bytes_wire(63), false).read_value().unwrap().unwrap_variants(),
+        &Value::Bytes(vec![7])
+    );
+    assert!(matches!(
+        new_decoder(&variant_bytes_wire(64), false).read_value(),
+        Err(Error::Protocol(msg)) if msg.contains("wire nesting")
+    ));
+
+    let bytes_arr = Value::Array(Signature::from_static("ay"), vec![Value::Bytes(vec![7])]);
+    let bytes_arr_64 = wrap_structs(bytes_arr.clone(), 62);
+    let bytes_arr_65 = wrap_structs(bytes_arr, 63);
+    let bytes_arr_64_sig = bytes_arr_64.value_signature().unwrap();
+    let bytes_arr_65_sig = format!("{}aay{}", "(".repeat(63), ")".repeat(63));
+    let mut bytes_arr_64_raw = Encoder::new();
+    assert!(bytes_arr_64_raw.write_value_raw(&bytes_arr_64).is_ok());
+    assert_eq!(
+        new_decoder(bytes_arr_64_raw.as_bytes(), false)
+            .decode_value_with_sig(bytes_arr_64_sig.as_str())
+            .unwrap(),
+        bytes_arr_64
+    );
+    assert!(matches!(bytes_arr_65.value_signature(), Err(Error::Protocol(_))));
+    assert!(matches!(Encoder::new().write_value_raw(&bytes_arr_65), Err(Error::Protocol(_))));
+    assert!(matches!(
+        new_decoder(bytes_arr_64_raw.as_bytes(), false).decode_value_with_sig(&bytes_arr_65_sig),
+        Err(Error::Protocol(msg)) if msg.contains("signature exceeds maximum nesting depth")
+    ));
+
+    // Typed `Value::Dict` counts +2 (array + dict entry struct): 32 * 2 = 64.
+    let dict_64 = nest_typed_dicts(Value::U8(1), 32);
+    let dict_65 = Value::Struct(vec![dict_64.clone()]);
+    let dict_sig = dict_64.value_signature().unwrap();
+    let mut raw = Encoder::new();
+    assert!(raw.write_value_raw(&dict_64).is_ok());
+    assert!(new_decoder(raw.as_bytes(), false).decode_value_with_sig(dict_sig.as_str()).is_ok());
+    assert!(matches!(dict_65.value_signature(), Err(Error::Protocol(_))));
+    assert!(matches!(Encoder::new().write_value_raw(&dict_65), Err(Error::Protocol(_))));
+    assert!(matches!(dict_64.encode(&mut Encoder::new()), Err(Error::Protocol(_))));
+
+    // `a{sv}` counts +3 per entry (array + dict entry struct + implicit variant): 21 * 3 = 63.
+    let empty_dict =
+        Value::Dict(Signature::from_static("s"), Signature::from_static("y"), Vec::new());
+    let one_dict = Value::Dict(
+        Signature::from_static("s"),
+        Signature::from_static("y"),
+        vec![(Value::Str("k".into()), Value::U8(1))],
+    );
+    let empty_var_arr = Value::Array(Signature::from_static("v"), Vec::new());
+    let one_var_arr = Value::Array(Signature::from_static("v"), vec![Value::U8(1)]);
+    let empty_byte_arr = Value::Array(Signature::from_static("y"), Vec::new());
+
+    for leaf in [Value::U8(1), empty_dict.clone(), empty_var_arr] {
+        let ok = nest_var_dicts(leaf, 21);
+        assert!(ok.value_signature().is_ok());
+        assert!(Encoder::new().write_value_raw(&ok).is_ok());
+    }
+    assert!(nest_var_dicts(Value::U8(1), 21).encode(&mut Encoder::new()).is_ok());
+    for leaf in [
+        one_dict,
+        one_var_arr,
+        Value::Struct(vec![empty_dict]),
+        Value::Struct(vec![empty_byte_arr]),
+        Value::Struct(vec![Value::Bytes(Vec::new())]),
+    ] {
+        let err = nest_var_dicts(leaf, 21);
+        assert!(matches!(err.value_signature(), Err(Error::Protocol(_))));
+        assert!(matches!(Encoder::new().write_value_raw(&err), Err(Error::Protocol(_))));
+    }
+}
+
+#[test]
+fn decode_value_with_sig_rejects_malformed_and_utf8_signatures_without_panic() {
+    let payload = [0u8; 32];
+    for sig in [
+        "",
+        "(\u{00e9}",
+        "a{",
+        "a{}",
+        "a{\u{00e9}}",
+        "()",
+        "(u",
+        "uu",
+        "a{vs}",
+        "a",
+        "{su}",
+        "a{su",
+        "\u{00e9}",
+    ] {
+        let mut dec = new_decoder(&payload, false);
+        assert!(matches!(dec.decode_value_with_sig(sig), Err(Error::Protocol(_))), "sig={sig:?}");
+        assert_eq!(dec.pos(), 0, "sig={sig:?}");
+    }
+    let valid_payload = [7u8, 0, 0, 0, 9, 0, 0, 0];
+    let mut dec = new_decoder(&valid_payload, false);
+    assert_eq!(
+        dec.decode_value_with_sig("(uy)").unwrap(),
+        Value::Struct(vec![Value::U32(7), Value::U8(9)])
+    );
+}
+
+#[test]
+fn align_and_array_helpers_reject_non_dbus_alignments() {
+    for bad in [0, 3, 5, 6, 7, 16, usize::MAX] {
+        let raw = [0u8; 16];
+        let mut dec = new_decoder(&raw, false);
+        assert_eq!(dec.read_u8().unwrap(), 0);
+        assert!(matches!(dec.align(bad), Err(Error::Protocol(_))), "align={bad}");
+        assert_eq!(dec.pos(), 1, "align={bad}");
+
+        let mut arr_dec = new_decoder(&raw, false);
+        assert!(matches!(arr_dec.read_array_end(bad), Err(Error::Protocol(_))), "align={bad}");
+        assert_eq!(arr_dec.pos(), 0, "align={bad}");
+
+        let mut enc = Encoder::new();
+        enc.write_u8(0xAB);
+        enc.align(bad);
+        assert_eq!(enc.as_bytes(), &[0xAB], "align={bad}");
+        assert!(matches!(enc.write_array(bad, |_| Ok(())), Err(Error::Protocol(_))), "align={bad}");
+        assert_eq!(enc.as_bytes(), &[0xAB], "align={bad}");
+    }
+    for good in [1, 2, 4, 8] {
+        let raw = [0u8; 16];
+        let mut dec = new_decoder(&raw, false);
+        dec.read_u8().unwrap();
+        assert!(dec.align(good).is_ok(), "align={good}");
+        assert_eq!(dec.pos(), good, "align={good}");
+
+        let mut enc = Encoder::new();
+        enc.write_u8(1);
+        enc.align(good);
+        assert_eq!(enc.len(), good, "align={good}");
+        assert!(enc.write_array(good, |_| Ok(())).is_ok(), "align={good}");
+    }
+}
+
+#[test]
+fn encoded_body_rejects_non_basic_map_keys_and_overlong_body_signatures() {
+    let mut enc = Encoder::new();
+    let bad_hash: HashMap<Vec<u8>, u32> = HashMap::new();
+    let bad_btree: BTreeMap<(u8, u8), u32> = BTreeMap::new();
+    assert!(matches!(bad_hash.encode(&mut enc), Err(Error::Protocol(_))));
+    assert!(matches!(bad_btree.encode(&mut enc), Err(Error::Protocol(_))));
+    assert!(enc.is_empty());
+    assert!(matches!(EncodedBody::encode(&(&bad_hash,)), Err(Error::Protocol(_))));
+    assert!(matches!(EncodedBody::encode(&(&bad_btree,)), Err(Error::Protocol(_))));
+
+    type T8 = (u8, u8, u8, u8, u8, u8, u8, u8);
+    type T64 = (T8, T8, T8, T8, T8, T8, T8, T8);
+    let overlong: (T64, T64, T64, T64) = Default::default();
+    assert!(matches!(EncodedBody::encode(&overlong), Err(Error::Protocol(_))));
+}
+
+#[test]
+fn frame_header_rejects_code_zero_duplicate_fields_zero_reply_serial_and_nested_variants() {
+    fn write_field(e: &mut Encoder, code: u8, val: &Value) -> crate::Result<()> {
+        e.write_struct(|e| {
+            e.write_u8(code);
+            val.encode(e)
+        })
+    }
+    fn build_hdr(msg_type: MessageType, write_fields: fn(&mut Encoder) -> crate::Result<()>) -> Vec<u8> {
+        let mut hdr = Encoder::new();
+        hdr.write_u8(b'l');
+        hdr.write_u8(msg_type as u8);
+        hdr.write_u8(0);
+        hdr.write_u8(1);
+        hdr.write_u32(0);
+        hdr.write_u32(1);
+        hdr.write_array(8, write_fields).unwrap();
+        hdr.align(8);
+        hdr.into_bytes()
+    }
+
+    let cases = [
+        build_hdr(MessageType::Signal, |e| write_field(e, 0, &Value::U32(1))),
+        build_hdr(MessageType::Signal, |e| {
+            let path = Value::ObjectPath(ObjectPath::from_static("/p"));
+            write_field(e, 1, &path)?;
+            write_field(e, 1, &path)
+        }),
+        build_hdr(MessageType::Signal, |e| {
+            write_field(e, 200, &Value::U32(1))?;
+            write_field(e, 200, &Value::U32(2))
+        }),
+        build_hdr(MessageType::MethodReturn, |e| write_field(e, 5, &Value::U32(0))),
+        build_hdr(MessageType::Signal, |e| write_field(e, 1, &Value::Str("/p".into()))),
+        build_hdr(MessageType::Signal, |e| {
+            write_field(e, 1, &Value::Variant(Box::new(Value::ObjectPath(ObjectPath::from_static("/p")))))
+        }),
+        build_hdr(MessageType::Signal, |e| {
+            write_field(e, 3, &Value::Variant(Box::new(Value::Str("Ping".into()))))
+        }),
+        build_hdr(MessageType::MethodReturn, |e| {
+            write_field(e, 5, &Value::Variant(Box::new(Value::U32(7))))
+        }),
+        build_hdr(MessageType::Signal, |e| {
+            write_field(e, 8, &Value::Variant(Box::new(Value::Signature(Signature::empty()))))
+        }),
+    ];
+    for bad in cases {
+        assert!(matches!(Message::parse_header(&bad), Err(Error::Protocol(_))));
+        assert!(matches!(parse_wire(&bad), Err(Error::Protocol(_))));
+    }
+
+    let valid = build_hdr(MessageType::MethodReturn, |e| {
+        write_field(e, 5, &Value::U32(7))?;
+        write_field(e, 200, &Value::U32(1))
+    });
+    assert_eq!(parse_wire(&valid).unwrap().header.reply_serial, Some(7));
 }

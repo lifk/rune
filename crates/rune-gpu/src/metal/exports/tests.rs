@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use objc2_metal::MTLPixelFormat;
+use rune_objc::metal::MTLPixelFormat;
 
 use crate::types::{
     BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, DeviceDescriptor,
@@ -54,24 +54,31 @@ fn metal_exports_facade_identity_iosurface_validation_and_buffer_copy() {
     assert!(err.contains("null IOSurfaceRef"), "unexpected error: {err}");
 
     let non_null_sentinel = core::ptr::dangling_mut::<core::ffi::c_void>();
-    // SAFETY: invalid descriptors rejected BEFORE calling `msg_send!`!
     let bad_mip = exports::TextureDescriptor { mip_level_count: 2, ..base_desc };
-    assert!(unsafe {
+    // SAFETY: invalid mip_level_count is rejected before dereferencing the sentinel IOSurfaceRef.
+    let err = unsafe {
         device.texture_from_iosurface(non_null_sentinel, 0, MTLPixelFormat::BGRA8Unorm, &bad_mip, Arc::new(()))
-    }.unwrap_err().contains("mip_level_count"));
+    };
+    assert!(err.unwrap_err().contains("mip_level_count"));
 
     let bad_dim = exports::TextureDescriptor { dimension: TextureDimension::D3, ..base_desc };
-    assert!(unsafe {
+    // SAFETY: invalid dimension is rejected before dereferencing the sentinel IOSurfaceRef.
+    let err = unsafe {
         device.texture_from_iosurface(non_null_sentinel, 0, MTLPixelFormat::BGRA8Unorm, &bad_dim, Arc::new(()))
-    }.unwrap_err().contains("TextureDimension::D2"));
+    };
+    assert!(err.unwrap_err().contains("TextureDimension::D2"));
 
-    assert!(unsafe {
+    // SAFETY: invalid plane index is rejected before dereferencing the sentinel IOSurfaceRef.
+    let err = unsafe {
         device.texture_from_iosurface(non_null_sentinel, 3, MTLPixelFormat::BGRA8Unorm, &base_desc, Arc::new(()))
-    }.unwrap_err().contains("plane index"));
+    };
+    assert!(err.unwrap_err().contains("plane index"));
 
-    assert!(unsafe {
+    // SAFETY: mismatched pixel format is rejected before dereferencing the sentinel IOSurfaceRef.
+    let err = unsafe {
         device.texture_from_iosurface(non_null_sentinel, 0, MTLPixelFormat::RGBA8Unorm, &base_desc, Arc::new(()))
-    }.unwrap_err().contains("does not match"));
+    };
+    assert!(err.unwrap_err().contains("does not match"));
 
     // Zero-vtable buffer write (including staging fallback while an encoder is open!) + copy + clear + readback.
     let src = device.create_buffer_init(&exports::util::BufferInitDescriptor {
@@ -280,12 +287,10 @@ fragment float4 fs_main() {
     return float4(0.0, 1.0, 0.0, 1.0);
 }
 "#;
-    let msl_src = objc2_foundation::NSString::from_str(msl);
-    let lib = objc2_metal::MTLDevice::newLibraryWithSource_options_error(
-        device.raw_metal_device(),
-        &msl_src,
-        None,
-    )
+    let msl_src = rune_objc::NSString::from_str(msl);
+    let lib = device
+        .raw_metal_device()
+        .new_library_with_source(&msl_src, None)
     .expect("compile native MSL fullscreen triangle library");
     let shader = super::resources::ShaderModule {
         raw: std::sync::Arc::new(super::super::shader::ShaderModule::Library {
@@ -338,6 +343,32 @@ fragment float4 fs_main() {
         cache: None,
     });
     assert!(rune_core::task::block_on(scope_vf.pop()).is_some());
+
+    // Non-color-renderable WebGPU target formats must report Validation before Metal PSO creation.
+    for (slot_idx, bad_fmt) in [
+        (0usize, TextureFormat::Rgba8Snorm), (0, TextureFormat::R8Snorm),
+        (0, TextureFormat::Rg8Snorm), (0, TextureFormat::Rgb9e5Ufloat),
+        (0, TextureFormat::Rg11b10Ufloat), (0, TextureFormat::Depth32Float),
+        (0, TextureFormat::Bc7RgbaUnorm), (0, TextureFormat::NV12),
+        (1, TextureFormat::Rgba8Snorm),
+    ] {
+        let ct = ColorTargetState { format: bad_fmt, blend: None, write_mask: ColorWrites::ALL };
+        let one = [Some(ct.clone())];
+        let two = [None, Some(ct)];
+        let scope_ct = device.push_error_scope(ErrorFilter::Validation);
+        let bad_ct = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+            label: Some("bad_ct"), layout: Some(&pl),
+            vertex: exports::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: PipelineCompilationOptions::default(), buffers: &[] },
+            primitive: PrimitiveState::default(), depth_stencil: None, multisample: MultisampleState::default(),
+            fragment: Some(exports::FragmentState { module: &shader, entry_point: Some("fs_main"), compilation_options: PipelineCompilationOptions::default(), targets: if slot_idx == 1 { two.as_slice() } else { one.as_slice() } }),
+            multiview_mask: None, cache: None,
+        });
+        assert!(bad_ct.raw().is_none(), "{bad_fmt:?} must return an invalid render pipeline");
+        let msg = rune_core::task::block_on(scope_ct.pop())
+            .unwrap_or_else(|| panic!("{bad_fmt:?} must report a validation error"))
+            .to_string();
+        assert!(msg.contains("bad_ct") && msg.contains("not color-renderable"), "{bad_fmt:?}: {msg}");
+    }
 
     // P1-5: Depth-stencil pipeline creation succeeds with real MTLDepthStencilDescriptor!
     let _ds_pipe = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
@@ -472,17 +503,8 @@ fn metal_adapter_infos_matches_enumerate_adapters_and_device_adapter_info() {
     let adapters = rune_core::task::block_on(instance.enumerate_adapters(Backends::METAL));
     let enumerated: Vec<crate::types::AdapterInfo> = adapters.iter().map(exports::Adapter::get_info).collect();
 
-    #[cfg(not(wgpu_backend))]
     assert_eq!(super::super::adapter_infos(), enumerated);
-    #[cfg(wgpu_backend)]
-    assert_eq!(
-        super::super::adapter_infos()
-            .into_iter()
-            .map(super::convert::from_wgpu_adapter_info)
-            .collect::<Vec<_>>(),
-        enumerated
-    );
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         let top = crate::Instance::new(InstanceDescriptor::new_without_display_handle());
         assert_eq!(crate::pick::enumerate_adapter_infos(&top), enumerated);
@@ -490,7 +512,6 @@ fn metal_adapter_infos_matches_enumerate_adapters_and_device_adapter_info() {
 
     for info in &enumerated {
         assert_eq!(info.backend, Backend::Metal);
-        assert!(info.limit_bucket.is_none(), "Metal adapter info must default limit_bucket to None");
     }
     if let Some(adapter) = adapters.first()
         && let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
@@ -500,122 +521,11 @@ fn metal_adapter_infos_matches_enumerate_adapters_and_device_adapter_info() {
 }
 
 #[test]
-fn from_wgpu_adapter_info_preserves_all_fields_and_defaults_limit_bucket_none() {
-    use crate::types::{Backend, DeviceType};
-
-    let cases = [
-        (wgpu::DeviceType::IntegratedGpu, DeviceType::IntegratedGpu),
-        (wgpu::DeviceType::DiscreteGpu, DeviceType::DiscreteGpu),
-        (wgpu::DeviceType::VirtualGpu, DeviceType::VirtualGpu),
-        (wgpu::DeviceType::Cpu, DeviceType::Cpu),
-        (wgpu::DeviceType::Other, DeviceType::Other),
-    ];
-    for (w_kind, want_kind) in cases {
-        let mut src = wgpu::AdapterInfo::new(w_kind, wgpu::Backend::Metal);
-        src.name = "Apple M4 Max".into();
-        src.vendor = 0x106b;
-        src.device = 0x4242;
-        src.device_pci_bus_id = "0000:01:00.0".into();
-        src.driver = "rune metal".into();
-        src.driver_info = "Metal 3.2".into();
-        src.subgroup_min_size = 8;
-        src.subgroup_max_size = 64;
-        src.transient_saves_memory = Some(true);
-
-        let out = super::convert::from_wgpu_adapter_info(src);
-        assert_eq!(out.name, "Apple M4 Max");
-        assert_eq!(out.vendor, 0x106b);
-        assert_eq!(out.device, 0x4242);
-        assert_eq!(out.device_type, want_kind);
-        assert_eq!(out.device_pci_bus_id, "0000:01:00.0");
-        assert_eq!(out.driver, "rune metal");
-        assert_eq!(out.driver_info, "Metal 3.2");
-        assert_eq!(out.backend, Backend::Metal);
-        assert_eq!(out.subgroup_min_size, 8);
-        assert_eq!(out.subgroup_max_size, 64);
-        assert_eq!(out.transient_saves_memory, Some(true));
-        assert!(out.limit_bucket.is_none());
-    }
-}
-
-#[test]
-fn limits_roundtrip_and_adapter_capabilities_parity() {
-    use crate::types::{DownlevelFlags, Limits};
-
-    let mut custom = Limits::defaults();
-    custom.max_texture_dimension_1d = 16_384;
-    custom.max_texture_dimension_2d = 16_384;
-    custom.max_texture_dimension_3d = 4_096;
-    custom.max_texture_array_layers = 2_048;
-    custom.max_bind_groups = 8;
-    custom.max_bind_groups_plus_vertex_buffers = 30;
-    custom.max_bindings_per_bind_group = 1_500;
-    custom.max_dynamic_uniform_buffers_per_pipeline_layout = 12;
-    custom.max_dynamic_storage_buffers_per_pipeline_layout = 6;
-    custom.max_sampled_textures_per_shader_stage = 32;
-    custom.max_samplers_per_shader_stage = 24;
-    custom.max_storage_buffers_per_shader_stage = 16;
-    custom.max_storage_textures_per_shader_stage = 12;
-    custom.max_uniform_buffers_per_shader_stage = 14;
-    custom.max_binding_array_elements_per_shader_stage = 1_024;
-    custom.max_binding_array_sampler_elements_per_shader_stage = 64;
-    custom.max_uniform_buffer_binding_size = 1 << 24;
-    custom.max_storage_buffer_binding_size = 1 << 28;
-    custom.max_vertex_buffers = 16;
-    custom.max_buffer_size = 1 << 30;
-    custom.max_vertex_attributes = 31;
-    custom.max_vertex_buffer_array_stride = 4_096;
-    custom.max_inter_stage_shader_variables = 31;
-    custom.min_uniform_buffer_offset_alignment = 64;
-    custom.min_storage_buffer_offset_alignment = 32;
-    custom.max_color_attachments = 8;
-    custom.max_color_attachment_bytes_per_sample = 64;
-    custom.max_compute_workgroup_storage_size = 32_768;
-    custom.max_compute_invocations_per_workgroup = 1_024;
-    custom.max_compute_workgroup_size_x = 1_024;
-    custom.max_compute_workgroup_size_y = 1_024;
-    custom.max_compute_workgroup_size_z = 64;
-    custom.max_compute_workgroups_per_dimension = 65_535;
-    custom.max_immediate_size = 4_096;
-    custom.max_blas_primitive_count = 16_777_216;
-    custom.max_blas_geometry_count = 1_048_576;
-    custom.max_tlas_instance_count = 1_048_576;
-    custom.max_acceleration_structures_per_shader_stage = 16;
-    custom.max_buffers_and_acceleration_structures_per_shader_stage = 31;
-
-    let roundtripped = super::convert::from_wgpu_limits(&super::convert::to_wgpu_limits(&custom));
-    assert_eq!(roundtripped, custom);
-
+fn empty_buffer_usage_reports_labeled_validation_error() {
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default())) else {
         return;
     };
-    let raw_limits = wgpu::custom::AdapterInterface::limits(&*adapter.0);
-    assert_eq!(adapter.limits(), super::convert::from_wgpu_limits(&raw_limits));
-
-    let raw_downlevel = wgpu::custom::AdapterInterface::downlevel_capabilities(&*adapter.0);
-    assert_eq!(
-        adapter.get_downlevel_capabilities().flags.contains(DownlevelFlags::INDIRECT_EXECUTION),
-        raw_downlevel.flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
-    );
-
-    use crate::types::{AstcBlock, AstcChannel};
-    for format in [
-        TextureFormat::Rgba8Unorm,
-        TextureFormat::Bgra8Unorm,
-        TextureFormat::Depth32Float,
-        TextureFormat::R64Uint,
-        TextureFormat::Bc7RgbaUnorm,
-        TextureFormat::Etc2Rgb8Unorm,
-        TextureFormat::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
-    ] {
-        let w = super::convert::to_wgpu_texture_format(format);
-        assert_eq!(super::convert::from_wgpu_texture_format(w), format);
-        let got = adapter.get_texture_format_features(format);
-        let raw = wgpu::custom::AdapterInterface::get_texture_format_features(&*adapter.0, w);
-        assert_eq!(got.allowed_usages, super::convert::from_wgpu_texture_usages(raw.allowed_usages));
-        assert_eq!(got.flags.bits(), raw.flags.bits());
-    }
     let r64 = adapter.get_texture_format_features(TextureFormat::R64Uint);
     assert!(r64.allowed_usages.is_empty() && r64.flags.is_empty());
 
@@ -629,5 +539,447 @@ fn limits_roundtrip_and_adapter_capabilities_parity() {
         });
         let err = rune_core::task::block_on(scope.pop()).expect("empty buffer usage must report validation error");
         assert!(format!("{err}").contains("empty-usage-probe"), "unexpected error: {err}");
+    }
+}
+
+#[test]
+fn metal_exports_texture_view_srgb_subresource_and_stencil_readback() {
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, ColorTargetState, ColorWrites, FilterMode,
+        MultisampleState, Origin3d, PipelineCompilationOptions, PrimitiveState,
+        SamplerBindingType, SamplerDescriptor, ShaderStages, TexelCopyTextureInfo, TextureAspect,
+        TextureSampleType, TextureViewDimension,
+    };
+    use rune_objc::metal::MTLTextureType;
+
+    let Some((device, queue)) = open_metal() else { return };
+    let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vs_main(uint vid [[vertex_id]]) {
+    const float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return float4(pos[vid], 0.0, 1.0);
+}
+fragment float4 fs_2d(texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+    return tex.sample(smp, float2(0.5, 0.5), level(0.0));
+}
+fragment float4 fs_2d_array(texture2d_array<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+    return tex.sample(smp, float2(0.5, 0.5), 0u, level(0.0));
+}
+fragment float4 fs_stencil(texture2d<uint> tex [[texture(0)]]) {
+    return float4(float(tex.read(uint2(0, 0), 0u).x) / 255.0, 0.0, 0.0, 1.0);
+}
+"#;
+    let msl_src = rune_objc::NSString::from_str(msl);
+    let lib = device.raw_metal_device().new_library_with_source(&msl_src, None)
+        .expect("compile texture-view MSL library");
+    let shader = super::resources::ShaderModule {
+        raw: Arc::new(super::super::shader::ShaderModule::Library {
+            library: Ok(lib),
+            entries: vec![
+                ("vs_main".to_owned(), [1, 1, 1]),
+                ("fs_2d".to_owned(), [1, 1, 1]),
+                ("fs_2d_array".to_owned(), [1, 1, 1]),
+                ("fs_stencil".to_owned(), [1, 1, 1]),
+            ],
+        }),
+    };
+    let make_pipe = |fs: &str, sample_type, view_dimension, with_sampler| {
+        let mut entries = vec![BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Texture { sample_type, view_dimension, multisampled: false },
+            count: None,
+        }];
+        if with_sampler {
+            entries.push(BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
+        let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: Some(fs), entries: &entries });
+        let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor { label: Some(fs), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let pipe = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+            label: Some(fs),
+            layout: Some(&pl),
+            vertex: exports::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: PipelineCompilationOptions::default(), buffers: &[] },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(exports::FragmentState {
+                module: &shader,
+                entry_point: Some(fs),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState { format: TextureFormat::Rgba8Unorm, blend: None, write_mask: ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        (bgl, pipe)
+    };
+    let (bgl_2d, pipe_2d) = make_pipe("fs_2d", TextureSampleType::Float { filterable: true }, TextureViewDimension::D2, true);
+    let (bgl_arr, pipe_arr) = make_pipe("fs_2d_array", TextureSampleType::Float { filterable: true }, TextureViewDimension::D2Array, true);
+    let (bgl_st, pipe_st) = make_pipe("fs_stencil", TextureSampleType::Uint, TextureViewDimension::D2, false);
+    let sampler = device.create_sampler(&SamplerDescriptor { mag_filter: FilterMode::Nearest, min_filter: FilterMode::Nearest, ..Default::default() });
+    let sample_rgba = |bgl: &exports::BindGroupLayout, pipe: &exports::RenderPipeline, smp: Option<&exports::Sampler>, view: &exports::TextureView| -> [u8; 4] {
+        let mut entries = vec![exports::BindGroupEntry { binding: 0, resource: exports::BindingResource::TextureView(view) }];
+        if let Some(s) = smp {
+            entries.push(exports::BindGroupEntry { binding: 1, resource: exports::BindingResource::Sampler(s) });
+        }
+        let bg = device.create_bind_group(&exports::BindGroupDescriptor { label: None, layout: bgl, entries: &entries });
+        let target = device.create_texture(&exports::TextureDescriptor {
+            label: Some("tv_rt"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm, usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let tv = target.create_view(&TextureViewDescriptor::default());
+        let rb = device.create_buffer(&BufferDescriptor { label: Some("tv_rb"), size: 256 * 4, usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+                color_attachments: &[Some(exports::RenderPassColorAttachment {
+                    view: &tv, depth_slice: None, resolve_target: None,
+                    ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, &bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            TexelCopyBufferInfo { buffer: &rb, layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) } },
+            Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        );
+        enc.map_buffer_on_submit(&rb, MapMode::Read, .., |r| assert!(r.is_ok()));
+        queue.submit([enc.finish()]);
+        device.poll(PollType::wait_indefinitely()).expect("poll sample_rgba");
+        let px = {
+            let bytes = rb.slice(..).get_mapped_range().expect("mapped sample");
+            [bytes[0], bytes[1], bytes[2], bytes[3]]
+        };
+        rb.unmap();
+        px
+    };
+
+    // sRGB vs aliased plain Rgba8Unorm sampling.
+    let srgb = device.create_texture(&exports::TextureDescriptor {
+        label: Some("srgb_src"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[TextureFormat::Rgba8Unorm],
+    });
+    let texel = [106u8, 180, 64, 255];
+    queue.write_texture(srgb.as_image_copy(), &texel.repeat(16), TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) }, Extent3d { width: 4, height: 4, depth_or_array_layers: 1 });
+    let srgb_view = srgb.create_view(&TextureViewDescriptor::default());
+    let unorm_view = srgb.create_view(&TextureViewDescriptor { label: Some("unorm_alias"), format: Some(TextureFormat::Rgba8Unorm), ..Default::default() });
+    assert_eq!(srgb_view.raw.raw.mtl_format, MTLPixelFormat::RGBA8Unorm_sRGB);
+    assert!(core::ptr::addr_eq(
+        rune_objc::Retained::as_ptr(srgb.raw.raw.raw.as_ref().expect("parent")),
+        rune_objc::Retained::as_ptr(srgb_view.raw.raw.raw.as_ref().expect("whole view")),
+    ), "whole-texture default view must reuse the backing MTLTexture");
+    assert_eq!(unorm_view.raw.raw.mtl_format, MTLPixelFormat::RGBA8Unorm);
+    assert_eq!(unorm_view.raw.raw.raw.as_ref().expect("alias view").pixel_format(), MTLPixelFormat::RGBA8Unorm);
+    let got_srgb = sample_rgba(&bgl_2d, &pipe_2d, Some(&sampler), &srgb_view);
+    for (got, exp) in got_srgb.into_iter().zip([37u8, 117, 13, 255]) {
+        assert!(got.abs_diff(exp) <= 1, "expected linearized sRGB ~[37, 117, 13, 255], got {got_srgb:?}");
+    }
+    assert_eq!(sample_rgba(&bgl_2d, &pipe_2d, Some(&sampler), &unorm_view), texel);
+
+    // 2-mip x 2-layer sub-mip and D2Array slice isolation.
+    let mip_arr = device.create_texture(&exports::TextureDescriptor {
+        label: Some("mip_arr"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 2 },
+        mip_level_count: 2, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST, view_formats: &[],
+    });
+    let fills = [(0u32, 0u32, 4u32, [10u8, 20, 30, 255]), (1, 0, 2, [40, 50, 60, 255]), (0, 1, 4, [70, 80, 90, 255]), (1, 1, 2, [200, 150, 100, 255])];
+    for (mip, layer, dim, color) in fills {
+        queue.write_texture(
+            TexelCopyTextureInfo { texture: &mip_arr, mip_level: mip, origin: Origin3d { x: 0, y: 0, z: layer }, aspect: TextureAspect::All },
+            &color.repeat((dim * dim) as usize),
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(dim * 4), rows_per_image: Some(dim) },
+            Extent3d { width: dim, height: dim, depth_or_array_layers: 1 },
+        );
+    }
+    for (mip, layer, _, color) in fills {
+        let v = mip_arr.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2), base_mip_level: mip, mip_level_count: Some(1),
+            base_array_layer: layer, array_layer_count: Some(1), ..Default::default()
+        });
+        assert_eq!(sample_rgba(&bgl_2d, &pipe_2d, Some(&sampler), &v), color, "mip={mip} layer={layer}");
+    }
+    let arr_slice = mip_arr.create_view(&TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array), base_mip_level: 1, mip_level_count: Some(1),
+        base_array_layer: 1, array_layer_count: Some(1), ..Default::default()
+    });
+    assert_eq!(arr_slice.raw.raw.raw.as_ref().expect("arr slice").texture_type(), MTLTextureType::Type2DArray);
+    assert_eq!(sample_rgba(&bgl_arr, &pipe_arr, Some(&sampler), &arr_slice), [200, 150, 100, 255]);
+
+    // Depth32FloatStencil8 StencilOnly (`X32_Stencil8`) view and GPU readback.
+    let ds = device.create_texture(&exports::TextureDescriptor {
+        label: Some("ds32s8"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Depth32FloatStencil8, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    });
+    let st_view = ds.create_view(&TextureViewDescriptor { label: Some("stencil"), aspect: TextureAspect::StencilOnly, ..Default::default() });
+    let d_view = ds.create_view(&TextureViewDescriptor { label: Some("depth"), aspect: TextureAspect::DepthOnly, ..Default::default() });
+    assert_eq!(st_view.raw.raw.mtl_format, MTLPixelFormat::X32_Stencil8);
+    assert_eq!(st_view.raw.raw.raw.as_ref().expect("stencil view").pixel_format(), MTLPixelFormat::X32_Stencil8);
+    assert_eq!(d_view.raw.raw.mtl_format, MTLPixelFormat::Depth32Float_Stencil8);
+    assert!(d_view.raw.raw.raw.is_some());
+    let ds_all = ds.create_view(&TextureViewDescriptor::default());
+    let dummy = device.create_texture(&exports::TextureDescriptor {
+        label: Some("ds_color"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    });
+    let dummy_view = dummy.create_view(&TextureViewDescriptor::default());
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let _rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &dummy_view, depth_slice: None, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(exports::RenderPassDepthStencilAttachment {
+                view: &ds_all,
+                depth_ops: Some(Operations { load: LoadOp::Clear(1.0), store: StoreOp::Store }),
+                stencil_ops: Some(Operations { load: LoadOp::Clear(0x5A), store: StoreOp::Store }),
+            }),
+            ..Default::default()
+        });
+    }
+    queue.submit([enc.finish()]);
+    assert_eq!(sample_rgba(&bgl_st, &pipe_st, None, &st_view), [0x5A, 0, 0, 255]);
+}
+
+#[test]
+fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
+    use crate::types::{TextureAspect, TextureViewDimension};
+    use rune_objc::metal::{MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+
+    let Some((device, _queue)) = open_metal() else { return };
+    let expect_validation = |tex: &exports::Texture, desc: &TextureViewDescriptor<crate::types::Label<'_>>, why: &str| {
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let view = tex.create_view(desc);
+        assert!(view.raw.raw.raw.is_none(), "{why}: expected invalid view");
+        assert!(rune_core::task::block_on(scope.pop()).is_some(), "{why}: expected validation error");
+    };
+
+    let no_alias = device.create_texture(&exports::TextureDescriptor {
+        label: Some("no_alias"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 2 },
+        mip_level_count: 2, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST, view_formats: &[],
+    });
+    expect_validation(&no_alias, &TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() }, "undeclared view_formats");
+    expect_validation(&no_alias, &TextureViewDescriptor { usage: Some(TextureUsages::empty()), ..Default::default() }, "empty usage");
+    expect_validation(&no_alias, &TextureViewDescriptor { usage: Some(TextureUsages::STORAGE_BINDING), ..Default::default() }, "non-subset usage");
+    expect_validation(&no_alias, &TextureViewDescriptor { mip_level_count: Some(0), ..Default::default() }, "zero mip_level_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { array_layer_count: Some(0), ..Default::default() }, "zero array_layer_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_mip_level: 2, ..Default::default() }, "oob base_mip_level");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_mip_level: 1, mip_level_count: Some(2), ..Default::default() }, "oob mip_level_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_mip_level: 1, mip_level_count: Some(u32::MAX), ..Default::default() }, "overflow mip_level_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_array_layer: 2, ..Default::default() }, "oob base_array_layer");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_array_layer: 1, array_layer_count: Some(2), ..Default::default() }, "oob array_layer_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { base_array_layer: 1, array_layer_count: Some(u32::MAX), ..Default::default() }, "overflow array_layer_count");
+    expect_validation(&no_alias, &TextureViewDescriptor { format: Some(TextureFormat::R64Uint), ..Default::default() }, "unsupported format");
+
+    let subset = no_alias.create_view(&TextureViewDescriptor { usage: Some(TextureUsages::TEXTURE_BINDING), ..Default::default() });
+    assert!(subset.raw.raw.raw.is_some());
+    assert_eq!(subset.raw.raw.usage, TextureUsages::TEXTURE_BINDING);
+
+    // 3D textures expose a single array layer (`layers == 1`).
+    let tex3d = device.create_texture(&exports::TextureDescriptor {
+        label: Some("tex3d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D3,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    assert!(tex3d.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
+    expect_validation(&tex3d, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "3D base_array_layer");
+
+    // Injected `TEXTURE_VIEW` fault reports OutOfMemory and leaves subsequent calls working.
+    let aliasable = device.create_texture(&exports::TextureDescriptor {
+        label: Some("aliasable"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[TextureFormat::Rgba8Unorm],
+    });
+    device.0.shared.set_faults(super::super::device::fault::TEXTURE_VIEW);
+    let oom_scope = device.push_error_scope(ErrorFilter::OutOfMemory);
+    let failed = aliasable.create_view(&TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() });
+    assert!(failed.raw.raw.raw.is_none());
+    assert!(rune_core::task::block_on(oom_scope.pop()).is_some(), "expected OOM from injected TEXTURE_VIEW fault");
+    assert!(aliasable.create_view(&TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() }).raw.raw.raw.is_some());
+
+    // Incompatible view_formats declared at texture creation are rejected.
+    let bad_vf_scope = device.push_error_scope(ErrorFilter::Validation);
+    let bad_vf_tex = device.create_texture(&exports::TextureDescriptor {
+        label: Some("bad_vf"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[TextureFormat::Bgra8Unorm],
+    });
+    assert!(bad_vf_tex.raw.raw.raw.is_none());
+    assert!(rune_core::task::block_on(bad_vf_scope.pop()).is_some());
+
+    // Dimension, cube, and multisample validation (must report Validation without panicking).
+    let d1 = device.create_texture(&exports::TextureDescriptor {
+        label: Some("d1"), size: Extent3d { width: 4, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D1,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    assert!(d1.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
+    expect_validation(&d1, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() }, "D1 as D2");
+    expect_validation(&d1, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "D1 as Cube");
+    expect_validation(&tex3d, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() }, "D3 as D2");
+    let d2_default = no_alias.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() });
+    assert!(d2_default.raw.raw.raw.is_some());
+    assert_eq!(d2_default.raw.raw.range.layers, 1);
+    expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), array_layer_count: Some(2), ..Default::default() }, "2-layer D2 count=2");
+    expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "2-layer Cube");
+    expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::CubeArray), ..Default::default() }, "2-layer CubeArray");
+    let sq_4 = device.create_texture(&exports::TextureDescriptor {
+        label: Some("sq_4"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    expect_validation(&sq_4, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "4-layer Cube default=6");
+    let rect_cube = device.create_texture(&exports::TextureDescriptor {
+        label: Some("rect_cube"), size: Extent3d { width: 8, height: 4, depth_or_array_layers: 6 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    expect_validation(&rect_cube, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "non-square Cube");
+    expect_validation(&rect_cube, &TextureViewDescriptor { dimension: Some(TextureViewDimension::CubeArray), ..Default::default() }, "non-square CubeArray");
+    let sq_cube = device.create_texture(&exports::TextureDescriptor {
+        label: Some("sq_cube"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 6 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    assert!(sq_cube.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }).raw.raw.raw.is_some());
+    expect_validation(&sq_cube, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), array_layer_count: Some(4), ..Default::default() }, "6-layer Cube count=4");
+    assert!(sq_cube.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::CubeArray), ..Default::default() }).raw.raw.raw.is_some());
+    let msaa = device.create_texture(&exports::TextureDescriptor {
+        label: Some("msaa"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 4, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    });
+    assert!(msaa.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
+    expect_validation(&msaa, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..Default::default() }, "MSAA as D2Array");
+    expect_validation(&msaa, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "MSAA as Cube");
+    expect_validation(&msaa, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D3), ..Default::default() }, "MSAA as D3");
+
+    // DepthOnly / StencilOnly / Plane0 rejected on color formats (even when format is None or Some(t.format)).
+    expect_validation(&no_alias, &TextureViewDescriptor { aspect: TextureAspect::StencilOnly, ..Default::default() }, "color StencilOnly");
+    expect_validation(&no_alias, &TextureViewDescriptor { aspect: TextureAspect::StencilOnly, format: Some(TextureFormat::Rgba8UnormSrgb), ..Default::default() }, "color StencilOnly same fmt");
+    expect_validation(&no_alias, &TextureViewDescriptor { aspect: TextureAspect::DepthOnly, ..Default::default() }, "color DepthOnly");
+    expect_validation(&no_alias, &TextureViewDescriptor { aspect: TextureAspect::Plane0, ..Default::default() }, "color Plane0");
+
+    // Incompatible format rejected even when PixelFormatView is already set via view_formats.
+    expect_validation(&aliasable, &TextureViewDescriptor { format: Some(TextureFormat::Bgra8Unorm), ..Default::default() }, "incompatible Bgra8Unorm alias");
+    expect_validation(&aliasable, &TextureViewDescriptor { format: Some(TextureFormat::Rgba8Uint), ..Default::default() }, "incompatible Rgba8Uint alias");
+
+    // Imported texture with PixelFormatView set still rejects undeclared format, and reports errors via device shared;
+    // imported 3D texture keeps layers == 1 and rejects base_array_layer >= 1.
+    let raw_2d_desc = MTLTextureDescriptor::new();
+    raw_2d_desc.set_texture_type(MTLTextureType::Type2D);
+    raw_2d_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm_sRGB);
+    raw_2d_desc.set_usage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
+    raw_2d_desc.set_storage_mode(MTLStorageMode::Private);
+    // SAFETY: nonzero 2D dimensions within Metal limits.
+    unsafe { raw_2d_desc.set_width(4); raw_2d_desc.set_height(4); }
+    let raw_2d = device.raw_metal_device().new_texture_with_descriptor(&raw_2d_desc).expect("raw 2d");
+    let imported_2d = device.texture_from_metal(raw_2d, &exports::TextureDescriptor {
+        label: Some("imp_2d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[TextureFormat::Rgba8UnormSrgb],
+    }, Arc::new(()));
+    expect_validation(&imported_2d, &TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() }, "undeclared alias with PixelFormatView");
+    let raw_3d_desc = MTLTextureDescriptor::new();
+    raw_3d_desc.set_texture_type(MTLTextureType::Type3D);
+    raw_3d_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
+    raw_3d_desc.set_usage(MTLTextureUsage::ShaderRead);
+    raw_3d_desc.set_storage_mode(MTLStorageMode::Private);
+    // SAFETY: nonzero 3D dimensions within Metal limits.
+    unsafe { raw_3d_desc.set_width(4); raw_3d_desc.set_height(4); raw_3d_desc.set_depth(4); }
+    let raw_3d = device.raw_metal_device().new_texture_with_descriptor(&raw_3d_desc).expect("raw 3d");
+    let imported_3d = device.texture_from_metal(raw_3d, &exports::TextureDescriptor {
+        label: Some("imp_3d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D3,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    }, Arc::new(()));
+    assert!(imported_3d.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
+    expect_validation(&imported_3d, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "imported 3D base_array_layer");
+    // Imported textures clamp overstated mip/layer counts to the real MTLTexture (and scale TypeCube arrayLength by 6 faces).
+    let raw_1x1 = device.raw_metal_device().new_texture_with_descriptor(&raw_2d_desc).expect("raw 1x1");
+    let clamped = device.texture_from_metal(raw_1x1, &exports::TextureDescriptor {
+        label: Some("imp_clamped"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+        mip_level_count: 4, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    }, Arc::new(()));
+    assert_eq!((clamped.mip_level_count(), clamped.depth_or_array_layers()), (1, 1));
+    expect_validation(&clamped, &TextureViewDescriptor { base_mip_level: 1, ..Default::default() }, "clamped imported mip");
+    expect_validation(&clamped, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "clamped imported layer");
+    let raw_cube_desc = MTLTextureDescriptor::new();
+    raw_cube_desc.set_texture_type(MTLTextureType::TypeCube);
+    raw_cube_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
+    raw_cube_desc.set_usage(MTLTextureUsage::ShaderRead);
+    raw_cube_desc.set_storage_mode(MTLStorageMode::Private);
+    // SAFETY: nonzero square cube dimensions within Metal limits.
+    unsafe { raw_cube_desc.set_width(4); raw_cube_desc.set_height(4); }
+    let raw_cube = device.raw_metal_device().new_texture_with_descriptor(&raw_cube_desc).expect("raw cube");
+    let imported_cube = device.texture_from_metal(raw_cube, &exports::TextureDescriptor {
+        label: Some("imp_cube"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 6 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    }, Arc::new(()));
+    assert!(imported_cube.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }).raw.raw.raw.is_some());
+    expect_validation(&imported_cube, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), base_array_layer: 6, ..Default::default() }, "imported Cube face 6 oob");
+
+    // Invalid parent silently produces an invalid view without emitting errors.
+    let bad_scope = device.push_error_scope(ErrorFilter::Validation);
+    let invalid = device.create_texture(&exports::TextureDescriptor {
+        label: Some("invalid_parent"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::R64Uint, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    assert!(rune_core::task::block_on(bad_scope.pop()).is_some());
+    let quiet_val = device.push_error_scope(ErrorFilter::Validation);
+    let quiet_oom = device.push_error_scope(ErrorFilter::OutOfMemory);
+    let orphan = invalid.create_view(&TextureViewDescriptor::default());
+    assert!(orphan.raw.raw.raw.is_none());
+    assert!(rune_core::task::block_on(quiet_oom.pop()).is_none());
+    assert!(rune_core::task::block_on(quiet_val.pop()).is_none());
+}
+
+#[test]
+fn is_color_renderable_rejects_non_renderable_and_non_color_formats() {
+    use crate::types::{AstcBlock, AstcChannel, Features};
+    use super::pipeline_direct::is_color_renderable;
+
+    for fmt in [
+        TextureFormat::R8Snorm, TextureFormat::Rg8Snorm, TextureFormat::Rgba8Snorm,
+        TextureFormat::R16Snorm, TextureFormat::Rg16Snorm, TextureFormat::Rgba16Snorm,
+        TextureFormat::R16Unorm, TextureFormat::Rg16Unorm, TextureFormat::Rgba16Unorm,
+        TextureFormat::Rgb9e5Ufloat, TextureFormat::R64Uint, TextureFormat::Stencil8,
+        TextureFormat::Depth16Unorm, TextureFormat::Depth24Plus, TextureFormat::Depth24PlusStencil8,
+        TextureFormat::Depth32Float, TextureFormat::Depth32FloatStencil8,
+        TextureFormat::Bc1RgbaUnorm, TextureFormat::Bc7RgbaUnormSrgb,
+        TextureFormat::Etc2Rgb8Unorm, TextureFormat::EacR11Unorm,
+        TextureFormat::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
+        TextureFormat::NV12, TextureFormat::P010,
+    ] {
+        assert!(!is_color_renderable(fmt, Features::all()), "{fmt:?} must not be color-renderable");
+    }
+    assert!(!is_color_renderable(TextureFormat::Rg11b10Ufloat, Features::empty()));
+    assert!(is_color_renderable(TextureFormat::Rg11b10Ufloat, Features::RG11B10UFLOAT_RENDERABLE));
+    for fmt in [
+        TextureFormat::R8Unorm, TextureFormat::Rg8Unorm, TextureFormat::Rgba8Unorm,
+        TextureFormat::Rgba8UnormSrgb, TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Rgb10a2Unorm, TextureFormat::Rgba16Float, TextureFormat::R32Float,
+        TextureFormat::Rgba32Float, TextureFormat::Rgba8Uint,
+    ] {
+        assert!(is_color_renderable(fmt, Features::empty()), "{fmt:?} must be color-renderable");
     }
 }

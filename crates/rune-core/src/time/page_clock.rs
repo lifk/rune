@@ -1,7 +1,7 @@
 //! The browser's [`Instant`]: `performance.now()` read off the page's current `performance`
 //! object on every live call via a single wasm->JS crossing (`js_namespace = performance`). A
 //! test harness that swaps in a fake clock after the app has started (Playwright's
-//! `clock.install`) then drives Rune's frames too; `web_time` keeps the object it found first. A
+//! `clock.install`) then drives Rune's frames too, instead of caching the first object found. A
 //! clock that jumps back (a fake clock starting at 0) continues from the last reading instead, so
 //! instants stay monotonic.
 //!
@@ -24,6 +24,18 @@ thread_local! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Instant(Duration);
 
+/// Largest finite millisecond reading whose `ms / 1000.0` stays strictly below `Duration::MAX`.
+const MAX_MONOTONIC_MS: f64 = 1.844_674_407_370_954e22;
+
+#[inline]
+fn ms_to_duration(ms: f64) -> Duration {
+    if !ms.is_finite() || ms <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(Duration::MAX)
+    }
+}
+
 #[inline]
 fn read_source_ms(source_ms: f64) -> Instant {
     let ms = CLOCK.with(|clock| {
@@ -32,7 +44,7 @@ fn read_source_ms(source_ms: f64) -> Instant {
         clock.set(monotonic);
         ms
     });
-    Instant(Duration::from_secs_f64(ms / 1000.0))
+    Instant(ms_to_duration(ms))
 }
 
 /// Reads the live page clock through `CLOCK` and monotonically advances any active `TURN_NOW`
@@ -67,15 +79,6 @@ impl Instant {
     pub fn elapsed(&self) -> Duration { Instant::now().saturating_duration_since(*self) }
     pub fn checked_add(&self, duration: Duration) -> Option<Instant> { self.0.checked_add(duration).map(Instant) }
     pub fn checked_sub(&self, duration: Duration) -> Option<Instant> { self.0.checked_sub(duration).map(Instant) }
-
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub(crate) fn to_web_time(self) -> web_time::Instant {
-        let now = Instant::now();
-        match self.checked_duration_since(now) {
-            Some(ahead) => web_time::Instant::now() + ahead,
-            None => web_time::Instant::now().checked_sub(now.0 - self.0).unwrap_or_else(web_time::Instant::now),
-        }
-    }
 }
 
 /// RAII guard for a single browser event-loop turn's cached clock reading. Dropping restores the
@@ -160,15 +163,89 @@ impl Monotonic {
     pub(crate) const fn new() -> Self { Monotonic { last: 0.0, offset: 0.0 } }
 
     pub(crate) fn read(&mut self, source: f64) -> f64 {
-        if !source.is_finite() { return self.last; }
+        if !source.is_finite() {
+            return self.last;
+        }
         let t = source + self.offset;
-        if t < self.last { self.offset = self.last - source; } else { self.last = t; }
+        if t.is_finite() {
+            if t < self.last {
+                let next_offset = self.last - source;
+                if next_offset.is_finite() {
+                    self.offset = next_offset;
+                }
+            } else {
+                self.last = t.clamp(0.0, MAX_MONOTONIC_MS);
+            }
+        } else if t.is_infinite() && t.is_sign_positive() {
+            self.last = MAX_MONOTONIC_MS;
+        }
         self.last
     }
 
     pub(crate) fn raw_ms(&self, instant_ms: f64) -> Option<f64> {
         let raw = instant_ms - self.offset;
         (raw.is_finite() && raw > 0.0).then_some(raw)
+    }
+}
+
+/// Shifts a worker's `performance.now()` sample onto the shared `base` `performance.timeOrigin`,
+/// preserving non-finite `now` readings for `rune_time::MonotonicClock` and clamping finite
+/// outputs to `0.0..=f64::MAX`.
+#[cfg(any(test, target_feature = "atomics"))]
+#[inline]
+pub(crate) fn normalize_worker_ms(origin: f64, base: f64, now: f64) -> f64 {
+    if !now.is_finite() || !origin.is_finite() || !base.is_finite() {
+        return now;
+    }
+    let shifted = (origin - base) + now;
+    if shifted.is_finite() {
+        shifted.max(0.0)
+    } else if shifted.is_infinite() && shifted.is_sign_positive() {
+        f64::MAX
+    } else {
+        0.0
+    }
+}
+
+/// Raw `performance.now()` reading in milliseconds for `rune_time::set_clock_hooks`.
+///
+/// Under threaded Wasm (`target_feature = "atomics"`), each worker has its own
+/// `performance.timeOrigin`; shift each sample onto the first observed `timeOrigin` so
+/// alternating reads across threads share one timeline inside `rune_time`'s `MonotonicClock`.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[inline]
+pub(super) fn performance_now_ms() -> f64 {
+    #[cfg(target_feature = "atomics")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // `u64::MAX` is a quiet NaN payload, never emitted by a finite `f64::to_bits`, so `0.0`
+        // is stored cleanly without a lock or main-thread-blocking `OnceLock`.
+        const UNSET: u64 = u64::MAX;
+        static BASE_ORIGIN_BITS: AtomicU64 = AtomicU64::new(UNSET);
+
+        let now = js::performance_now();
+        let Some(origin) = js::performance_time_origin().filter(|v| v.is_finite()) else {
+            return now;
+        };
+        let raw = BASE_ORIGIN_BITS.load(Ordering::Acquire);
+        let base = if raw != UNSET {
+            f64::from_bits(raw)
+        } else {
+            match BASE_ORIGIN_BITS.compare_exchange(
+                UNSET,
+                origin.to_bits(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => origin,
+                Err(prev) => f64::from_bits(prev),
+            }
+        };
+        normalize_worker_ms(origin, base, now)
+    }
+    #[cfg(not(target_feature = "atomics"))]
+    {
+        js::performance_now()
     }
 }
 
@@ -190,6 +267,13 @@ mod js {
 
     #[inline]
     pub(super) fn performance_now() -> f64 { performance_now_js() }
+
+    #[cfg(target_feature = "atomics")]
+    #[inline]
+    pub(super) fn performance_time_origin() -> Option<f64> {
+        let perf = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("performance")).ok()?;
+        js_sys::Reflect::get(&perf, &JsValue::from_str("timeOrigin")).ok()?.as_f64()
+    }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

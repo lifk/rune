@@ -1,6 +1,6 @@
 //! Tests for `rune::scene_hover`, `rune::scene_focus` and `--script` `focus_key`.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::tooling::{Kind, ScriptEvent, parse_script, script_input, tree_json};
 use crate::{Anim, App, AppSpec, Color, Curve, Cx, Easing, El, Env, Playground, Runtime, Transition, Tx, col, el, row};
@@ -299,12 +299,12 @@ fn headless_scene_snap_and_script_focus_key_end_to_end() {
         ].map(String::from))
         .try_run()
         .unwrap();
-    let htree: Value = serde_json::from_str(&std::fs::read_to_string(&hover_tree).unwrap()).unwrap();
+    let htree: Value = rune_json::parse_owned(&std::fs::read_to_string(&hover_tree).unwrap()).unwrap();
     assert_eq!(find_el(&htree, "row-1")["hover"].as_f64(), Some(1.0));
     assert_eq!(find_el(&htree, "toolbar-1")["opacity"].as_f64(), Some(1.0));
     assert_eq!(find_el(&htree, "badge-1")["opacity"].as_f64(), Some(1.0));
     // Verify the green toolbar inside row-1 (y = 40..80, x = 0..24) actually rendered in the PNG.
-    let himg = ::image::open(&hover_snap).unwrap().into_rgba8();
+    let himg = crate::tooling::test_png::open(&hover_snap).unwrap();
     let px = himg.get_pixel(12, 52).0;
     assert!(px[1] > px[0] + 40 && px[1] > px[2] + 40, "hovered row-1 toolbar rendered green: {px:?}");
 
@@ -318,13 +318,13 @@ fn headless_scene_snap_and_script_focus_key_end_to_end() {
         ].map(String::from))
         .try_run()
         .unwrap();
-    let ftree: Value = serde_json::from_str(&std::fs::read_to_string(&focus_tree).unwrap()).unwrap();
+    let ftree: Value = rune_json::parse_owned(&std::fs::read_to_string(&focus_tree).unwrap()).unwrap();
     assert_eq!(find_el(&ftree, "row-2")["focused"], true);
     assert_eq!(find_el(&ftree, "row-2")["focusVisible"], true);
 
     // 3. --script with focus_key focuses row-2 at t = 0 without Tab presses.
     let script_path = dir.join("focus.script.json");
-    std::fs::write(&script_path, serde_json::to_string(&json!([
+    std::fs::write(&script_path, rune_json::to_string(&json!([
         { "t": 0.0, "focus_key": "row-2" }
     ])).unwrap()).unwrap();
     let script_tree = dir.join("script_focus.json");
@@ -337,7 +337,7 @@ fn headless_scene_snap_and_script_focus_key_end_to_end() {
         ].map(String::from))
         .try_run()
         .unwrap();
-    let stree: Value = serde_json::from_str(&std::fs::read_to_string(&script_tree).unwrap()).unwrap();
+    let stree: Value = rune_json::parse_owned(&std::fs::read_to_string(&script_tree).unwrap()).unwrap();
     assert_eq!(find_el(&stree, "row-2")["focused"], true);
     assert_eq!(find_el(&stree, "row-2")["focusVisible"], true);
 

@@ -4,9 +4,7 @@
 use crate::*;
 use rune_core::HashMap as FxHashMap;
 
-/// The corner radius in points of a span's rounded background unless its text element sets
-/// another (`El::span_radius`).
-pub const SPAN_RADIUS: f32 = 4.0;
+pub use rune_text_types::span::SPAN_RADIUS;
 
 /// A rect drawn under or over text: span backgrounds and underlines (device px).
 #[derive(Clone, Copy, Debug)]
@@ -482,7 +480,7 @@ impl<T, P: Copy> IntervalIndex<T, P> {
         init_max: P, mut max_p: impl FnMut(P, P) -> P,
     ) -> Self {
         if !sorted {
-            entries.sort_unstable_by(|a, b| cmp(&a.0, &b.0));
+            rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| cmp(&a.0, &b.0).is_lt());
         }
         let mut cur_max = init_max;
         for (_, max_end) in &mut entries {

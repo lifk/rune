@@ -11,7 +11,7 @@
 //! - Hard host limits: 16 KiB input cap, 250 ms `setTimeout` watchdog that calls
 //!   `worker.terminate()` on hangs or stalls, a 5 s deadline for the worker to come up,
 //!   `onerror` recovery with restarts that back off when crashes repeat, and full host `RM01`
-//!   wire validation + `skrifa`/Canvas 2D rasterisation with `<= 4096 × 4096` WebGL2 texture
+//!   wire validation + `rune-font`/Canvas 2D rasterisation with `<= 4096 × 4096` WebGL2 texture
 //!   caps.
 //! - The lifecycles are [`super::web_assets`] and [`super::worker_machine`]; this file carries
 //!   their effects out.
@@ -613,10 +613,9 @@ fn spawn(cell: &Rc<RefCell<WebSandbox>>, id: Attempt) -> SpawnResult {
     let Some(deflated) = cell.borrow().assets.wasm_bytes() else {
         return SpawnResult::Failed;
     };
-    let mut wasm = Vec::new();
-    if rune_core::deflate::inflate_raw_stream(&deflated, 0, &mut wasm, MAX_WASM_INFLATE_BYTES).is_err() {
+    let Some(wasm) = raster::inflate_raw_asset(&deflated, MAX_WASM_INFLATE_BYTES) else {
         return SpawnResult::CorruptWasm;
-    }
+    };
     if !wasm.starts_with(b"\0asm") {
         return SpawnResult::CorruptWasm;
     }

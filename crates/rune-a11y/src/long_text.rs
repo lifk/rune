@@ -184,6 +184,14 @@ fn count_newlines_between(s: &str, a: usize, b: usize, marks: &[Mark]) -> usize 
     (marks[mb].newlines + tail_add).saturating_sub(marks[ma].newlines + head_sub)
 }
 
+fn count_gap_lines(s: &str, cursor: usize, band_start: usize, marks: &[Mark]) -> usize {
+    if cursor >= band_start {
+        return 0;
+    }
+    count_newlines_between(s, cursor, band_start, marks)
+        + usize::from(s.as_bytes().get(band_start - 1) != Some(&b'\n'))
+}
+
 fn nth_newline_after(s: &str, from: usize, limit: usize, nth: usize, marks: &[Mark]) -> Option<usize> {
     let sub = s.get(from..limit)?;
     if limit - from <= CHECKPOINT_STRIDE || marks.len() <= 1 {
@@ -192,7 +200,7 @@ fn nth_newline_after(s: &str, from: usize, limit: usize, nth: usize, marks: &[Ma
     let m_from = marks.partition_point(|m| m.byte <= from).saturating_sub(1);
     let base_nl =
         marks[m_from].newlines + s.get(marks[m_from].byte..from).map_or(0, count_newlines_slice);
-    let target_nl = base_nl + nth + 1;
+    let target_nl = base_nl.checked_add(nth)?.checked_add(1)?;
     let m_hit = marks.partition_point(|m| m.newlines < target_nl).saturating_sub(1);
     let scan_start = marks[m_hit].byte.max(from);
     if scan_start >= limit {
@@ -439,7 +447,7 @@ impl<'a> Text<'a> {
                 if i < b.start {
                     return lines + count_newlines_between(s, cursor, i, marks);
                 }
-                lines += count_newlines_between(s, cursor, b.start, marks);
+                lines += count_gap_lines(s, cursor, b.start, marks);
                 let band_slice = &vlines[b.first..b.first + b.count];
                 let has_trailing_empty =
                     band_slice.last().is_some_and(|&(vs, ve)| vs == b.end && ve == b.end);
@@ -489,7 +497,7 @@ impl<'a> Text<'a> {
             let mut rem = n;
             let mut cursor = 0usize;
             for b in &bs {
-                let gap_lines = count_newlines_between(s, cursor, b.start, marks);
+                let gap_lines = count_gap_lines(s, cursor, b.start, marks);
                 if rem < gap_lines {
                     let start = if rem == 0 {
                         cursor

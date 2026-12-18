@@ -137,26 +137,18 @@ impl Timing {
 
     fn flush_json(&self, ok: bool, error: Option<&str>) {
         std::fs::create_dir_all(&self.updates).ok();
-        let mut marks_wall = serde_json::Map::new();
-        let mut marks_delta = serde_json::Map::new();
-        for &(name, wall, delta) in &self.marks {
-            marks_wall.insert(name.to_owned(), serde_json::Value::from(wall));
-            marks_delta.insert(name.to_owned(), serde_json::Value::from(delta));
-        }
-        let payload = serde_json::json!({
-            "pid": self.pid,
-            "wait_pid": self.wait_pid,
-            "version": self.version,
-            "relaunch": self.relaunch,
-            "ok": ok,
-            "error": error,
-            "swapped_via": self.swapped_via,
-            "launched_via": self.launched_via,
-            "entered_realtime_us": self.entered_us,
-            "marks_realtime_us": marks_wall,
-            "marks_delta_us": marks_delta,
-        });
-        let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
+        let Ok(bytes) = crate::json::encode_timing_json_pretty(
+            self.pid,
+            self.wait_pid,
+            &self.version,
+            self.relaunch,
+            ok,
+            error,
+            self.swapped_via,
+            self.launched_via,
+            self.entered_us,
+            &self.marks,
+        ) else {
             return;
         };
         let tmp = self.updates.join(format!("apply-timing.tmp-{}", self.pid));
@@ -252,6 +244,7 @@ pub fn run_with_argv(
     if a.unpacked && a.bin_name.is_empty() {
         a.bin_name = cfg.package_name.clone();
     }
+    let _helper_cleanup = super::env::claim_staged_helper_cleanup(&a, &cfg);
 
     // Ignore SIGPIPE so closed control/wait pipes return EPIPE cleanly instead of terminating.
     // SAFETY: setting `SIGPIPE` disposition to `SIG_IGN` is POSIX-defined and async-signal-safe.

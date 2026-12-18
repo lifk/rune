@@ -15,14 +15,14 @@ pub use crate::window::{Theme, WaylandTiledEdges, WaylandWmCapabilities, Wayland
 
 macro_rules! if_wayland {
     ($then:expr, else $fallback:expr) => {{
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
         { $then }
-        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland")))]
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core"))))]
         { $fallback }
     }};
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
 use crate::unix::wayland::{WaylandWindow, event_loop::WaylandActiveLoop, seat::serial as wl_serial};
 
 /// Input device kind that produced a captured Wayland serial.
@@ -112,18 +112,18 @@ pub trait WindowExtWayland {
     fn wayland_surface_protocol_id(&self) -> Option<u32>;
 
     /// Returns a cloned handle to the window's primary Wayland [`wayland_client::Connection`].
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_connection(&self) -> Option<wayland_client::Connection>;
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
+    fn wayland_connection(&self) -> Option<rune_wayland::Connection>;
 
     /// Returns a cloned [`wayland_client::protocol::wl_surface::WlSurface`] proxy on Wayland.
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_surface(&self) -> Option<wayland_client::protocol::wl_surface::WlSurface>;
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
+    fn wayland_surface(&self) -> Option<rune_wayland::protocol::wl_surface::WlSurface>;
 
     /// Returns a cloned [`wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel`] proxy.
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
     fn wayland_toplevel(
         &self,
-    ) -> Option<wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel>;
+    ) -> Option<rune_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel>;
 
     /// Sets or clears this toplevel's parent (`xdg_toplevel.set_parent`) directly on the primary
     /// Wayland connection. Returns `false` off Wayland, when `parent` is not Wayland, or when
@@ -157,15 +157,17 @@ pub trait WindowExtWayland {
 
     /// Returns the structured [`WaylandWmState`] configure snapshot, if configured.
     fn wayland_wm_state_info(&self) -> Option<WaylandWmState>;
+    /// Returns the most recently active entered pointer's surface-local position on Wayland.
+    fn wayland_pointer_position(&self) -> Option<(f64, f64)>;
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
 #[inline]
 fn as_wayland_window(window: &Window) -> Option<&WaylandWindow> {
     window.inner.as_wayland()
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
 #[inline]
 fn as_wayland_active_loop(event_loop: &ActiveEventLoop) -> Option<&WaylandActiveLoop> {
     event_loop.inner.as_wayland()
@@ -188,20 +190,20 @@ impl WindowExtWayland for Window {
         if_wayland!(as_wayland_window(self).map(WaylandWindow::wayland_surface_protocol_id), else None)
     }
 
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_connection(&self) -> Option<wayland_client::Connection> {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
+    fn wayland_connection(&self) -> Option<rune_wayland::Connection> {
         as_wayland_window(self).map(WaylandWindow::wayland_connection)
     }
 
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_surface(&self) -> Option<wayland_client::protocol::wl_surface::WlSurface> {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
+    fn wayland_surface(&self) -> Option<rune_wayland::protocol::wl_surface::WlSurface> {
         as_wayland_window(self).map(WaylandWindow::wayland_surface)
     }
 
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
     fn wayland_toplevel(
         &self,
-    ) -> Option<wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel> {
+    ) -> Option<rune_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel> {
         as_wayland_window(self).map(WaylandWindow::wayland_toplevel)
     }
 
@@ -251,6 +253,9 @@ impl WindowExtWayland for Window {
     fn wayland_wm_state_info(&self) -> Option<WaylandWmState> {
         if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_wm_state), else None)
     }
+    fn wayland_pointer_position(&self) -> Option<(f64, f64)> {
+        if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_pointer_position), else None)
+    }
 }
 
 /// Wayland-specific methods on [`ActiveEventLoop`].
@@ -265,8 +270,8 @@ pub trait ActiveEventLoopExtWayland {
     fn has_server_decorations(&self) -> bool;
 
     /// Returns a cloned handle to the primary Wayland [`wayland_client::Connection`].
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_connection(&self) -> Option<wayland_client::Connection>;
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
+    fn wayland_connection(&self) -> Option<rune_wayland::Connection>;
 
     /// Controls whether successful Wayland display reads wake `ControlFlow::Wait` for foreign queues.
     fn set_wake_on_wayland_read(&self, wake: bool);
@@ -288,8 +293,8 @@ impl ActiveEventLoopExtWayland for ActiveEventLoop {
         if_wayland!(as_wayland_active_loop(self).is_some_and(WaylandActiveLoop::has_server_decorations), else false)
     }
 
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "wayland"))]
-    fn wayland_connection(&self) -> Option<wayland_client::Connection> {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
+    fn wayland_connection(&self) -> Option<rune_wayland::Connection> {
         as_wayland_active_loop(self).map(WaylandActiveLoop::wayland_connection)
     }
 
@@ -626,13 +631,20 @@ impl WaylandTextInputMachine {
         self.commit_serial = serial;
     }
 
-    fn disable_locally(&mut self, window_id: WindowId, events: &mut Vec<(WindowId, Ime)>) {
-        if let WaylandTextInputPhase::Enabled { had_preedit, .. } =
+    fn disable_locally(&mut self, window_id: WindowId, events: &mut Vec<(WindowId, Ime)>) -> bool {
+        let WaylandTextInputPhase::Enabled { had_preedit, .. } =
             std::mem::replace(&mut self.phase, WaylandTextInputPhase::Disabled)
-        {
-            if had_preedit { events.push((window_id, Ime::Preedit(String::new(), None))); }
-            events.push((window_id, Ime::Disabled));
-        }
+        else { return false };
+        if had_preedit { events.push((window_id, Ime::Preedit(String::new(), None))); }
+        events.push((window_id, Ime::Disabled));
+        true
+    }
+
+    fn disable_on_wire(&mut self, window_id: WindowId, step: &mut WaylandTextInputStep) {
+        if !self.disable_locally(window_id, &mut step.events) { return; }
+        self.commit_serial = self.commit_serial.wrapping_add(1);
+        let req = WaylandTextInputRequests { disable: true, commit: true, ..Default::default() };
+        step.requests.push(req);
     }
 
     pub(crate) fn on_enter(
@@ -640,22 +652,28 @@ impl WaylandTextInputMachine {
         cursor_area: Option<(i32, i32, i32, i32)>,
     ) -> WaylandTextInputStep {
         let mut step = WaylandTextInputStep::default();
-        if let Some(prev) = self.focused_window.filter(|&prev| prev != window_id) {
-            self.disable_locally(prev, &mut step.events);
-        }
+        if let Some(prev) = self.focused_window.take() { self.disable_on_wire(prev, &mut step); }
         self.focused_window = Some(window_id);
         let sync = self.sync_for_window(allowed, false, purpose, cursor_area);
-        step.requests = sync.requests;
+        step.requests.extend(sync.requests);
         step.events.extend(sync.events);
         step
     }
 
-    pub(crate) fn on_enter_unknown(&mut self) -> Vec<(WindowId, Ime)> {
+    pub(crate) fn on_enter_unknown(&mut self) -> WaylandTextInputStep {
+        let mut step = WaylandTextInputStep::default();
+        match self.focused_window.take() {
+            Some(prev) => self.disable_on_wire(prev, &mut step),
+            None => self.phase = WaylandTextInputPhase::Disabled,
+        }
+        step
+    }
+
+    pub(crate) fn on_seat_removed(&mut self) -> Vec<(WindowId, Ime)> {
         let mut events = Vec::new();
-        if let Some(prev) = self.focused_window.take() {
-            self.disable_locally(prev, &mut events);
-        } else {
-            self.phase = WaylandTextInputPhase::Disabled;
+        match self.focused_window.take() {
+            Some(prev) => { self.disable_locally(prev, &mut events); }
+            None => self.phase = WaylandTextInputPhase::Disabled,
         }
         events
     }
@@ -664,18 +682,13 @@ impl WaylandTextInputMachine {
         let mut step = WaylandTextInputStep::default();
         if self.focused_window == Some(window_id) {
             self.focused_window = None;
-            self.disable_locally(window_id, &mut step.events);
+            self.disable_on_wire(window_id, &mut step);
         }
         step
     }
 
-    pub(crate) fn on_window_closed(&mut self, window_id: WindowId) -> Vec<(WindowId, Ime)> {
-        let mut events = Vec::new();
-        if self.focused_window == Some(window_id) {
-            self.focused_window = None;
-            self.disable_locally(window_id, &mut events);
-        }
-        events
+    pub(crate) fn on_window_closed(&mut self, window_id: WindowId) -> WaylandTextInputStep {
+        self.on_leave(window_id)
     }
 
     pub(crate) fn sync_for_window(
@@ -724,13 +737,7 @@ impl WaylandTextInputMachine {
                     });
                 }
             }
-        } else if matches!(self.phase, WaylandTextInputPhase::Enabled { .. }) {
-            self.commit_serial = self.commit_serial.wrapping_add(1);
-            self.disable_locally(window_id, &mut step.events);
-            step.requests.push(
-                WaylandTextInputRequests { disable: true, commit: true, ..Default::default() },
-            );
-        }
+        } else { self.disable_on_wire(window_id, &mut step); }
         step
     }
 

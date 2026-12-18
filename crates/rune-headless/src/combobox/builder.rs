@@ -4,16 +4,17 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
-    AutoComplete, BoolHandler, Direction, EditLens, El, HasPopup, KeyHandler, LiveRegion,
-    TextStyle, Transition, TxHandler, col, row, text, text_input,
+    AutoComplete, BoolHandler, Direction, EditLens, El, HasPopup, Key, KeyHandler, LiveRegion,
+    Mods, TextStyle, Transition, TxHandler, col, row, text, text_input,
 };
 
 use super::{
     ComboboxChipKeyOutcome, ComboboxChipRemove, ComboboxChipState, ComboboxFilter, ComboboxLabels,
     ComboboxOption, ComboboxOptionState, ComboboxSearchKeyConfig, ComboboxSearchKeyOutcome,
     ComboboxState, combobox_chip_key, combobox_dir_probe, combobox_option_key,
-    combobox_search_label, handle_combobox_chip_key, handle_combobox_search_key_with,
-    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key, on_combobox_option_hover,
+    combobox_search_label, handle_combobox_chip_key_with, handle_combobox_search_key_with,
+    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key_with,
+    on_combobox_option_hover,
     on_combobox_search_change, resolve_combobox_multi_trigger_value,
     resolve_combobox_selected_labels, resolve_combobox_trigger_label, toggle_combobox,
 };
@@ -56,6 +57,8 @@ pub struct ErasedCombobox {
     page_size: usize,
     floating: FloatingPlacement,
     disabled: bool,
+    invalid: bool,
+    read_only: bool,
     modal_wheel_outside: bool,
     has_popup: Option<HasPopup>,
     controls: bool,
@@ -115,6 +118,8 @@ impl ErasedCombobox {
             page_size: 6,
             floating: FloatingPlacement::new(Placement::BottomStart),
             disabled: false,
+            invalid: false,
+            read_only: false,
             modal_wheel_outside: false,
             has_popup: Some(HasPopup::Listbox),
             controls: true,
@@ -141,7 +146,7 @@ impl ErasedCombobox {
         (into(String): placeholder)
         (opt_str: current, current_label)
         (set: filter_mode => filter: ComboboxFilter, has_popup => has_popup: Option<HasPopup>, labels => labels: ComboboxLabels)
-        (set(bool): disabled, modal_wheel_outside, controls, wire_trigger_role, multiple, backspace_focuses_chip)
+        (set(bool): disabled, invalid, read_only, modal_wheel_outside, controls, wire_trigger_role, multiple, backspace_focuses_chip)
         (some(El): search_input, surface, list_container, empty_content, footer)
         (some(Transition): transition)
         (boxed:
@@ -241,7 +246,9 @@ impl ErasedCombobox {
     }
 
     fn make_trigger_el(&mut self) -> El {
-        let open = self.state.is_open() && !self.disabled;
+        let show_invalid = self.invalid && !self.disabled;
+        let read_only = self.read_only && !self.disabled;
+        let open = self.state.is_open() && !self.disabled && !self.read_only;
         let name = self.name();
         let trigger_label = if self.multiple {
             resolve_combobox_multi_trigger_value(
@@ -286,6 +293,7 @@ impl ErasedCombobox {
                             option,
                             focused,
                             disabled: self.disabled,
+                            read_only,
                         };
                         let remove_tx = remove_handler.as_ref().map(|h| {
                             let handler = Rc::clone(h);
@@ -297,7 +305,7 @@ impl ErasedCombobox {
                             id,
                             self.labels.remove_label(label),
                             self.labels.removed_announcement(label),
-                            self.disabled,
+                            self.disabled || self.read_only,
                             remove_tx,
                         );
                         let mut chip = if let Some(render_with) = &self.render_chip_with {
@@ -307,9 +315,13 @@ impl ErasedCombobox {
                                 Some(render) => render(chip_state).a11y_hidden(),
                                 None => text(label).a11y_hidden(),
                             };
-                            let remove_btn =
-                                remove_handle.bind(row().child(text("×").a11y_hidden()));
-                            row().child(inner).child(remove_btn)
+                            if read_only {
+                                row().child(inner)
+                            } else {
+                                let remove_btn =
+                                    remove_handle.bind(row().child(text("×").a11y_hidden()));
+                                row().child(inner).child(remove_btn)
+                            }
                         };
                         chip = chip
                             .key(combobox_chip_key(&self.key, id))
@@ -320,10 +332,25 @@ impl ErasedCombobox {
                             .tab_index(-1)
                             .keyboard_focus_only();
                         if !self.disabled {
-                            let toggle_access = Rc::clone(&self.access);
-                            let toggle_search_change = self.search_change.clone();
-                            let toggle_current = self.selected.first().cloned();
-                            let toggle_key = self.key.clone();
+                            if !self.read_only {
+                                let toggle_access = Rc::clone(&self.access);
+                                let toggle_search_change = self.search_change.clone();
+                                let toggle_current = self.selected.first().cloned();
+                                let toggle_key = self.key.clone();
+                                chip = chip.chain_on_press(TxHandler::from_erased(
+                                    move |mut s, tx| {
+                                        let cleared = toggle_combobox(
+                                            toggle_access(s.reborrow()),
+                                            toggle_current.as_deref(),
+                                            &toggle_key,
+                                            tx,
+                                        );
+                                        if cleared && let Some(cb) = &toggle_search_change {
+                                            cb(s, "", tx);
+                                        }
+                                    },
+                                ));
+                            }
                             let focus_access = Rc::clone(&self.access);
                             let focus_id = id.to_owned();
                             let key_access = Rc::clone(&self.access);
@@ -333,17 +360,6 @@ impl ErasedCombobox {
                             let key_labels = self.labels.clone();
                             let key_remove = remove_handler.clone();
                             chip = chip
-                                .chain_on_press(TxHandler::from_erased(move |mut s, tx| {
-                                    let cleared = toggle_combobox(
-                                        toggle_access(s.reborrow()),
-                                        toggle_current.as_deref(),
-                                        &toggle_key,
-                                        tx,
-                                    );
-                                    if cleared && let Some(cb) = &toggle_search_change {
-                                        cb(s, "", tx);
-                                    }
-                                }))
                                 .chain_on_focus_change_handler(BoolHandler::from_erased(
                                     move |s, is_focused, _tx| {
                                         focus_access(s).sync_focused_chip(&focus_id, is_focused);
@@ -351,8 +367,16 @@ impl ErasedCombobox {
                                 ))
                                 .chain_on_key_handler(KeyHandler::from_erased(
                                     move |mut s, ev, tx| {
-                                        match handle_combobox_chip_key(
-                                            key_access(s.reborrow()),
+                                        if (read_only || key_remove.is_none())
+                                            && ev.mods == Mods::default()
+                                            && matches!(ev.key, Key::Backspace | Key::Delete)
+                                        {
+                                            return true;
+                                        }
+                                        let state = key_access(s.reborrow());
+                                        let effective_open = !read_only && state.is_open();
+                                        match handle_combobox_chip_key_with(
+                                            state,
                                             &key_name,
                                             &key_selected,
                                             index,
@@ -360,6 +384,7 @@ impl ErasedCombobox {
                                             &key_labels,
                                             ev,
                                             tx,
+                                            effective_open,
                                         ) {
                                             ComboboxChipKeyOutcome::Ignored => false,
                                             ComboboxChipKeyOutcome::Handled => true,
@@ -379,12 +404,15 @@ impl ErasedCombobox {
                         let trig_access = Rc::clone(&self.access);
                         let trig_key = self.key.clone();
                         t = t.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
-                            handle_combobox_trigger_chip_key(
-                                trig_access(s),
+                            let state = trig_access(s);
+                            let effective_open = !read_only && state.is_open();
+                            handle_combobox_trigger_chip_key_with(
+                                state,
                                 &trig_key,
                                 &selected_rc,
                                 ev,
                                 tx,
+                                effective_open,
                             )
                         }));
                     }
@@ -404,6 +432,12 @@ impl ErasedCombobox {
                 .label(name)
                 .disabled(self.disabled)
                 .focusable(!self.disabled);
+            if show_invalid {
+                trigger = trigger.invalid(true);
+            }
+            if read_only {
+                trigger = trigger.read_only(true);
+            }
             if self.multiple && !self.disabled {
                 trigger = trigger.tab_always(true);
             }
@@ -414,7 +448,7 @@ impl ErasedCombobox {
         if open && self.controls {
             trigger = trigger.controls(content_key(&self.key));
         }
-        if !self.disabled {
+        if !self.disabled && !self.read_only {
             let access = Rc::clone(&self.access);
             let search_change = self.search_change.clone();
             let current = if self.multiple {
@@ -423,7 +457,7 @@ impl ErasedCombobox {
                 self.current.clone()
             };
             let key = self.key.clone();
-            trigger = trigger.on_press(TxHandler::from_erased(move |mut s, tx| {
+            trigger = trigger.chain_on_press(TxHandler::from_erased(move |mut s, tx| {
                 let cleared = toggle_combobox(access(s.reborrow()), current.as_deref(), &key, tx);
                 if cleared && let Some(cb) = &search_change {
                     cb(s, "", tx);
@@ -486,7 +520,7 @@ impl ErasedCombobox {
             .on_edit_handler(EditLens::from_erased(pin_lens(move |s| {
                 edit_access(s).search_mut()
             })))
-            .on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
+            .chain_on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
                 let query = {
                     let state = change_access(s.reborrow());
                     on_combobox_search_change(
@@ -502,7 +536,7 @@ impl ErasedCombobox {
                     cb(s, &query, tx);
                 }
             }))
-            .on_input_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+            .chain_on_input_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
                 let cfg = ComboboxSearchKeyConfig {
                     close_on_choose,
                     backspace_remove: backspace_remove.as_deref(),
@@ -614,7 +648,7 @@ impl ErasedCombobox {
                                 visible_idx,
                             );
                         }))
-                        .on_press(TxHandler::from_erased(move |mut s, tx| {
+                        .chain_on_press(TxHandler::from_erased(move |mut s, tx| {
                             if close_on_choose {
                                 choose_access(s.reborrow()).close();
                             }
@@ -671,22 +705,22 @@ impl ErasedCombobox {
     }
 
     /// Pushes only the open popover's dismiss scrim and anchored dialog (`{key}-content`,
-    /// anchored to `{key}-trigger` with focus return) into `layer`. Does nothing while closed or
-    /// disabled.
+    /// anchored to `{key}-trigger` with focus return) into `layer`. Does nothing while closed,
+    /// disabled, or read-only.
     pub fn build_overlay(self, layer: &mut Vec<El>) {
-        if !self.state.is_open() || self.disabled {
+        if !self.state.is_open() || self.disabled || self.read_only {
             return;
         }
         let has_custom_trigger = self.trigger.is_some();
         let _anchor = self.build_open_popover(None, has_custom_trigger).build(layer);
     }
 
-    /// Builds the keyed trigger anchor in place and, while open and enabled, mounts the floating
-    /// search-and-listbox dialog into `layer`.
+    /// Builds the keyed trigger anchor in place and, while open, enabled, and editable, mounts the
+    /// floating search-and-listbox dialog into `layer`.
     pub fn build(mut self, layer: &mut Vec<El>) -> El {
         let has_custom_trigger = self.trigger.is_some();
         let trigger = self.make_trigger_el();
-        if !self.state.is_open() || self.disabled {
+        if !self.state.is_open() || self.disabled || self.read_only {
             anchor_trigger(trigger_key(&self.key), Some(trigger))
         } else {
             self.build_open_popover(Some(trigger), has_custom_trigger).build(layer)

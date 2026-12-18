@@ -93,7 +93,10 @@ impl Stylesheet {
                 matched.push(rule);
             }
         }
-        matched.sort_by_key(|r| (r.selector.specificity, r.source_order));
+        // `source_order` is strictly unique per parsed rule (`0..self.rules.len()`).
+        rune_core::sort::small_sort_unstable_by(&mut matched, |a, b| {
+            (a.selector.specificity, a.source_order) < (b.selector.specificity, b.source_order)
+        });
 
         for rule in &matched {
             for d in &rule.declarations {

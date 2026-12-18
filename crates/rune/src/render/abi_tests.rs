@@ -61,7 +61,7 @@ fn instance_word_indices_match_field_offsets() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wgsl_uniform_and_storage_layouts_match_rust() {
-    use rune_gpu::wgsl::{ValidatedModule, parse_and_validate, struct_layout};
+    use rune_wgsl::{ValidatedModule, parse_and_validate, struct_layout};
 
     let parse = |label: &str, source: &str| -> (ValidatedModule, ()) {
         let module = parse_and_validate(source).unwrap_or_else(|e| panic!("{label}: {e}"));
@@ -495,7 +495,7 @@ fn from_f32_and_bounds_handle_edge_floats_and_nans() {
         }
         let first = |v: f32| (v - 0.5).ceil();
         let c = i.clip;
-        if !(c[2] > c[0] && c[3] > c[1]) { return [0; 4]; }
+        if !(x1 > x0 && y1 > y0 && c[2] > c[0] && c[3] > c[1]) { return [0; 4]; }
         let px0 = first(x0).max((c[0] - 0.5).floor()).max(0.0);
         let py0 = first(y0).max((c[1] - 0.5).floor()).max(0.0);
         let px1 = first(x1).min((c[2] + 0.5).ceil()).min(w as f32);
@@ -840,7 +840,7 @@ fn shader_consts_and_clip_radii_invariants() {
 #[test]
 fn wgsl_generated_constants_match_naga_ir() {
     use super::instance::shader_consts as sc;
-    use rune_gpu::wgsl::{
+    use rune_wgsl::{
         FieldBinding, Type, ValidatedModule, WgslCapabilities, parse_and_validate,
         parse_and_validate_with_caps, struct_layout,
     };
@@ -911,7 +911,7 @@ fn wgsl_generated_constants_match_naga_ir() {
 }
 
 /// Bit-exact Rust mirror of `unpack_f16` / `unpack_f16x2` in `clip.wgsl` and `video.wgsl`, checked against
-/// `half::f16::to_f32` across all 65,536 binary16 bit patterns (zeros, subnormals, normals,
+/// `rune_paint::f16_bits_to_f32` across all 65,536 binary16 bit patterns (zeros, subnormals, normals,
 /// infinities, and quiet/signaling NaNs).
 #[test]
 fn unpack_f16x2_matches_half_for_all_65536_inputs() {
@@ -931,7 +931,7 @@ fn unpack_f16x2_matches_half_for_all_65536_inputs() {
         let hi = lo.wrapping_mul(257).wrapping_add(0x5A3Cu16);
         let [got_lo, got_hi] = unpack_f16x2(u32::from(lo) | (u32::from(hi) << 16));
         for (bits, got) in [(lo, got_lo), (hi, got_hi)] {
-            let want = half::f16::from_bits(bits).to_f32();
+            let want = rune_paint::f16_bits_to_f32(bits);
             assert_eq!(got.to_bits(), want.to_bits(), "mismatch for f16 0x{bits:04x}");
         }
     }

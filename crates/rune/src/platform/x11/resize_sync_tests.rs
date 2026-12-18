@@ -289,7 +289,7 @@ fn x11_deferred_resize_and_roundtrip_wiring_stays_intact() {
             .unwrap_or_else(|e| panic!("read {rel}: {e}"))
     };
 
-    let geometry_rs = read("crates/rune/src/window/host/events/window/geometry.rs");
+    let geometry_rs = read("crates/rune-host/src/window/host/events/window/geometry.rs");
     assert_eq!(
         geometry_rs.matches("l.resize_or_stage_surface(").count(),
         3,
@@ -304,7 +304,7 @@ fn x11_deferred_resize_and_roundtrip_wiring_stays_intact() {
         "on_resized must reuse the reported size via Win::live_state_with_inner to avoid XGetGeometry",
     );
 
-    let draw_rs = read("crates/rune/src/window/host/draw.rs");
+    let draw_rs = read("crates/rune-host/src/window/host/draw.rs");
     assert!(
         draw_rs.contains("fn prepare_surface_for_acquire(&mut self)"),
         "draw.rs must expose WindowFrame::prepare_surface_for_acquire",
@@ -314,20 +314,20 @@ fn x11_deferred_resize_and_roundtrip_wiring_stays_intact() {
         "prepare_surface_for_acquire must reconcile pending X11 resizes when live geometry reverted",
     );
 
-    let quiet_rs = read("crates/rune/src/window/host/draw/quiet.rs");
+    let quiet_rs = read("crates/rune-host/src/window/host/draw/quiet.rs");
     assert!(
         quiet_rs.contains("l.has_pending_surface_resize()"),
         "WindowFrame::check_unchanged must refuse to skip while an X11 resize is staged",
     );
-    let frame_rs = read("crates/rune/src/window/host/draw/frame.rs");
+    let frame_rs = read("crates/rune-host/src/window/host/draw/frame.rs");
     assert!(
         frame_rs.contains("self.prepare_surface_for_acquire()"),
         "WindowFrame::acquire must call prepare_surface_for_acquire before acquiring a drawable",
     );
 
     for path in [
-        "crates/rune/src/window/host/create/surface.rs",
-        "crates/rune/src/window/host/gpu_loss.rs",
+        "crates/rune-host/src/window/host/create/surface.rs",
+        "crates/rune-host/src/window/host/gpu_loss.rs",
     ] {
         let src = read(path);
         assert!(
@@ -336,16 +336,16 @@ fn x11_deferred_resize_and_roundtrip_wiring_stays_intact() {
         );
     }
 
-    let helpers_rs = read("crates/rune/src/window/helpers.rs");
+    let helpers_rs = read("crates/rune-host/src/window/helpers.rs");
     let sync_idx = helpers_rs
-        .find("pub(crate) fn sync_screen_origin_core(")
+        .find("pub fn sync_screen_origin_core(")
         .unwrap_or_else(|| panic!("locate sync_screen_origin_core"));
     let sync_body = &helpers_rs[sync_idx..];
     let non_mac_idx = sync_body
         .find(r#"#[cfg(not(target_os = "macos"))]"#)
         .unwrap_or_else(|| panic!("locate non-macOS branch of sync_screen_origin_core"));
     let non_mac_end = sync_body[non_mac_idx..]
-        .find("pub(crate) fn backing_scale(")
+        .find("pub fn backing_scale(")
         .unwrap_or_else(|| panic!("locate end of sync_screen_origin_core"));
     let non_mac_branch = &sync_body[non_mac_idx..non_mac_idx + non_mac_end];
     assert_eq!(
@@ -358,9 +358,45 @@ fn x11_deferred_resize_and_roundtrip_wiring_stays_intact() {
         "sync_screen_origin_core must not re-query inner_position() via screen_origin(window)",
     );
 
-    let wm_state_rs = read("crates/rune/src/platform/x11/wm_state.rs");
+    let wm_state_rs = read("crates/rune-host/src/platform/x11/wm_state.rs");
     assert!(
-        wm_state_rs.contains("q.wm_state_atoms.get()"),
-        "wm_state.rs must reuse cached EWMH/GTK atoms stored on X11Connection",
+        wm_state_rs.contains("window.read_x11_wm_properties()")
+            && !wm_state_rs.contains("intern_atom"),
+        "wm_state.rs must delegate to window.read_x11_wm_properties() instead of interning atoms per read",
+    );
+
+    let x11_platform_rs = read("crates/rune-window/src/platform/x11.rs");
+    assert!(
+        x11_platform_rs.contains("x11_ops::read_wm_properties(&w.inner)"),
+        "rune-window WindowExtX11::read_x11_wm_properties must delegate to x11_ops::read_wm_properties",
+    );
+
+    let x11_ops_rs = read("crates/rune-window/src/unix/x11/ops.rs");
+    let read_props_start = x11_ops_rs
+        .find("pub(crate) fn read_wm_properties(")
+        .expect("locate x11_ops::read_wm_properties");
+    let read_props_end = x11_ops_rs[read_props_start..]
+        .find("pub(crate) fn set_input_shape_on(")
+        .expect("locate end of x11_ops::read_wm_properties");
+    let read_props_body = &x11_ops_rs[read_props_start..read_props_start + read_props_end];
+    assert!(
+        read_props_body.contains("inner.xconn.atoms()") && !read_props_body.contains("intern_atom"),
+        "x11_ops::read_wm_properties must reuse cached XConnection atoms without interning",
+    );
+
+    let x11_conn_rs = read("crates/rune-window/src/unix/x11/connection.rs");
+    let atoms_fn_start = x11_conn_rs
+        .find("pub(crate) fn atoms(&self) -> &Atoms")
+        .expect("locate XConnection::atoms");
+    let atoms_fn_end = x11_conn_rs[atoms_fn_start..]
+        .find("pub(crate) fn default_screen_index(")
+        .expect("locate end of XConnection::atoms");
+    let atoms_fn_body = &x11_conn_rs[atoms_fn_start..atoms_fn_start + atoms_fn_end];
+    assert!(
+        x11_conn_rs.contains("atoms: Box<Atoms>,")
+            && x11_conn_rs.contains("Atoms::new(&xcb)")
+            && atoms_fn_body.contains("&self.atoms")
+            && !atoms_fn_body.contains("intern_atom"),
+        "XConnection must intern Atoms once on connect and return the cached table from atoms()",
     );
 }

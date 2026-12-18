@@ -18,7 +18,7 @@
 
 use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
-use rune_render::effect_warm::WebEffectWarmContext;
+use crate::render::effect_warm::WebEffectWarmContext;
 use crate::render::{PrewarmEffects, Renderer};
 
 #[wasm_bindgen(module = "/src/platform/web/pipelines.js")]
@@ -163,14 +163,14 @@ pub(super) async fn warm(
         }
     };
     drop(discovered);
-    let pipelines = match wasm_bindgen_futures::JsFuture::from(settled).await {
+    let pipelines = match rune_core::web_promise::JsFuture::from(settled).await {
         Ok(p) => p,
         Err(_) => {
             end_replay(&diverted);
             return None;
         }
     };
-    let scopes = wasm_bindgen_futures::JsFuture::from(settled_scopes).await.unwrap_or(JsValue::UNDEFINED);
+    let scopes = rune_core::web_promise::JsFuture::from(settled_scopes).await.unwrap_or(JsValue::UNDEFINED);
     if shared.quitting.load(Ordering::Acquire) {
         end_replay(&diverted);
         return None;
@@ -210,10 +210,10 @@ pub(super) async fn warm(
     // Phase 2 (detached post-handover background warm): kick off optional effect pipeline compiles
     // in a background microtask so handover and Frame 1 never wait on unused blur/backdrop shaders.
     if !effects.is_empty() && !shared.quitting.load(Ordering::Acquire) {
-        let ctx = renderer.core.web_effect_warm_context();
+        let ctx = renderer.web_effect_warm_context();
         let bg_device = device.clone();
         let bg_shared = std::sync::Arc::clone(shared);
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             warm_effects_after_core(bg_device, ctx, effects, bg_shared);
         });
     }
@@ -339,7 +339,7 @@ pub(super) fn warm_effects_after_core(
         let weak_cache = weak_cache.clone();
         let shared = std::sync::Arc::clone(&shared);
         let remaining = std::rc::Rc::clone(&remaining);
-        wasm_bindgen_futures::spawn_local(async move {
+        rune_core::web_promise::spawn_local(async move {
             struct CleanupGuard {
                 diverted: std::rc::Rc<JsValue>,
                 remaining: std::rc::Rc<std::cell::Cell<usize>>,
@@ -357,7 +357,7 @@ pub(super) fn warm_effects_after_core(
                 diverted: std::rc::Rc::clone(&diverted),
                 remaining,
             };
-            let Ok(pipelines) = wasm_bindgen_futures::JsFuture::from(settled).await else {
+            let Ok(pipelines) = rune_core::web_promise::JsFuture::from(settled).await else {
                 return;
             };
             if pipelines.is_null() || pipelines.is_undefined() {
@@ -408,70 +408,26 @@ pub(super) enum WebGlWarm {
     Aborted,
 }
 
-#[cfg(all(feature = "webgl", feature = "vendored-wgpu-hal"))]
-#[allow(unsafe_code)]
-fn supports_parallel_compile(device: &rune_gpu::Device) -> bool {
-    // SAFETY: `as_hal` borrows the underlying GLES HAL device without modifying ownership.
-    unsafe {
-        device
-            .as_hal::<rune_gpu::hal::api::Gles>()
-            .is_some_and(|hal| hal.supports_parallel_shader_compile())
-    }
+#[cfg(feature = "webgl")]
+fn supports_parallel_compile(_device: &rune_gpu::Device) -> bool {
+    false
 }
 
-#[cfg(all(feature = "webgl", feature = "vendored-wgpu-hal"))]
-#[allow(unsafe_code)]
-fn set_defer_links(device: &rune_gpu::Device, defer: bool) {
-    // SAFETY: toggles the atomic deferred-link flag on the GLES HAL device.
-    unsafe {
-        if let Some(hal) = device.as_hal::<rune_gpu::hal::api::Gles>() {
-            hal.set_defer_program_links(defer);
-        }
-    }
-}
-
-#[cfg(all(feature = "webgl", feature = "vendored-wgpu-hal"))]
-#[allow(unsafe_code)]
-fn pending_links(device: &rune_gpu::Device) -> usize {
-    // SAFETY: reads the count of pending deferred links without issuing GL queries.
-    unsafe {
-        device
-            .as_hal::<rune_gpu::hal::api::Gles>()
-            .map_or(0, |hal| hal.pending_deferred_links())
-    }
-}
-
-#[cfg(all(feature = "webgl", feature = "vendored-wgpu-hal"))]
-#[allow(unsafe_code)]
-fn poll_links(device: &rune_gpu::Device) -> super::super::gl_links::LinkPollOutcome {
-    // SAFETY: non-blocking `COMPLETION_STATUS_KHR` poll on the current thread's GLES device.
-    let status = unsafe {
-        device
-            .as_hal::<rune_gpu::hal::api::Gles>()
-            .map(|hal| hal.poll_deferred_links())
-            .unwrap_or_default()
-    };
-    super::super::gl_links::LinkPollOutcome {
-        pending: status.pending,
-        error: status.error,
-        context_lost: status.context_lost,
-    }
-}
-
-// Without Rune's vendored wgpu-hal the GLES device has no parallel-compile or deferred-link
-// switch; every pipeline links synchronously.
-#[cfg(all(feature = "webgl", not(feature = "vendored-wgpu-hal")))]
-fn supports_parallel_compile(_device: &rune_gpu::Device) -> bool { false }
-
-#[cfg(all(feature = "webgl", not(feature = "vendored-wgpu-hal")))]
+#[cfg(feature = "webgl")]
 fn set_defer_links(_device: &rune_gpu::Device, _defer: bool) {}
 
-#[cfg(all(feature = "webgl", not(feature = "vendored-wgpu-hal")))]
-fn pending_links(_device: &rune_gpu::Device) -> usize { 0 }
+#[cfg(feature = "webgl")]
+fn pending_links(_device: &rune_gpu::Device) -> usize {
+    0
+}
 
-#[cfg(all(feature = "webgl", not(feature = "vendored-wgpu-hal")))]
+#[cfg(feature = "webgl")]
 fn poll_links(_device: &rune_gpu::Device) -> super::super::gl_links::LinkPollOutcome {
-    super::super::gl_links::LinkPollOutcome { pending: 0, error: None, context_lost: false }
+    super::super::gl_links::LinkPollOutcome {
+        pending: 0,
+        error: None,
+        context_lost: false,
+    }
 }
 
 #[cfg(feature = "webgl")]

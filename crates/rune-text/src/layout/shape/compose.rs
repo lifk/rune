@@ -21,32 +21,61 @@ use crate::layout::span::LIGATURES_OFF;
 use crate::{HIDDEN_SIZE, LineHeightMode, PILL_BARE, PILL_BOX, SPAN_BOX, Span, SpanStyle};
 
 
-/// Resolves a CSS family list into a stack-inline [`FamilyStack`] (`[FamilyId; 8]`).
+fn push_resolved_family(
+    fonts: &FontCollection,
+    aliases: &FamilyAliases,
+    fam: &FontFamilyName<'_>,
+    out: &mut FamilyStack,
+) {
+    match fam {
+        FontFamilyName::Named(name) => {
+            let resolved = aliases.resolve_name(fonts, name.as_ref());
+            if let Some(id) = fonts.family_id(resolved.as_ref()) {
+                if !out.as_slice().contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        FontFamilyName::Generic(g) => {
+            for id in fonts.generic_families(*g) {
+                if !out.as_slice().contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a CSS family list into a stack-inline [`FamilyStack`] (`[FamilyId; 8]`), treating all
+/// resolved entries as explicit.
 pub(crate) fn resolve_family_stack(
     fonts: &FontCollection,
     aliases: &FamilyAliases,
     stack: &[FontFamilyName<'_>],
 ) -> FamilyStack {
+    resolve_family_stack_split(fonts, aliases, stack, stack.len())
+}
+
+/// Like [`resolve_family_stack`], marking IDs introduced by the leading `primary_len` raw entries
+/// (captured when `stack` was constructed) as explicit and the remaining fallback tail as
+/// non-explicit so CJK script fallbacks run ahead of symbol/math tails while explicit duplicates
+/// stay explicit.
+pub(crate) fn resolve_family_stack_split(
+    fonts: &FontCollection,
+    aliases: &FamilyAliases,
+    stack: &[FontFamilyName<'_>],
+    primary_len: usize,
+) -> FamilyStack {
+    let split = primary_len.min(stack.len());
     let mut out = FamilyStack::new();
-    for fam in stack {
-        match fam {
-            FontFamilyName::Named(name) => {
-                let resolved = aliases.resolve_name(fonts, name.as_ref());
-                if let Some(id) = fonts.family_id(resolved.as_ref()) {
-                    if !out.as_slice().contains(&id) {
-                        out.push(id);
-                    }
-                }
-            }
-            FontFamilyName::Generic(g) => {
-                for id in fonts.generic_families(*g) {
-                    if !out.as_slice().contains(&id) {
-                        out.push(id);
-                    }
-                }
-            }
-        }
+    for fam in &stack[..split] {
+        push_resolved_family(fonts, aliases, fam, &mut out);
     }
+    let explicit = out.len();
+    for fam in &stack[split..] {
+        push_resolved_family(fonts, aliases, fam, &mut out);
+    }
+    out.set_explicit_len(explicit);
     out
 }
 
@@ -139,9 +168,9 @@ impl SpanArena {
         if events.is_empty() {
             return Vec::new();
         }
-        cuts.sort_unstable();
+        rune_core::sort::sort_usize(&mut cuts);
         cuts.dedup();
-        events.sort_unstable_by_key(|&(s, _, idx)| (s, idx));
+        rune_core::sort::small_sort_unstable_by(&mut events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
 
         let mut active: Vec<(usize, usize)> = Vec::new();
         let mut ev_cursor = 0usize;
@@ -272,7 +301,7 @@ pub(super) fn push_inline_boxes(
         }
     }
     out.extend_from_slice(&scratch.placed_boxes);
-    out.sort_by_key(|b| b.index);
+    rune_core::sort::sort_by_u64_key_stable(out, |b| b.index as u64);
 }
 
 /// Computes the default OpenType feature list for a paragraph matching
@@ -518,8 +547,9 @@ pub(super) fn push_span_props(
         }
     }
 
-    for (range, stack) in &scratch.resolved_styles.families {
-        let fi = arena.intern_families(resolve_family_stack(fonts, aliases, stack));
+    for (i, (range, stack)) in scratch.resolved_styles.families.iter().enumerate() {
+        let primary_len = scratch.resolved_styles.family_primary_lens.get(i).copied().unwrap_or(stack.len());
+        let fi = arena.intern_families(resolve_family_stack_split(fonts, aliases, stack, primary_len));
         arena.push(range.clone(), Prop::Families(fi));
     }
     for (range, feats) in &scratch.resolved_styles.features {
@@ -534,5 +564,8 @@ pub(super) fn push_span_props(
         mapped.extend_from_slice(feats);
         let fi = arena.intern_features(mapped);
         arena.push(range.clone(), Prop::Features(fi));
+    }
+    for &(ref range, lang) in &scratch.resolved_styles.locales {
+        arena.push(range.clone(), Prop::Locale(Some(lang)));
     }
 }

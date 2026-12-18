@@ -26,6 +26,11 @@ pub struct ComboboxChipState<'a> {
     pub focused: bool,
     /// Whether the owning combobox is disabled.
     pub disabled: bool,
+    /// Whether the owning combobox is effectively read-only.
+    ///
+    /// `disabled(true)` overrides `read_only(true)`, so `read_only` is `false` when `disabled` is
+    /// `true`, matching existing built-in chip rendering.
+    pub read_only: bool,
 }
 
 /// Localizable accessible labels and polite live-region announcements for multi-select chips.
@@ -176,6 +181,13 @@ impl ComboboxChipRemove {
         &self.label
     }
 
+    /// Returns whether this chip's remove button is disabled (for example when the owning combobox
+    /// is disabled or read-only).
+    #[inline]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     /// Wires `button` with canonical key, `role("button")`, localized label, disabled state,
     /// `.focusable(false)` (preserving the accessibility node without adding a Tab stop), and the
     /// removal + polite announcement press handler.
@@ -189,14 +201,14 @@ impl ComboboxChipRemove {
         if !self.disabled {
             if let Some(handler) = self.on_press {
                 let announcement = self.announcement;
-                btn = btn.on_press(TxHandler::from_erased(move |s, tx| {
+                btn = btn.chain_on_press(TxHandler::from_erased(move |s, tx| {
                     if let Some(msg) = &announcement {
                         tx.announce(msg.clone(), LiveRegion::Polite);
                     }
                     handler.call(s, tx);
                 }));
             } else {
-                btn = btn.on_press(TxHandler::any(|_| {}));
+                btn = btn.chain_on_press(TxHandler::any(|_| {}));
             }
         }
         btn
@@ -228,11 +240,12 @@ fn focus_chip(state: &mut ComboboxState, key: &str, id: &str, tx: &mut Tx) {
     tx.focus(combobox_chip_key(key, id), true);
 }
 
-fn return_focus_from_chips(state: &mut ComboboxState, key: &str, tx: &mut Tx) {
+fn return_focus_from_chips(state: &mut ComboboxState, key: &str, open: bool, tx: &mut Tx) {
     state.set_focused_chip(None);
-    if state.is_open() {
+    if open {
         state.search.focused = true;
     } else {
+        state.search.focused = false;
         tx.focus(value_trigger_key(key), true);
     }
 }
@@ -249,6 +262,24 @@ pub fn handle_combobox_chip_key(
     ev: &KeyEvent,
     tx: &mut Tx,
 ) -> ComboboxChipKeyOutcome {
+    let open = state.is_open();
+    handle_combobox_chip_key_with(state, key, selected, index, label, labels, ev, tx, open)
+}
+
+/// Variant of [`handle_combobox_chip_key`] taking the effective popover `open` state (for example
+/// `!disabled && !read_only && state.is_open()`) so exiting the trailing chip while an overlay is
+/// suppressed returns focus to the trigger instead of targeting an unmounted search field.
+pub fn handle_combobox_chip_key_with(
+    state: &mut ComboboxState,
+    key: &str,
+    selected: &[String],
+    index: usize,
+    label: &str,
+    labels: &ComboboxLabels,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    open: bool,
+) -> ComboboxChipKeyOutcome {
     if ev.mods != Mods::default() || index >= selected.len() {
         return ComboboxChipKeyOutcome::Ignored;
     }
@@ -264,7 +295,7 @@ pub fn handle_combobox_chip_key(
         if index + 1 < selected.len() {
             focus_chip(state, key, &selected[index + 1], tx);
         } else {
-            return_focus_from_chips(state, key, tx);
+            return_focus_from_chips(state, key, open, tx);
         }
         return ComboboxChipKeyOutcome::Handled;
     }
@@ -290,7 +321,7 @@ pub fn handle_combobox_chip_key(
             } else if index + 1 < selected.len() {
                 focus_chip(state, key, &selected[index + 1], tx);
             } else {
-                return_focus_from_chips(state, key, tx);
+                return_focus_from_chips(state, key, open, tx);
             }
             if let Some(msg) = labels.removed_announcement(label) {
                 tx.announce(msg, LiveRegion::Polite);
@@ -354,10 +385,25 @@ pub fn handle_combobox_trigger_chip_key(
     ev: &KeyEvent,
     tx: &mut Tx,
 ) -> bool {
+    let open = state.is_open();
+    handle_combobox_trigger_chip_key_with(state, key, selected, ev, tx, open)
+}
+
+/// Variant of [`handle_combobox_trigger_chip_key`] taking the effective popover `open` state (for
+/// example `!disabled && !read_only && state.is_open()`) so arrow-key entry into chips remains
+/// available when a read-only combobox suppresses a programmatically opened overlay.
+pub fn handle_combobox_trigger_chip_key_with(
+    state: &mut ComboboxState,
+    key: &str,
+    selected: &[String],
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    open: bool,
+) -> bool {
     if state.focused_chip().is_some_and(|id| !selected.iter().any(|s| s == id)) {
         state.set_focused_chip(None);
     }
-    if state.is_open()
+    if open
         || selected.is_empty()
         || ev.mods != Mods::default()
         || !tx.key_on_focused()

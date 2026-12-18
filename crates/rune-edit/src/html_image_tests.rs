@@ -246,10 +246,12 @@ fn quote_aware_tag_scan_and_attribute_escaping_round_trip() {
     });
     assert_eq!(decoded_alt.as_deref(), Some("A & <B> > \"C\" 'D'\t\r\n"));
 
-    // Unquoted `src` with `/` path segments (and self-closing `/>`) must not truncate at `/`.
+    // Unquoted `src` with `/` path segments must not truncate at `/`; per HTML5 §13.2.5.38, a
+    // trailing `/` immediately before `>` stays part of the unquoted value, while whitespace
+    // before `/>` terminates the attribute.
     let mut unquoted = Vec::new();
     let _ = TextEdit::from_html_with_images(
-        "<p><img src=images/photo.png alt=photo> <img src=https://example.com/a.png/> <img src=images/photo.png/ alt=dir></p>",
+        "<p><img src=images/photo.png alt=photo> <img src=https://example.com/a.png/> <img src=https://example.com/a.png /> <img src=images/photo.png/ alt=dir></p>",
         |src, alt| {
             unquoted.push((src.to_owned(), alt.map(str::to_owned)));
             Some(HtmlPill::from_alt("img:u", alt))
@@ -259,6 +261,7 @@ fn quote_aware_tag_scan_and_attribute_escaping_round_trip() {
         unquoted,
         [
             ("images/photo.png".to_owned(), Some("photo".to_owned())),
+            ("https://example.com/a.png/".to_owned(), None),
             ("https://example.com/a.png".to_owned(), None),
             ("images/photo.png/".to_owned(), Some("dir".to_owned())),
         ]
@@ -460,4 +463,181 @@ fn quote_aware_tag_scan_is_linear_on_hostile_unclosed_quotes() {
         let _ = e.to_html_with_images(|id, label| Some(HtmlImage::new(id).pill_alt(label)));
         assert!(t.elapsed().as_secs() < 10, "hostile input took {:?}", t.elapsed());
     }
+}
+
+#[test]
+fn rawtext_tags_with_multibyte_utf8_and_prefix_lookalikes_never_panic_or_close_early() {
+    let cases = [
+        ("a<script>const s = 'é🚀漢';</script>b", "ab"),
+        ("a<script>é</scripture>hidden</SCRIPT\t >b", "ab"),
+        ("a<script>é</scripté>hidden</script>b", "ab"),
+        ("a<script>é</script\u{00a0}>hidden</script>b", "ab"),
+        ("a<style>/*é🚀*/</stylex>hidden</StYlE/>b", "ab"),
+        ("a<head><title>café</title></header>hidden</HEAD foo>b", "ab"),
+        ("a<script>é🚀", "a"),
+        ("a<script>é</script", "a"),
+        ("a<script>é</script   ", "a"),
+        ("a<script>é</scripture>still", "a"),
+        ("a<script/>b", "ab"),
+        ("<script>é</script>", ""),
+    ];
+    for (html, expected) in cases {
+        let edit = TextEdit::from_html(html);
+        assert_eq!(edit.text, expected, "input: {html:?}");
+    }
+}
+
+#[test]
+fn pill_id_and_link_href_escape_control_chars_and_quotes_in_html_attributes() {
+    let raw_href = "https://ex.test/p?a=1&b='2'\"<3>\0\t\r\n4";
+    let raw_pill = "u:'1'\"<2>&\0\t\r\n";
+    let edit = TextEdit::from_parts(
+        "go @p",
+        vec![
+            MarkRange::new(0..2, Mark::Link(raw_href.to_owned())),
+            MarkRange::new(3..5, Mark::Pill(raw_pill.to_owned())),
+        ],
+        vec![Block::Paragraph],
+    );
+    let exported = edit.to_html();
+    assert_eq!(
+        exported,
+        concat!(
+            r#"<p><a href="https://ex.test/p?a=1&amp;b=&#39;2&#39;&quot;&lt;3&gt;&#9;&#13;&#10;4">go</a> "#,
+            r#"<span data-pill="u:&#39;1&#39;&quot;&lt;2&gt;&amp;&#9;&#13;&#10;">@p</span></p>"#,
+        )
+    );
+    assert!(!exported.contains(['\0', '\t', '\r', '\n']));
+
+    // `escape_html_attr` strips NUL and encodes `\t`/`\r`/`\n` plus HTML quotes and punctuation.
+    let round = TextEdit::from_html(&exported);
+    assert_eq!(round.text, "go @p");
+    assert_eq!(
+        round.marks(),
+        &[
+            MarkRange::new(0..2, Mark::Link("https://ex.test/p?a=1&b='2'\"<3>\t\r\n4".to_owned())),
+            MarkRange::new(3..5, Mark::Pill("u:'1'\"<2>&\t\r\n".to_owned())),
+        ]
+    );
+}
+
+#[test]
+fn self_closing_and_void_html_tags_do_not_leak_block_or_mark_state() {
+    // Self-closing block tags leave subsequent text as plain paragraphs.
+    for html in [
+        "<pre/>plain",
+        "<ul/>plain",
+        "<ol/>plain",
+        "<li/>plain",
+        "<blockquote/>plain",
+        "<h1/>plain",
+        "<pre/><ul/><ol/><li/><blockquote/><h1/>plain",
+    ] {
+        let edit = TextEdit::from_html(html);
+        assert_eq!(edit.blocks(), &[Block::Paragraph], "input: {html:?}");
+        assert!(edit.marks().is_empty(), "input: {html:?}");
+    }
+    assert_eq!(TextEdit::from_html("<ul/><ul><li>item</li></ul>").blocks(), TextEdit::from_html("<ul><li>item</li></ul>").blocks());
+    assert_eq!(TextEdit::from_html("<ol/><li>item</li>").blocks(), TextEdit::from_html("<li>item</li>").blocks());
+
+    // Self-closing inline tags and styled void tags leak or suppress zero marks.
+    for html in [
+        "<b/>plain",
+        r#"<a href="https://example.com"/>plain"#,
+        r#"<span data-pill="x"/>plain"#,
+        r#"<meta style="color:red">plain"#,
+        r#"<input style="font-weight:bold"/>plain"#,
+    ] {
+        let edit = TextEdit::from_html(html);
+        assert_eq!(edit.text, "plain", "input: {html:?}");
+        assert!(edit.marks().is_empty(), "input: {html:?}");
+    }
+
+    // Styled `<hr>` emits a rule without leaking bold onto following text.
+    let hr_styled = TextEdit::from_html(r#"<p>a</p><hr style="font-weight:bold"><p>b</p>"#);
+    assert_eq!(hr_styled.blocks(), &[Block::Paragraph, Block::Rule, Block::Paragraph]);
+    assert!(hr_styled.marks().is_empty());
+
+    // Self-closing suppression inside `<b>` neither drops nor splits the enclosing `0..2` bold range.
+    let unsplit = TextEdit::from_html(r#"<b>a<b style="font-weight:normal"/>b</b>"#);
+    assert_eq!(unsplit.text, "ab");
+    assert_eq!(unsplit.marks(), &[MarkRange::new(0..2, Mark::Bold)]);
+
+    // Valid void tags (`<hr>`, `<hr/>`, `<br/>`, `<img/>`) keep existing behavior; `<hr/>` in `<pre>` is skipped.
+    assert_eq!(TextEdit::from_html("<p>a</p><hr/><p>b</p>").blocks(), &[Block::Paragraph, Block::Rule, Block::Paragraph]);
+    assert_eq!(TextEdit::from_html("<p>a<br/>b</p>").text, "a\nb");
+    let pre_hr = TextEdit::from_html("<pre>a<hr/>b</pre>");
+    assert_eq!(pre_hr.text, "ab");
+    assert_eq!(pre_hr.blocks(), &[Block::Code]);
+    let img = TextEdit::from_html_with_images(r#"<img src="https://example.com/a.png" alt="pic"/>"#, |_, alt| {
+        Some(HtmlPill::from_alt("img:1", alt))
+    });
+    assert_eq!(pills_of(&img), [(0..3, "img:1".to_owned())]);
+
+    // Flood of `<ul/>` stays bounded (no `list_stack` growth past `MAX_DEPTH`) and malformed `</StYlE/>` still closes.
+    let flood = format!("{}ok", "<ul/>".repeat(10_000));
+    let edit = TextEdit::from_html(&flood);
+    assert_eq!(edit.text, "ok");
+    assert_eq!(edit.blocks(), &[Block::Paragraph]);
+    assert_eq!(TextEdit::from_html("a<style>hidden</StYlE/>b").text, "ab");
+
+    // Unquoted attribute ending in `/` is part of the attribute value, not a self-closing slash.
+    let link = TextEdit::from_html("<a href=https://example.com/>link</a>");
+    assert_eq!(link.text, "link");
+    assert_eq!(link.marks(), &[MarkRange::new(0..4, Mark::Link("https://example.com/".to_owned()))]);
+
+    // Quoted attribute followed by `/` and unquoted attribute separated by whitespace before `/` are self-closing.
+    for html in [
+        r#"<a href="https://example.com/"/>after"#,
+        "<a href=https://example.com/ />after",
+    ] {
+        let edit = TextEdit::from_html(html);
+        assert_eq!(edit.text, "after", "input: {html:?}");
+        assert!(edit.marks().is_empty(), "input: {html:?}");
+    }
+}
+
+#[test]
+fn void_tag_unquoted_attrs_preserve_trailing_slash() {
+    let mut imgs = Vec::new();
+    let html = concat!(
+        "<img src=https://example.com/photo/>",
+        "<img src=https://example.com/a.png alt=foo/>",
+        r#"<img src="https://example.com/a.png"/>"#,
+        r#"<img src="https://example.com/a.png" />"#,
+        "<img src=https://example.com/a.png />",
+        "<img src=https://example.com/a.png/ />",
+        r#"<img src="https://example.com/a.png"//>"#,
+        "after",
+    );
+    let edit = TextEdit::from_html_with_images(html, |src, alt| {
+        imgs.push((src.to_owned(), alt.map(str::to_owned)));
+        None
+    });
+    assert_eq!(edit.text, "after");
+    assert!(edit.marks().is_empty());
+    assert_eq!(
+        imgs,
+        [
+            ("https://example.com/photo/".to_owned(), None),
+            (
+                "https://example.com/a.png".to_owned(),
+                Some("foo/".to_owned())
+            ),
+            ("https://example.com/a.png".to_owned(), None),
+            ("https://example.com/a.png".to_owned(), None),
+            ("https://example.com/a.png".to_owned(), None),
+            ("https://example.com/a.png/".to_owned(), None),
+            ("https://example.com/a.png".to_owned(), None),
+        ]
+    );
+
+    for br in ["<br>", "<br/>", "<br />", "<br//>"] {
+        let e = TextEdit::from_html(&format!("<p>a{br}b</p>"));
+        assert_eq!(e.text, "a\nb", "input: {br:?}");
+    }
+    assert_eq!(
+        TextEdit::from_html("<p>a</p><hr/><p>b</p>").blocks(),
+        &[Block::Paragraph, Block::Rule, Block::Paragraph]
+    );
 }

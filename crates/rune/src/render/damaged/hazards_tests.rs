@@ -350,6 +350,7 @@ fn striped_bg(size: (u32, u32)) -> Vec<Instance> {
 #[test]
 fn gpu_partial_damage_backdrop_blur_disjoint_overlap_and_changes() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -430,6 +431,7 @@ fn gpu_partial_damage_backdrop_blur_disjoint_overlap_and_changes() {
 #[test]
 fn gpu_partial_damage_aborts_for_cascading_overlapping_backdrop_blurs() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -475,6 +477,7 @@ fn gpu_partial_damage_aborts_for_cascading_overlapping_backdrop_blurs() {
 #[test]
 fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_core::element_shader::register_element_shader_render();
     let size = (320, 160);
     let clear = [0.06, 0.06, 0.09, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -492,7 +495,7 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     let far_dirty = [[238u32, 58, 36, 36]];
     let b1 = blurred(6.0, [1.0, 0.2, 0.2, 1.0], [0.2, 0.2, 1.0, 1.0]);
     for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b1, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
-    assert!(!renderer.layers.in_place(), "global Layers::in_place stays false for blurred layer");
+    assert!(!renderer.layers_fx().in_place(), "global Layers::in_place stays false for blurred layer");
     let b2 = blurred(6.0, [1.0, 0.2, 0.2, 1.0], [0.2, 1.0, 0.2, 1.0]);
     let (px_b2, d_b2) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&far_dirty), clear, size);
     assert_eq!(d_b2, Ok(KeptDraw::Partial));
@@ -559,7 +562,7 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     renderer.set_element_shaders(&[draw_desc]);
     let sh1 = shader_scene([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
     let (_, d_seed) = render_armed_scene(&gpu, &mut renderer, atlas, &sh1, Some(&[[238, 78, 28, 28]]), clear, size);
-    assert!(!renderer.layers.in_place());
+    assert!(!renderer.layers_fx().in_place());
     assert_eq!(renderer.redraws_in_place(false), Err("layer"));
     assert_eq!(d_seed, Ok(KeptDraw::Whole));
     let sh2 = shader_scene([1.0, 0.0, 0.0, 1.0], [0.2, 0.4, 1.0, 1.0]);
@@ -583,6 +586,7 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
 #[test]
 fn gpu_arm_loop_keeps_partial_with_disjoint_blur_and_turned_layer_and_aborts_on_overlap() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -730,6 +734,7 @@ fn cull_runs_does_not_bridge_short_gap_across_layer_blur_or_effect() {
 #[test]
 fn gpu_partial_damage_rejects_root_backdrop_blur_when_dst_lacks_copy_src() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -890,6 +895,7 @@ fn check_hazards_prefix_allows_halo_only_when_after_blur_and_outside_rect() {
 #[test]
 fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (220, 200);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());

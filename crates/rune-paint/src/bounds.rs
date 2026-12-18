@@ -2,6 +2,8 @@
 //! damage and isolated layers count (`damage_quad_bounds`, `layer_bounds`) and the pixels it
 //! covers (`pixel_bounds`).
 
+#![forbid(unsafe_code)]
+
 use crate::instance::{Instance, KIND_GLYPH, KIND_SLOT_LUT, Kind, kind_slot};
 use crate::shader_consts;
 
@@ -172,13 +174,19 @@ impl LayerTransform {
 
     #[inline]
     pub fn inverse_bounds(self, r: [f32; 4]) -> Option<[f32; 4]> {
+        if !r.iter().all(|v| v.is_finite()) || r[2] < r[0] || r[3] < r[1] {
+            return None;
+        }
         match self {
-            Self::Rotate { angle, pivot } => {
-                self.is_finite().then(|| turned_bounds(r, -angle, pivot))
-            }
-            Self::Affine(m) => invert_affine_2x3(m).map(|inv| affine_bounds(r, inv)),
+            Self::Rotate { angle, pivot } => self
+                .is_finite()
+                .then(|| turned_bounds(r, -angle, pivot))
+                .filter(|b| b.iter().all(|v| v.is_finite())),
+            Self::Affine(m) => invert_affine_2x3(m)
+                .map(|inv| affine_bounds(r, inv))
+                .filter(|b| b.iter().all(|v| v.is_finite())),
             Self::Perspective(h) => crate::homography::invert_homography_3x3(h)
-                .map(|inv| crate::homography::homography_bounds_f64(r, inv).unwrap_or([0.0; 4])),
+                .and_then(|inv| crate::homography::homography_bounds_f64(r, inv)),
         }
     }
 
@@ -234,36 +242,66 @@ pub fn unturn_point_2x3(m: [f32; 6], [qx, qy]: [f32; 2]) -> Option<[f32; 2]> {
 }
 
 /// The upright bounds of edges `r` (`[x0, y0, x1, y1]`) transformed by row-major 2×3 affine `m`.
+/// Returns `[f32::NAN; 4]` if any input component or transformed corner is `NaN`, and `[0.0; 4]`
+/// if `r` is strictly inverted.
 #[cold]
 #[inline(never)]
 pub fn affine_bounds(r: [f32; 4], m: [f32; 6]) -> [f32; 4] {
+    if r.iter().any(|v| v.is_nan()) || m.iter().any(|v| v.is_nan()) {
+        return [f32::NAN; 4];
+    }
+    if r[2] < r[0] || r[3] < r[1] {
+        return [0.0; 4];
+    }
     let [a, b, c, d, tx, ty] = m;
     let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
     for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
         let (qx, qy) = (a * x + b * y + tx, c * x + d * y + ty);
+        if qx.is_nan() || qy.is_nan() {
+            return [f32::NAN; 4];
+        }
         out = [out[0].min(qx), out[1].min(qy), out[2].max(qx), out[3].max(qy)];
     }
     out
 }
 
 /// The upright bounds of edges `r` (`[x0, y0, x1, y1]`) turned `angle` radians clockwise about `p`.
+/// Returns `[f32::NAN; 4]` if `angle` is non-finite or any input/transformed corner is `NaN`, and
+/// `[0.0; 4]` if `r` is strictly inverted.
 #[cold]
 #[inline(never)]
 pub fn turned_bounds(r: [f32; 4], angle: f32, p: [f32; 2]) -> [f32; 4] {
+    if r.iter().any(|v| v.is_nan()) || !angle.is_finite() || p[0].is_nan() || p[1].is_nan() {
+        return [f32::NAN; 4];
+    }
+    if r[2] < r[0] || r[3] < r[1] {
+        return [0.0; 4];
+    }
     let (sn, c) = angle.sin_cos();
     let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
     for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
         let (dx, dy) = (x - p[0], y - p[1]);
         let (qx, qy) = (p[0] + c * dx - sn * dy, p[1] + sn * dx + c * dy);
+        if qx.is_nan() || qy.is_nan() {
+            return [f32::NAN; 4];
+        }
         out = [out[0].min(qx), out[1].min(qy), out[2].max(qx), out[3].max(qy)];
     }
     out
 }
 
 /// The upright bounds of a glyph rect `[x, y, w, h]` turned `angle` radians about its centre.
+/// Returns `[f32::NAN; 4]` if any `rect` entry is `NaN` or `angle` is non-finite, and `[0.0; 4]`
+/// if `rect` has non-positive width or height.
 #[cold]
 #[inline(never)]
 fn turned_glyph_bounds(rect: [f32; 4], angle: f32) -> [f32; 4] {
+    if rect.iter().any(|v| v.is_nan()) || !angle.is_finite() {
+        return [f32::NAN; 4];
+    }
+    if rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return [0.0; 4];
+    }
     let (sin, cos) = angle.sin_cos();
     let (w, h) = (cos.abs() * rect[2] + sin.abs() * rect[3], sin.abs() * rect[2] + cos.abs() * rect[3]);
     let lo = [rect[0] + (rect[2] - w) * 0.5, rect[1] + (rect[3] - h) * 0.5];
@@ -274,10 +312,25 @@ fn turned_glyph_bounds(rect: [f32; 4], angle: f32) -> [f32; 4] {
 /// Kept inline: it makes no calls (no extra XMM spills) and fires on banded rects/shadows.
 #[inline(always)]
 fn clamp_band(rect: [f32; 4], uv: [f32; 4], lo0: f32, lo1: f32, hi0: f32, hi1: f32) -> (f32, f32, f32, f32) {
-    let lo0 = lo0.max(rect[0] + uv[0]);
-    let lo1 = lo1.max(rect[1] + uv[1]);
-    let hi0 = hi0.min(rect[0] - uv[2]).max(lo0);
-    let hi1 = hi1.min(rect[1] + uv[3]).max(lo1);
+    let bx0 = rect[0] + uv[0];
+    let by0 = rect[1] + uv[1];
+    let bx1 = rect[0] - uv[2];
+    let by1 = rect[1] + uv[3];
+    if lo0.is_nan()
+        || lo1.is_nan()
+        || hi0.is_nan()
+        || hi1.is_nan()
+        || bx0.is_nan()
+        || by0.is_nan()
+        || bx1.is_nan()
+        || by1.is_nan()
+    {
+        return (f32::NAN, f32::NAN, f32::NAN, f32::NAN);
+    }
+    let lo0 = lo0.max(bx0);
+    let lo1 = lo1.max(by0);
+    let hi0 = hi0.min(bx1).max(lo0);
+    let hi1 = hi1.min(by1).max(lo1);
     (lo0, lo1, hi0, hi1)
 }
 
@@ -315,7 +368,7 @@ impl Instance {
     fn glyph_bounds(&self, rot_pad: f32) -> (f32, f32, f32, f32) {
         if self.params[0] != 0.0 {
             let [x0, y0, x1, y1] = turned_glyph_bounds(self.rect, self.params[0]);
-            if rot_pad != 0.0 {
+            if rot_pad != 0.0 && x1 > x0 && y1 > y0 {
                 (x0 - rot_pad, y0 - rot_pad, x1 + rot_pad, y1 + rot_pad)
             } else {
                 (x0, y0, x1, y1)
@@ -404,10 +457,15 @@ impl Instance {
     /// content-size scaling).
     #[inline]
     pub fn affine(mut self, mat: [f32; 6]) -> Self {
-        self.params[3] = LAYER_AFFINE_PARAM;
-        self.border = [mat[0], mat[1], mat[2], mat[3]];
-        self.uv[0] = mat[4];
-        self.uv[1] = mat[5];
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            if self.is_perspective_layer() || self.layer_fade_stops().is_some() {
+                self.fill[..3].fill(0.0);
+            }
+            self.params[3] = LAYER_AFFINE_PARAM;
+            self.border = [mat[0], mat[1], mat[2], mat[3]];
+            self.uv[0] = mat[4];
+            self.uv[1] = mat[5];
+        }
         self
     }
 
@@ -418,13 +476,15 @@ impl Instance {
     /// `fill[0..3] = [h20, h21, h22]` (preserving `fill[3]` for layer opacity).
     #[inline]
     pub fn perspective(mut self, h: [f32; 9]) -> Self {
-        self.params[3] = crate::homography::LAYER_PERSPECTIVE_PARAM;
-        self.border = [h[0], h[1], h[3], h[4]];
-        self.uv[0] = h[2];
-        self.uv[1] = h[5];
-        self.fill[0] = h[6];
-        self.fill[1] = h[7];
-        self.fill[2] = h[8];
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            self.params[3] = crate::homography::LAYER_PERSPECTIVE_PARAM;
+            self.border = [h[0], h[1], h[3], h[4]];
+            self.uv[0] = h[2];
+            self.uv[1] = h[5];
+            self.fill[0] = h[6];
+            self.fill[1] = h[7];
+            self.fill[2] = h[8];
+        }
         self
     }
 
@@ -458,6 +518,9 @@ impl Instance {
     #[inline]
     #[doc(hidden)]
     pub fn layer_transform(&self) -> Option<LayerTransform> {
+        if !matches!(self.kind(), Some(Kind::Layer)) {
+            return None;
+        }
         if self.is_affine_layer() {
             Some(LayerTransform::Affine([
                 self.border[0], self.border[1], self.border[2], self.border[3],
@@ -506,7 +569,12 @@ impl Instance {
             fast
         } else {
             let k = kind_index_nonzero(bits);
-            let grow = Self::grow_from(&LAYER_GROW, k, self.params[2]);
+            let p2 = if k == Kind::Effect.as_u8() as usize {
+                self.params[2].max(0.0)
+            } else {
+                self.params[2]
+            };
+            let grow = Self::grow_from(&LAYER_GROW, k, p2);
             let (lo0, lo1, hi0, hi1) = Self::expanded_rect::<true>(self.rect, grow);
             if k == Kind::Shadow.as_u8() as usize && self.uv[2] < 0.0 {
                 clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
@@ -514,12 +582,20 @@ impl Instance {
                 (lo0, lo1, hi0, hi1)
             }
         };
-        (x0.max(self.clip[0]), y0.max(self.clip[1]), x1.min(self.clip[2]), y1.min(self.clip[3]))
+        let c = self.clip;
+        if !(x1 > x0 && y1 > y0 && c[2] > c[0] && c[3] > c[1]) {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let (ox0, oy0, ox1, oy1) = (x0.max(c[0]), y0.max(c[1]), x1.min(c[2]), y1.min(c[3]));
+        if !(ox1 > ox0 && oy1 > oy0) {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        (ox0, oy0, ox1, oy1)
     }
 
     /// Device-pixel bounds `[x0, y0, x1, y1]` this instance contributes to an enclosing isolated
     /// layer (`render/layers.rs`), intersected with `self.clip`. Includes non-uber records painted
-    /// in the layer pass (`Kind::Effect` with bleed `params[2] + 1`, `Kind::BackdropBlur` with `1`).
+    /// in the layer pass (`Kind::Effect` with bleed `params[2].max(0) + 1`, `Kind::BackdropBlur` with `1`).
     #[inline]
     pub fn layer_bounds(&self) -> [f32; 4] {
         if matches!(self.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
@@ -531,28 +607,43 @@ impl Instance {
 
     /// The pixels `[x0, y0, x1, y1)` whose centres lie in the quad `shader.wgsl` (`base_vs`) draws
     /// for this instance, within the reach of its clip and a `w × h` target. Empty (`[0; 4]`) for
-    /// records that rasterize nothing in the uber shader.
+    /// records that rasterize nothing in the uber shader, non-positive targets, or `NaN` bounds.
     #[inline]
     #[doc(hidden)]
     pub fn pixel_bounds(&self, w: i32, h: i32) -> [i32; 4] {
+        if w <= 0 || h <= 0 {
+            return [0; 4];
+        }
         // A rotated glyph gets a 1 px margin for trig rounding between CPU and GPU.
         let Some((x0, y0, x1, y1)) = self.bounds_core::<false>(1.0) else { return [0; 4] };
         // Centres in [lo, hi): the rasterizer's top-left rule.
-        // `ceil(a).min(ceil(b)) == ceil(a.min(b))` for all floats (including NaN), and when
-        // `x0 >= c[0]` or `c[0] <= 0.5` the clip floor cannot exceed `ceil(x0 - 0.5).max(0.0)`.
+        // Reject empty, inverted, or `NaN` quad/clip bounds so `.max`/`.min` cannot mask `NaN`
+        // into viewport edges; infinite spans such as `[-inf, +inf]` still clamp cleanly below.
+        // `ceil(a).min(ceil(b)) == ceil(a.min(b))`, and when `x0 >= c[0]` or `c[0] <= 0.5` the
+        // clip floor cannot exceed `ceil(x0 - 0.5).max(0.0)`.
         let c = self.clip;
-        if !(c[2] > c[0] && c[3] > c[1]) {
+        if !(x1 > x0 && y1 > y0 && c[2] > c[0] && c[3] > c[1]) {
             return [0; 4];
         }
         let x0_ceil = (x0 - 0.5).ceil();
         let y0_ceil = (y0 - 0.5).ceil();
         let px0 = if x0 >= c[0] || c[0] <= 0.5 { x0_ceil } else { x0_ceil.max((c[0] - 0.5).floor()) }.max(0.0);
         let py0 = if y0 >= c[1] || c[1] <= 0.5 { y0_ceil } else { y0_ceil.max((c[1] - 0.5).floor()) }.max(0.0);
-        let px1 = (x1 - 0.5).min(c[2] + 0.5).ceil().min(w as f32);
-        let py1 = (y1 - 0.5).min(c[3] + 0.5).ceil().min(h as f32);
-        if !(px1 > px0 && py1 > py0) {
+        let px1 = (x1 - 0.5).min(c[2] + 0.5).ceil();
+        let py1 = (y1 - 0.5).min(c[3] + 0.5).ceil();
+        // Cast with saturating `f32 as i32` before clamping to `0..=w` / `0..=h` so rounding
+        // `w`/`h` through `f32` past `2^24` cannot drop the last column/row or exceed the target.
+        let ix0 = (px0 as i32).clamp(0, w);
+        let iy0 = (py0 as i32).clamp(0, h);
+        let ix1 = (px1 as i32).clamp(0, w);
+        let iy1 = (py1 as i32).clamp(0, h);
+        if !(ix1 > ix0 && iy1 > iy0) {
             return [0; 4];
         }
-        [px0 as i32, py0 as i32, px1 as i32, py1 as i32]
+        [ix0, iy0, ix1, iy1]
     }
 }
+
+#[cfg(test)]
+#[path = "bounds_tests.rs"]
+mod bounds_tests;

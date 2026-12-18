@@ -9,13 +9,10 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use rune_core::fx::FxHashMap;
-use x11rb::connection::{Connection, RequestConnection};
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, WindowClass,
+use rune_x11::{
+    self as x11, Event as XEvent, XcbConn,
+    xproto::{AtomEnum, CreateWindowAux, EventMask, PropMode, WindowClass},
 };
-use x11rb::rust_connection::RustConnection;
-use x11rb::wrapper::ConnectionExt as _;
 
 use super::{
     AtomCache, IncrSender, x11_save_targets_names, x11_selection_atom, x11_should_save_targets,
@@ -45,7 +42,7 @@ pub(super) struct Atoms {
     utf8_string: u32,
     string: u32,
     text: u32,
-    prop_data: u32,
+    prop_data: [u32; 4],
     prop_save: u32,
     prop_ts: u32,
 }
@@ -64,7 +61,7 @@ struct ActiveIncr {
 }
 
 pub(super) struct X11State {
-    pub(super) conn: RustConnection,
+    pub(super) conn: XcbConn,
     pub(super) window: u32,
     pub(super) atoms: Atoms,
     pub(super) owned_kind: SelectionKind,
@@ -72,6 +69,7 @@ pub(super) struct X11State {
     atom_cache: AtomCache,
     owned: Option<OwnedOffer>,
     incrs: FxHashMap<(u32, u32), ActiveIncr>,
+    next_prop_slot: usize,
 }
 
 impl X11State {
@@ -80,7 +78,7 @@ impl X11State {
     }
 
     pub(super) fn connect_selection(owned_kind: SelectionKind) -> Option<Self> {
-        let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let (conn, screen_num) = XcbConn::connect(None).ok()?;
         let screen = conn.setup().roots.get(screen_num)?;
         let window = conn.generate_id().ok()?;
         let aux = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
@@ -113,7 +111,12 @@ impl X11State {
             utf8_string: intern(b"UTF8_STRING")?,
             string: u32::from(AtomEnum::STRING),
             text: intern(b"TEXT")?,
-            prop_data: intern(b"RUNE_CLIPBOARD_DATA")?,
+            prop_data: [
+                intern(b"RUNE_CLIPBOARD_DATA_0")?,
+                intern(b"RUNE_CLIPBOARD_DATA_1")?,
+                intern(b"RUNE_CLIPBOARD_DATA_2")?,
+                intern(b"RUNE_CLIPBOARD_DATA_3")?,
+            ],
             prop_save: intern(b"RUNE_SAVE_TARGETS")?,
             prop_ts: intern(b"RUNE_CLIPBOARD_TS")?,
         };
@@ -134,7 +137,10 @@ impl X11State {
             ("UTF8_STRING", atoms.utf8_string),
             ("STRING", atoms.string),
             ("TEXT", atoms.text),
-            ("RUNE_CLIPBOARD_DATA", atoms.prop_data),
+            ("RUNE_CLIPBOARD_DATA_0", atoms.prop_data[0]),
+            ("RUNE_CLIPBOARD_DATA_1", atoms.prop_data[1]),
+            ("RUNE_CLIPBOARD_DATA_2", atoms.prop_data[2]),
+            ("RUNE_CLIPBOARD_DATA_3", atoms.prop_data[3]),
             ("RUNE_SAVE_TARGETS", atoms.prop_save),
             ("RUNE_CLIPBOARD_TS", atoms.prop_ts),
         ]);
@@ -147,7 +153,14 @@ impl X11State {
             atom_cache,
             owned: None,
             incrs: FxHashMap::default(),
+            next_prop_slot: 0,
         })
+    }
+
+    fn next_read_property(&mut self) -> u32 {
+        let atom = self.atoms.prop_data[self.next_prop_slot];
+        self.next_prop_slot = (self.next_prop_slot + 1) % self.atoms.prop_data.len();
+        atom
     }
 
     pub(super) const fn owned_selection(&self) -> u32 {
@@ -159,7 +172,7 @@ impl X11State {
             return Some(atom);
         }
         let atom = self.conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom;
-        if atom != x11rb::NONE {
+        if atom != x11::NONE {
             self.atom_cache.insert(name.to_owned(), atom);
             Some(atom)
         } else {
@@ -183,11 +196,11 @@ impl X11State {
             .change_property8(PropMode::REPLACE, self.window, self.atoms.prop_ts, AtomEnum::STRING, &[])
             .is_err()
         {
-            return x11rb::CURRENT_TIME;
+            return x11::CURRENT_TIME;
         }
         self.conn.flush().ok();
         let deadline = rune_core::time::now() + Duration::from_millis(100);
-        let fd = self.conn.stream().as_raw_fd();
+        let fd = self.conn.as_raw_fd();
         loop {
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
                 if let XEvent::PropertyNotify(pn) = ev
@@ -200,13 +213,13 @@ impl X11State {
             }
             let rem = deadline.saturating_duration_since(rune_core::time::now());
             if rem.is_zero() {
-                return x11rb::CURRENT_TIME;
+                return x11::CURRENT_TIME;
             }
             let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
             // SAFETY: `fd` is the live X11 connection socket owned by `self.conn`.
             let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms(rem)) };
             if ret <= 0 {
-                return x11rb::CURRENT_TIME;
+                return x11::CURRENT_TIME;
             }
         }
     }
@@ -215,7 +228,7 @@ impl X11State {
         if let Some(old) = self.owned.take() {
             old.offer.fire_lost();
         }
-        self.incrs.clear();
+        self.clear_all_incrs();
         let selection = self.owned_selection();
         let ts = self.acquire_timestamp();
         self.conn
@@ -244,9 +257,9 @@ impl X11State {
         if let Some(old) = self.owned.take() {
             old.offer.fire_lost();
         }
-        self.incrs.clear();
+        self.clear_all_incrs();
         self.conn
-            .set_selection_owner(x11rb::NONE, self.owned_selection(), x11rb::CURRENT_TIME)
+            .set_selection_owner(x11::NONE, self.owned_selection(), x11::CURRENT_TIME)
             .map_err(|e| e.to_string())?;
         self.conn.flush().ok();
         Ok(())
@@ -265,8 +278,8 @@ impl X11State {
             .ok()
             .and_then(|c| c.reply().ok())
             .map(|r| r.owner)
-            .unwrap_or(x11rb::NONE);
-        if mgr_owner == x11rb::NONE {
+            .unwrap_or(x11::NONE);
+        if mgr_owner == x11::NONE {
             return;
         }
         let formats = owned.offer.formats();
@@ -294,7 +307,7 @@ impl X11State {
                 self.atoms.clipboard_manager,
                 self.atoms.save_targets,
                 self.atoms.prop_save,
-                x11rb::CURRENT_TIME,
+                x11::CURRENT_TIME,
             )
             .is_err()
         {
@@ -302,7 +315,7 @@ impl X11State {
         }
         self.conn.flush().ok();
         let deadline = rune_core::time::now() + SAVE_TARGETS_TIMEOUT;
-        let fd = self.conn.stream().as_raw_fd();
+        let fd = self.conn.as_raw_fd();
         loop {
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
                 if let XEvent::SelectionNotify(sn) = ev

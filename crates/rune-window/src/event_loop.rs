@@ -329,7 +329,7 @@ impl<T: Send + 'static> EventLoop<T> {
         #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
         {
             let _ = app;
-            log::warn!("EventLoopExtWebSys::spawn_app is only supported on the Web backend");
+            crate::diag_log!(warn, "EventLoopExtWebSys::spawn_app is only supported on the Web backend");
         }
     }
 }
@@ -568,7 +568,7 @@ impl<T: Send + 'static> EventLoopBuilder<T> {
                 target_os = "android",
                 target_os = "redox",
             )),
-            any(feature = "wayland", feature = "x11"),
+            any(feature = "wayland", feature = "wayland-core", feature = "x11"),
         ))]
         {
             return crate::unix::build_event_loop(&self.unix);

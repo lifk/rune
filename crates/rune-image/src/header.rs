@@ -9,7 +9,13 @@
 //! and ISOBMFF container). SVG is handled separately before this check. The same Chrome list
 //! applies in Safari and Firefox so an app accepts and refuses the same formats in every
 //! browser instead of relying on browser-specific decoders such as TIFF, HEIC/HEIF or JPEG 2000.
-use super::{ImageError, ImageLimits, RasterFormat, avif, jxl};
+use super::{ImageError, ImageLimits, RasterFormat};
+
+mod av1;
+pub(crate) mod bmff;
+pub(crate) mod exr_probe;
+pub(crate) mod jxl_probe;
+pub(crate) mod ktx2_probe;
 /// Maximum file prefix (in bytes) scanned for AVIF sequence (`avis`) container metadata.
 pub(super) const MAX_AVIS_SCAN_BYTES: usize = 256 * 1024;
 /// Maximum number of frames accepted in a web AVIF sequence (`avis`).
@@ -40,7 +46,7 @@ pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
 
 #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(super) fn check_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
-    if crate::exr::is_exr(bytes) || crate::heif::is_heif(bytes) {
+    if exr_probe::is_exr(bytes) || bmff::is_heif(bytes) {
         return Err(ImageError(
             "unsupported image format (web accepts only formats Chrome decodes)".into(),
         ));
@@ -68,19 +74,18 @@ pub(crate) fn probe_with_limits(
         check_ico(bytes, limits).map(|dims| (RasterFormat::Ico, dims))
     } else if let Some(kind) = avif_kind(bytes) {
         match kind {
-            AvifKind::Still => avif::dimensions_with_limits(bytes, limits),
+            AvifKind::Still => bmff::avif_dimensions_with_limits(bytes, limits),
             AvifKind::Sequence => check_avis(bytes, limits),
         }
         .map(|dims| (RasterFormat::Avif, dims))
-    } else if jxl::is_jxl(bytes) {
-        jxl::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Jxl, dims))
-    } else if crate::heif::is_heif(bytes) {
-        crate::heif::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Heif, dims))
-    } else if crate::exr::is_exr(bytes) {
-        crate::exr::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Exr, dims))
-    } else if crate::ktx2::is_ktx2(bytes) {
-        crate::ktx2::probe_dimensions_with_limits(bytes, limits)
-            .map(|dims| (RasterFormat::Ktx2, dims))
+    } else if jxl_probe::is_jxl(bytes) {
+        jxl_probe::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Jxl, dims))
+    } else if bmff::is_heif(bytes) {
+        bmff::heif_dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Heif, dims))
+    } else if exr_probe::is_exr(bytes) {
+        exr_probe::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Exr, dims))
+    } else if ktx2_probe::is_ktx2(bytes) {
+        ktx2_probe::probe_ktx2_dimensions(bytes, limits).map(|dims| (RasterFormat::Ktx2, dims))
     } else {
         Err(ImageError("unsupported image format (web accepts only formats Chrome decodes)".into()))
     }
@@ -183,43 +188,70 @@ fn check_jpeg(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageErro
     Err(invalid())
 }
 
+fn skip_gif_sub_blocks(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while let Some(&n) = bytes.get(i) {
+        i = i.checked_add(1)?;
+        if n == 0 {
+            return Some(i);
+        }
+        i = i.checked_add(usize::from(n)).filter(|&end| end <= bytes.len())?;
+    }
+    None
+}
+
 fn check_gif(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
     let invalid = || ImageError("invalid GIF header".into());
     let head = bytes.get(..10).ok_or_else(invalid)?;
     let w = u32::from(u16::from_le_bytes([head[6], head[7]]));
     let h = u32::from(u16::from_le_bytes([head[8], head[9]]));
     check_dimensions(w, h, limits)?;
-    let dims = (w, h);
-    // If the stream continues past the Logical Screen Descriptor, also bound the first image
-    // descriptor so a small logical screen cannot hide an oversized frame.
+    let mut dims = (w, h);
+    // Walk all reachable blocks past the Logical Screen Descriptor so a small logical screen or
+    // first frame cannot hide an oversized later frame.
     if bytes.len() < 13 { return Ok(dims); }
     let packed = bytes[10];
     let mut i = 13usize;
     if packed & 0x80 != 0 {
         let gct = 3usize << ((packed & 0x07) + 1);
-        i = match i.checked_add(gct) {
-            Some(next) if next <= bytes.len() => next,
-            _ => return Ok(dims),
+        let Some(next) = i.checked_add(gct).filter(|&end| end <= bytes.len()) else {
+            return Ok(dims);
         };
+        i = next;
     }
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&introducer) = bytes.get(i) {
+        match introducer {
+            0x00 => i += 1,
             0x21 => {
-                i = match i.checked_add(2) { Some(next) => next, None => return Ok(dims) };
-                while i < bytes.len() {
-                    let n = usize::from(bytes[i]);
-                    i += 1;
-                    if n == 0 { break; }
-                    i = match i.checked_add(n) { Some(next) => next, None => return Ok(dims) };
-                }
+                let Some(next) = i.checked_add(2).and_then(|start| skip_gif_sub_blocks(bytes, start)) else {
+                    break;
+                };
+                i = next;
             }
             0x2c => {
                 let desc = i.checked_add(10).and_then(|end| bytes.get(i + 1..end)).ok_or_else(invalid)?;
                 let fw = u32::from(u16::from_le_bytes([desc[4], desc[5]]));
                 let fh = u32::from(u16::from_le_bytes([desc[6], desc[7]]));
                 check_dimensions(fw, fh, limits)?;
-                return Ok(max_dims(dims, (fw, fh)));
+                dims = max_dims(dims, (fw, fh));
+                let frame_packed = desc[8];
+                i += 10;
+                if frame_packed & 0x80 != 0 {
+                    let lct = 3usize << ((frame_packed & 0x07) + 1);
+                    let Some(next) = i.checked_add(lct).filter(|&end| end <= bytes.len()) else {
+                        break;
+                    };
+                    i = next;
+                }
+                let Some(next) = i
+                    .checked_add(1)
+                    .filter(|&start| start <= bytes.len())
+                    .and_then(|start| skip_gif_sub_blocks(bytes, start))
+                else {
+                    break;
+                };
+                i = next;
             }
+            // Stop on the GIF trailer (0x3b) or any unknown block introducer.
             _ => break,
         }
     }
@@ -390,17 +422,16 @@ fn avif_kind(bytes: &[u8]) -> Option<AvifKind> {
     };
     let payload = bytes.get(hdr..end)?;
     let major = payload.get(0..4)?;
-    if major == b"avis" {
+    // Check up to 32 compatible brands, matching Chromium's AVIF sniffer; `avis` wins over `avif`
+    // (consistent with `bmff::avif_ftyp_brand`) so mixed-brand sequences route through `check_avis`.
+    let has_compat_avis = payload
+        .get(8..)
+        .is_some_and(|c| c.as_chunks::<4>().0.iter().take(32).any(|brand| brand == b"avis"));
+    if major == b"avis" || has_compat_avis {
         return Some(AvifKind::Sequence);
     }
     if major == b"avif" {
         return Some(AvifKind::Still);
-    }
-    // Check up to 32 compatible brands, matching Chromium's AVIF sniffer.
-    if payload.len() >= 12
-        && payload[8..].as_chunks::<4>().0.iter().take(32).any(|brand| brand == b"avis")
-    {
-        return Some(AvifKind::Sequence);
     }
     None
 }

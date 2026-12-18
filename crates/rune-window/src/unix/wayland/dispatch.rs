@@ -2,42 +2,43 @@
 
 use std::sync::atomic::Ordering;
 
-use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_region::{self, WlRegion};
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::{
+use rune_wayland::protocol::wl_buffer::{self, WlBuffer};
+use rune_wayland::protocol::wl_callback::{self, WlCallback};
+use rune_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_wayland::protocol::wl_region::{self, WlRegion};
+use rune_wayland::protocol::wl_shm::{self, WlShm};
+use rune_wayland::protocol::wl_shm_pool::{self, WlShmPool};
+use rune_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_wayland::{Connection, Dispatch, QueueHandle, WEnum};
+use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::{
     self, WpFractionalScaleManagerV1,
 };
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
-use wayland_protocols::wp::viewporter::client::wp_viewport::{self, WpViewport};
-use wayland_protocols::wp::viewporter::client::wp_viewporter::{self, WpViewporter};
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
+use rune_wayland::wp::viewporter::client::wp_viewport::{self, WpViewport};
+use rune_wayland::wp::viewporter::client::wp_viewporter::{self, WpViewporter};
+use rune_wayland::xdg::activation::v1::client::xdg_activation_token_v1::{
     self, XdgActivationTokenV1,
 };
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::{
+use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::{
     self, XdgActivationV1,
 };
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::{
+use rune_wayland::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::{
     self, ZxdgDecorationManagerV1,
 };
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
+use rune_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
     self, Mode as ZxdgDecoMode, ZxdgToplevelDecorationV1,
 };
-use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use rune_wayland::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use rune_wayland::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
+use rune_wayland::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use crate::event::WindowEvent;
 use crate::window::ActivationToken;
 
 use super::state::{ActivationTokenData, WaylandState, WindowObjectData};
+use super::window::FrameCallbackData;
 use super::window::configure::{XdgDecorationMode, XdgWindowStates, parse_wm_capabilities};
 use super::{logical_to_physical_rounded, make_window_id};
 
@@ -101,15 +102,31 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
     }
 }
 
-impl Dispatch<WlCallback, ()> for WaylandState {
+impl Dispatch<WlCallback, FrameCallbackData> for WaylandState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &WlCallback,
-        _event: wl_callback::Event,
-        _data: &(),
+        event: wl_callback::Event,
+        data: &FrameCallbackData,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        let wl_callback::Event::Done { .. } = event else {
+            return;
+        };
+        let matched = state.windows.get(&data.window_id).is_some_and(|win| {
+            win.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .frame_callback_received(data.callback_id)
+        });
+        if matched
+            && state
+                .redraw_flags
+                .get(&data.window_id)
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            state.dispatched_events = true;
+        }
     }
 }
 
@@ -232,6 +249,9 @@ impl Dispatch<XdgSurface, WindowObjectData> for WaylandState {
             let mut st = win.lock().unwrap();
             st.initial_configure_done = true;
             let outcome = st.apply_configure();
+            if outcome.occluded == Some(false) {
+                st.cancel_frame_callback();
+            }
             let phys = logical_to_physical_rounded(st.size, st.scale_factor);
             (outcome, phys)
         };

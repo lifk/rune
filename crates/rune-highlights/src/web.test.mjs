@@ -5,6 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+    DISABLED_LANG_IDS,
     ERR_OVER_MEMORY,
     ERR_REJECTED,
     ERR_TRAPPED,
@@ -18,6 +19,11 @@ import {
     WORKER_MAX_MEMORY_BYTES,
     WORKER_RECYCLE_MEMORY_BYTES,
     buildHighlightsWorkerScript,
+    FUEL_BASE,
+    FUEL_PER_BYTE,
+    disableEmbeddedAliases,
+    highlightsFuelBudget,
+    instrumentHighlightsFuel,
     isIdContinueBytes,
     isIdStartBytes,
     postHighlightsWorkerRequest,
@@ -28,16 +34,8 @@ import {
 } from './web.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ENV_RS_PATH = path.join(HERE, 'env.rs');
 const LANGS_RS_PATH = path.join(HERE, 'langs.rs');
 const HIGHLIGHTS_WASM_PATH = path.join(HERE, '..', 'vendor', 'highlights.wasm');
-
-function parseRustHexArray(src, constName) {
-    const re = new RegExp(`const\\s+${constName}:\\s*&\\[u32\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`);
-    const m = src.match(re);
-    assert.ok(m, `could not locate ${constName} in env.rs`);
-    return [...m[1].matchAll(/0x([0-9a-fA-F]+)/g)].map((hit) => Number.parseInt(hit[1], 16));
-}
 
 function parseLangId(langsRs, alias) {
     const m = langsRs.match(new RegExp(`\\("${alias}",\\s*(\\d+)\\)`));
@@ -93,15 +91,24 @@ function withGlobals(overrides, fn) {
         });
 }
 
-test('is_id_start and is_id_continue match env.rs including all 23 supplemental codepoints and BOM preservation', () => {
-    const envRs = fs.readFileSync(ENV_RS_PATH, 'utf8');
-    const rustStartOnly = parseRustHexArray(envRs, 'ID_START_ONLY');
-    const rustContinueOnly = parseRustHexArray(envRs, 'ID_CONTINUE_ONLY');
-
-    assert.equal(rustStartOnly.length, 23, 'env.rs ID_START_ONLY has 23 codepoints');
-    assert.equal(rustContinueOnly.length, 19, 'env.rs ID_CONTINUE_ONLY has 19 codepoints');
-    assert.deepEqual([...ID_START_ONLY], rustStartOnly, 'web.js ID_START_ONLY matches env.rs exactly');
-    assert.deepEqual([...ID_CONTINUE_ONLY], rustContinueOnly, 'web.js ID_CONTINUE_ONLY matches env.rs exactly');
+test('is_id_start and is_id_continue match Unicode ID_Start / ID_Continue (incl. 23/19 UAX #31 supplemental codepoints) and BOM preservation', () => {
+    // UAX #31 `ID_Start \ XID_Start` (23) and `ID_Continue \ XID_Continue` (19); native `env.rs`
+    // resolves full Unicode `ID_Start` / `ID_Continue` directly via `rune-unicode`.
+    const expectedStartOnly = [
+        0x037a, 0x0e33, 0x0eb3, 0x309b, 0x309c,
+        0xfc5e, 0xfc5f, 0xfc60, 0xfc61, 0xfc62, 0xfc63,
+        0xfdfa, 0xfdfb,
+        0xfe70, 0xfe72, 0xfe74, 0xfe76, 0xfe78, 0xfe7a, 0xfe7c, 0xfe7e,
+        0xff9e, 0xff9f,
+    ];
+    const expectedContinueOnly = [
+        0x037a, 0x309b, 0x309c,
+        0xfc5e, 0xfc5f, 0xfc60, 0xfc61, 0xfc62, 0xfc63,
+        0xfdfa, 0xfdfb,
+        0xfe70, 0xfe72, 0xfe74, 0xfe76, 0xfe78, 0xfe7a, 0xfe7c, 0xfe7e,
+    ];
+    assert.deepEqual([...ID_START_ONLY], expectedStartOnly, 'web.js ID_START_ONLY has the 23 supplemental codepoints');
+    assert.deepEqual([...ID_CONTINUE_ONLY], expectedContinueOnly, 'web.js ID_CONTINUE_ONLY has the 19 supplemental codepoints');
 
     const enc = new TextEncoder();
     const checkStart = (str) => {
@@ -113,23 +120,29 @@ test('is_id_start and is_id_continue match env.rs including all 23 supplemental 
         return isIdContinueBytes(b, 0, b.byteLength);
     };
 
-    // Every single one of the 23 supplemental ID_START_ONLY codepoints must return 1.
-    for (const cp of rustStartOnly) {
+    const reIdStart = /^\p{ID_Start}$/u;
+    const reIdContinue = /^[\u200C\u200D\p{ID_Continue}]$/u;
+
+    // Every single one of the 23 supplemental ID_START_ONLY codepoints must match both the shim and Unicode `ID_Start`/`ID_Continue`.
+    for (const cp of expectedStartOnly) {
         const ch = String.fromCodePoint(cp);
-        assert.equal(
-            checkStart(ch),
-            1,
-            `U+${cp.toString(16).toUpperCase()} must satisfy is_id_start`,
-        );
+        assert.equal(reIdStart.test(ch), true, `U+${cp.toString(16).toUpperCase()} must be \\p{ID_Start}`);
+        assert.equal(checkStart(ch), 1, `U+${cp.toString(16).toUpperCase()} must satisfy is_id_start`);
+        assert.equal(checkCont(ch), 1, `U+${cp.toString(16).toUpperCase()} must satisfy is_id_continue`);
     }
-    // Every single one of the 19 supplemental ID_CONTINUE_ONLY codepoints must return 1.
-    for (const cp of rustContinueOnly) {
+    // Every single one of the 19 supplemental ID_CONTINUE_ONLY codepoints must match both the shim and Unicode `ID_Continue`.
+    for (const cp of expectedContinueOnly) {
         const ch = String.fromCodePoint(cp);
-        assert.equal(
-            checkCont(ch),
-            1,
-            `U+${cp.toString(16).toUpperCase()} must satisfy is_id_continue`,
-        );
+        assert.equal(reIdContinue.test(ch), true, `U+${cp.toString(16).toUpperCase()} must be \\p{ID_Continue}`);
+        assert.equal(checkCont(ch), 1, `U+${cp.toString(16).toUpperCase()} must satisfy is_id_continue`);
+    }
+    // Full behavioral parity against ECMAScript Unicode `ID_Start` / `ID_Continue` across representative BMP & astral ranges.
+    for (const [lo, hi] of [[0x0000, 0x0400], [0x0e00, 0x0f00], [0x2000, 0x2070], [0x3040, 0x30ff], [0xfe50, 0xffff], [0x1d400, 0x1d460]]) {
+        for (let cp = lo; cp <= hi; cp++) {
+            const ch = String.fromCodePoint(cp);
+            assert.equal(checkStart(ch), reIdStart.test(ch) ? 1 : 0, `start parity U+${cp.toString(16)}`);
+            assert.equal(checkCont(ch), reIdContinue.test(ch) ? 1 : 0, `continue parity U+${cp.toString(16)}`);
+        }
     }
 
     // ZWNJ (U+200C) and ZWJ (U+200D) continue identifiers but do not start them.
@@ -171,14 +184,17 @@ test('is_id_start and is_id_continue match env.rs including all 23 supplemental 
     assert.equal(isIdStartBytes(enc.encode('0a'), 0, 1), 0);
 });
 
-test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 62, serialized > 2 MiB recycle, isolated live lines, 8 MiB threshold, and pagehide/pageshow/CSP', async () => {
+test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 145, Twig/BSL, serialized > 2 MiB recycle, isolated live lines, 8 MiB threshold, and pagehide/pageshow/CSP', async () => {
     const langsRs = fs.readFileSync(LANGS_RS_PATH, 'utf8');
     const RUST_LANG_ID = parseLangId(langsRs, 'rust');
     const PYTHON_LANG_ID = parseLangId(langsRs, 'python');
-    assert.equal(RUST_LANG_ID, 62, 'Rust language id in langs.rs must be 62');
+    const TWIG_LANG_ID = parseLangId(langsRs, 'twig');
+    const BSL_LANG_ID = parseLangId(langsRs, 'bsl');
+    assert.equal(RUST_LANG_ID, 145, 'Rust language id in langs.rs must be 145');
 
     const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
     const compiledModule = await WebAssembly.compile(wasmBytes);
+    const fueledModule = await WebAssembly.compile(instrumentHighlightsFuel(wasmBytes));
 
     // Direct reference instances for bit-exact output comparison.
     function makeRefInstance() {
@@ -191,6 +207,9 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
                 is_id_continue(ptr, len) {
                     return refMem ? isIdContinueBytes(new Uint8Array(refMem.buffer), ptr, len) : 0;
                 },
+                fence_language() { return 0; },
+                fence_lex() { return 0; },
+                lex_line() { return 0; },
             },
         });
         refMem = inst.exports.memory;
@@ -199,14 +218,15 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
 
     function runDirectOneShot(langId, src) {
         const ex = makeRefInstance();
+        const inputPtr = Number(ex.inputPtr.value) >>> 0;
         const bytes = new TextEncoder().encode(src);
-        const need = (1 + Math.ceil((bytes.byteLength + 96) / 65536)) * 65536;
+        const need = Math.ceil((inputPtr + bytes.byteLength + 96) / 65536) * 65536;
         if (ex.memory.buffer.byteLength < need) {
             ex.memory.grow(Math.ceil((need - ex.memory.buffer.byteLength) / 65536));
         }
         const u8 = new Uint8Array(ex.memory.buffer);
-        u8.set(bytes, 65536);
-        u8[65536 + bytes.byteLength] = 0;
+        u8.set(bytes, inputPtr);
+        u8[inputPtr + bytes.byteLength] = 0;
         u8[0] = langId;
         u8[1] = 3;
         new DataView(ex.memory.buffer).setUint32(2, bytes.byteLength, true);
@@ -300,7 +320,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
             const readyP = new Promise((r) => { readyResolve = r; });
 
             const handle = spawnHighlightsWorker(
-                compiledModule,
+                fueledModule,
                 () => readyResolve(true),
                 () => readyResolve(false),
                 (frame, fatal) => {
@@ -350,6 +370,14 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
             const resPy = await send(3, makeHighlightPayload(OP_HIGHLIGHT, PYTHON_LANG_ID, pySrc));
             assert.equal(resPy.kind, WIRE_KIND_REPLY_OK);
             assert.deepEqual(resPy.body, runDirectOneShot(PYTHON_LANG_ID, pySrc));
+            const twigSrc = '{% for item in items %}{{ item.name }}{% endfor %}\n';
+            const resTwig = await send(31, makeHighlightPayload(OP_HIGHLIGHT, TWIG_LANG_ID, twigSrc));
+            assert.equal(resTwig.kind, WIRE_KIND_REPLY_OK);
+            assert.deepEqual(resTwig.body, runDirectOneShot(TWIG_LANG_ID, twigSrc));
+            const bslSrc = 'Процедура Тест()\n    Сообщить("Привет");\nКонецПроцедуры\n';
+            const resBsl = await send(32, makeHighlightPayload(OP_HIGHLIGHT, BSL_LANG_ID, bslSrc));
+            assert.equal(resBsl.kind, WIRE_KIND_REPLY_OK);
+            assert.deepEqual(resBsl.body, runDirectOneShot(BSL_LANG_ID, bslSrc));
             assert.equal(instantiateCount, 2, 'One-shot instance remained clean after isolated live job');
 
             // 3. Back-to-back concurrent posts across a > 2 MiB async re-instantiation must
@@ -417,7 +445,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
     }, async () => {
         let initErrCalled = false;
         const h = spawnHighlightsWorker(
-            compiledModule,
+            fueledModule,
             () => {},
             () => { initErrCalled = true; },
             () => {},
@@ -432,10 +460,222 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
     await withGlobals({ Worker: undefined }, async () => {
         assert.equal(supportsHighlightsWorker(), false);
         let initErrCalled = false;
-        const h = spawnHighlightsWorker(compiledModule, () => {}, () => { initErrCalled = true; }, () => {}, () => {});
+        const h = spawnHighlightsWorker(fueledModule, () => {}, () => { initErrCalled = true; }, () => {}, () => {});
         assert.equal(h, null);
         assert.equal(initErrCalled, true);
     });
 
     assert.equal(ERR_TRAPPED, 2);
+});
+
+test('disableEmbeddedAliases patches only disabled lexer entries and prevents worker stalls', async () => {
+    const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
+    const mod = await WebAssembly.compile(wasmBytes);
+    const fueledMod = await WebAssembly.compile(instrumentHighlightsFuel(wasmBytes));
+    assert.equal(disableEmbeddedAliases(new Uint8Array(0)), false);
+    assert.equal(disableEmbeddedAliases(new Uint8Array(128)), false);
+
+    const inst = await WebAssembly.instantiate(mod, {
+        env: { is_id_start: () => 0, is_id_continue: () => 0, fence_language: () => 0, fence_lex: () => 0, lex_line: () => 0 },
+    });
+    const mem = new Uint8Array(inst.exports.memory.buffer);
+    // Tampered tables must return false without mutating a single byte.
+    for (const tamper of [
+        (b) => { b[7307] = 'x'.charCodeAt(0); }, // "rst" -> "rsx"
+        (b) => { b[7016] = 9; },                 // extra disabled ID
+        (b) => { b[6976 + 38] ^= 0xff; },        // corrupt header end offset
+        (b) => { b[6976 + 4] = 57; },            // unaligned bucket
+    ]) {
+        const copy = new Uint8Array(mem);
+        tamper(copy);
+        const snap = new Uint8Array(copy);
+        assert.equal(disableEmbeddedAliases(copy), false);
+        assert.deepEqual(copy, snap, 'failed patch must leave memory untouched');
+    }
+    assert.equal(disableEmbeddedAliases(mem), true);
+    assert.equal(disableEmbeddedAliases(mem), false);
+    for (const addr of [7304, 7755, 7890, 8140, 8788, 9620]) {
+        assert.equal(mem[addr], 0, `expected alias slot ${addr} zeroed`);
+    }
+
+    // Verify all 186 remaining active lexers complete on real VT/FF inputs, plus nested fences.
+    const ex = inst.exports;
+    const input = Number(ex.inputPtr.value);
+    const runHl = (lang, src) => {
+        const b = Buffer.from(src, 'utf8');
+        const u8 = new Uint8Array(ex.memory.buffer);
+        u8.set(b, input);
+        u8[input + b.length] = 0;
+        u8[0] = lang;
+        u8[1] = 3;
+        new DataView(ex.memory.buffer).setUint32(2, b.length, true);
+        ex.highlight();
+        return new DataView(ex.memory.buffer).getUint32(10, true);
+    };
+    const bt = '```';
+    const langsRs = fs.readFileSync(LANGS_RS_PATH, 'utf8');
+    const md = parseLangId(langsRs, 'markdown');
+    const mdx = parseLangId(langsRs, 'mdx');
+    const org = parseLangId(langsRs, 'org');
+    for (const [id, src] of [
+        [md, `${bt}rst\n\x0c\n${bt}\n`],
+        [md, `${bt}rst\n\x0b\n${bt}\n`],
+        [md, `${bt}asciidoc\n\x0c\n${bt}\n`],
+        [md, `${bt}adoc\n\x0b\n${bt}\n`],
+        [md, `${bt}restructuredtext\n\x0c\n${bt}\n`],
+        [mdx, `${bt}rst\n\x0c\n${bt}\n`],
+        [md, `${bt}imba\n<[----\n${bt}\n`],
+        [md, `${bt}imba\n<[----`],
+        [md, `${bt}marko\n<a ==\x0c\n${bt}\n`],
+        [md, `${bt}marko\n<a ==\x0c`],
+        [mdx, `${bt}imba\n<[----\n${bt}\n`],
+        [mdx, `${bt}marko\n<a ==\x0c\n${bt}\n`],
+        [org, `#+BEGIN_SRC imba\n<[----\n#+END_SRC\n`],
+        [org, `#+BEGIN_SRC marko\n<a ==\x0c\n#+END_SRC\n`],
+        [org, `#+BEGIN_SRC rst\n\x0c\n#+END_SRC\n`],
+        [org, `#+BEGIN_SRC asciidoc\n\x0b\n#+END_SRC\n`],
+    ]) {
+        assert.ok(runHl(id, src) >= 0);
+    }
+    assert.ok(runHl(md, `${bt}rust\nfn x(){}\n${bt}\n`) > 0);
+    for (let id = 1; id <= 190; id++) {
+        if (DISABLED_LANG_IDS.includes(id)) continue;
+        for (const s of ['\x0c', '\x0b', '\x0ca\n', '\x0ba\n', '<[----', '<a ==\x0c', '<[', '<a ==']) runHl(id, s);
+    }
+
+    // Verify worker script rejects disabled IDs and patches instances for nested fences.
+    const script = buildHighlightsWorkerScript();
+    const replies = new Map();
+    let readyResolve;
+    const ready = new Promise((r) => { readyResolve = r; });
+    const workerSelf = {
+        onmessage: null,
+        postMessage(msg) {
+            if (msg && msg.kind === 'ready') readyResolve();
+            else if (msg && msg.kind === 'res') {
+                const f = new Uint8Array(msg.frame);
+                const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
+                replies.get(dv.getUint32(8, true))?.({ kind: f[5], fatal: msg.fatal, code: f[16] });
+            }
+        },
+    };
+    new Function('self', script)(workerSelf);
+    workerSelf.onmessage({ data: { kind: 'init', module: fueledMod } });
+    await ready;
+    const call = (reqId, op, lang, src) => new Promise((resolve) => {
+        replies.set(reqId, resolve);
+        const bytes = Buffer.from(src, 'utf8');
+        const body = new Uint8Array(8 + bytes.length);
+        body[0] = op; body[1] = lang;
+        new DataView(body.buffer).setUint32(4, bytes.length, true);
+        body.set(bytes, 8);
+        workerSelf.onmessage({ data: { kind: 'req', frame: makeRw01Request(reqId, body).buffer } });
+    });
+    for (const bad of DISABLED_LANG_IDS) {
+        const r1 = await call(100 + bad, OP_HIGHLIGHT, bad, '\x0c');
+        assert.deepEqual(r1, { kind: WIRE_KIND_REPLY_ERR, fatal: false, code: ERR_REJECTED });
+        const r2 = await call(300 + bad, OP_HIGHLIGHT_LINES, bad, '\x0b');
+        assert.deepEqual(r2, { kind: WIRE_KIND_REPLY_ERR, fatal: false, code: ERR_REJECTED });
+    }
+    const rMd = await call(501, OP_HIGHLIGHT, md, `${bt}rst\n\x0c\n${bt}\n`);
+    assert.equal(rMd.kind, WIRE_KIND_REPLY_OK);
+    const rImba = await call(504, OP_HIGHLIGHT, md, `${bt}imba\n<[----\n${bt}\n`);
+    assert.equal(rImba.kind, WIRE_KIND_REPLY_OK);
+    const rMarko = await call(505, OP_HIGHLIGHT_LINES, mdx, `${bt}marko\n<a ==\x0c\n${bt}\n`);
+    assert.equal(rMarko.kind, WIRE_KIND_REPLY_OK);
+    const rOrg = await call(502, OP_HIGHLIGHT_LINES, org, `#+BEGIN_SRC asciidoc\n\x0b\n#+END_SRC\n`);
+    assert.equal(rOrg.kind, WIRE_KIND_REPLY_OK);
+    const rRust = await call(503, OP_HIGHLIGHT, md, `${bt}rust\nfn x(){}\n${bt}\n`);
+    assert.equal(rRust.kind, WIRE_KIND_REPLY_OK);
+
+    // Worker must fail closed (init_err, never ready) when alias-table validation fails.
+    const origInst = WebAssembly.instantiate;
+    try {
+        WebAssembly.instantiate = async (m, imp) => {
+            const res = await origInst.call(WebAssembly, m, imp);
+            const e = res && res.exports ? res.exports : res.instance.exports;
+            new Uint8Array(e.memory.buffer)[7307] = 'x'.charCodeAt(0);
+            return res;
+        };
+        let initKind = null;
+        const done = new Promise((r) => {
+            const ws = {
+                onmessage: null,
+                postMessage(msg) { initKind = msg.kind; r(); },
+            };
+            new Function('self', script)(ws);
+            ws.onmessage({ data: { kind: 'init', module: fueledMod } });
+        });
+        await done;
+        assert.equal(initKind, 'init_err');
+    } finally {
+        WebAssembly.instantiate = origInst;
+    }
+});
+
+test('instrumentHighlightsFuel bounds lexers that never return without changing any output', async () => {
+    const rtRs = fs.readFileSync(path.join(HERE, 'rt.rs'), 'utf8');
+    const rsConst = (name) => {
+        const m = rtRs.match(new RegExp(`const ${name}: i64 = ([^;]+);`));
+        assert.ok(m, `${name} in rt.rs`);
+        return Number(new Function(`return (${m[1]});`)());
+    };
+    assert.equal(FUEL_BASE, rsConst('FUEL_BASE'), 'FUEL_BASE must match src/rt.rs');
+    assert.equal(FUEL_PER_BYTE, rsConst('FUEL_PER_BYTE'), 'FUEL_PER_BYTE must match src/rt.rs');
+    assert.equal(highlightsFuelBudget(1 << 30), 0x7fffffff);
+
+    const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
+    const fueled = instrumentHighlightsFuel(wasmBytes);
+    assert.ok(fueled && WebAssembly.validate(fueled));
+    assert.deepEqual(instrumentHighlightsFuel(wasmBytes), fueled, 'instrumentation is deterministic');
+    assert.equal(instrumentHighlightsFuel(fueled), null, 'refuses to instrument twice');
+    assert.equal(instrumentHighlightsFuel(new Uint8Array(16)), null);
+    assert.equal(instrumentHighlightsFuel(wasmBytes.subarray(0, wasmBytes.length - 7)), null);
+    const exportsOf = (m) => WebAssembly.Module.exports(m).map((e) => `${e.name}:${e.kind}`).sort();
+    const rawMod = await WebAssembly.compile(wasmBytes);
+    const fueledMod = await WebAssembly.compile(fueled);
+    assert.deepEqual(exportsOf(fueledMod), [...exportsOf(rawMod), 'fuel:global'].sort());
+
+    const env = { is_id_start: () => 0, is_id_continue: () => 0, fence_language: () => 0, fence_lex: () => 0, lex_line: () => 0 };
+    const make = async (m) => (await WebAssembly.instantiate(m, { env })).exports;
+    const run = (ex, lang, src) => {
+        const b = Buffer.from(src, 'utf8');
+        const input = Number(ex.inputPtr.value);
+        const u8 = new Uint8Array(ex.memory.buffer);
+        u8.set(b, input);
+        u8[input + b.length] = 0;
+        u8[0] = lang;
+        u8[1] = 3;
+        new DataView(ex.memory.buffer).setUint32(2, b.length, true);
+        if (ex.fuel) ex.fuel.value = highlightsFuelBudget(ex.memory.buffer.byteLength);
+        ex.highlight();
+        const dv = new DataView(ex.memory.buffer);
+        return Buffer.from(new Uint8Array(ex.memory.buffer, dv.getUint32(6, true), dv.getUint32(10, true))).toString('hex');
+    };
+    const raw = await make(rawMod);
+    const fuel = await make(fueledMod);
+    const sample = fs.readFileSync(path.join(HERE, 'lib.rs'), 'utf8').slice(0, 16_000)
+        + fs.readFileSync(path.join(HERE, 'web.js'), 'utf8').slice(0, 16_000);
+    for (let id = 1; id <= 190; id++) {
+        if (DISABLED_LANG_IDS.includes(id)) continue;
+        assert.equal(run(fuel, id, sample), run(raw, id, sample), `lang ${id} output must not change`);
+    }
+
+    // The Worker refuses a module without the fuel counter.
+    const script = buildHighlightsWorkerScript();
+    const initKind = await new Promise((resolve) => {
+        const ws = { onmessage: null, postMessage(msg) { resolve(msg.kind); } };
+        new Function('self', script)(ws);
+        ws.onmessage({ data: { kind: 'init', module: rawMod } });
+    });
+    assert.equal(initKind, 'init_err');
+
+    // The real hangs, on instances where imba (80) and marko (105) are not disabled.
+    for (const [id, src] of [[80, '<[----'], [105, '<a ==\x0c']]) {
+        const ex = await make(fueledMod);
+        const t = performance.now();
+        assert.throws(() => run(ex, id, src), WebAssembly.RuntimeError);
+        assert.ok(ex.fuel.value < 0, `lang ${id} must stop by running out of fuel`);
+        assert.ok(performance.now() - t < 2000, `lang ${id} must stop within the budget`);
+    }
 });

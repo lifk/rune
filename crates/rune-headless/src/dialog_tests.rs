@@ -25,14 +25,14 @@ fn click<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -671,4 +671,40 @@ fn on_key_and_on_key_handler_compose_with_content_and_escape_dismissal() {
     settle(&mut rt);
     assert!(!rt.state.open);
     assert_eq!(rt.state.log, vec!["content-enter", "dialog-enter", "dialog-escape", "closed"]);
+}
+
+#[test]
+fn non_modal_dialog_chains_caller_on_escape_on_content() {
+    struct App {
+        open: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        Dialog::new("chain-esc")
+            .open(s.open)
+            .modal(false)
+            .label("Inspector")
+            .on_close(|a: &mut App| {
+                a.log.push("builder-close");
+                a.open = false;
+            })
+            .content(
+                col()
+                    .size(200.0, 100.0)
+                    .on_escape(|a: &mut App, _| a.log.push("caller-escape"))
+                    .child(text("Body")),
+            )
+            .build(&mut layer);
+        crate::root(col().w_full().h_full(), layer)
+    }
+
+    let mut rt =
+        Runtime::new(App { open: true, log: Vec::new() }, view, (400.0, 300.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.log, ["caller-escape", "builder-close"]);
 }

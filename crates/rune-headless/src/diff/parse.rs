@@ -1,15 +1,97 @@
 //! Parsing and exporting unified patches (`git diff`, `git show`, `git format-patch`,
 //! `diff -u`) as [`FileDiff`] values, including symmetric git C-escape path unquoting/quoting.
 
+use std::borrow::Cow;
 use std::fmt::{self, Write};
 
 use super::model::{FileDiff, FileStatus, Hunk, Line, LineKind, Side};
 use super::pairs;
 
+fn skip_string_terminated(bytes: &[u8], start: usize, allow_bel: bool) -> usize {
+    let mut j = start;
+    while j < bytes.len() {
+        if allow_bel && bytes[j] == 0x07 {
+            return j + 1;
+        }
+        if bytes[j] == 0x1b {
+            return if bytes.get(j + 1) == Some(&b'\\') { j + 2 } else { j };
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Strips 7-bit ANSI/ECMA-48 escape sequences from `patch`, returning [`Cow::Borrowed`] without
+/// allocating when no `ESC` (`0x1b`) byte is present: CSI (`ESC [ ...`), OSC (`ESC ] ...`,
+/// terminated by `BEL` or `ST` `ESC \`), `DCS`/`SOS`/`PM`/`APC` (`ESC P`/`X`/`^`/`_`, terminated
+/// by `ST` `ESC \`), `nF` intermediate sequences (`ESC 0x20..=0x2f ... 0x30..=0x7e`), and
+/// two-byte `Fp`/`Fe`/`Fs` sequences (`ESC 0x30..=0x7e`).
+///
+/// Truncated escapes (such as a trailing `ESC`, an unterminated CSI/`nF` sequence, or an
+/// unterminated string sequence at EOF) are dropped without panicking; an unterminated string
+/// sequence followed by another `ESC` (other than `ESC \`) stops before that `ESC` so the next
+/// escape is handled normally. A bare `ESC` followed by a byte outside `0x20..=0x7e` (such as a
+/// C0 control, `0x7f`, or a UTF-8 lead byte) is preserved verbatim. Every slice boundary falls on
+/// or right after an ASCII byte (`< 0x80`) or at EOF, staying on valid UTF-8 character boundaries.
+pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
+    let bytes = patch.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == 0x1b) else {
+        return Cow::Borrowed(patch);
+    };
+    let mut out = String::with_capacity(patch.len());
+    let mut seg_start = 0;
+    let mut i = first;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        let end = match bytes.get(i + 1).copied() {
+            Some(b'[') => {
+                let mut j = i + 2;
+                while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                j
+            }
+            Some(b']') => skip_string_terminated(bytes, i + 2, true),
+            Some(b'P' | b'X' | b'^' | b'_') => skip_string_terminated(bytes, i + 2, false),
+            Some(0x20..=0x2f) => {
+                let mut j = i + 2;
+                while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && (0x30..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                j
+            }
+            Some(0x30..=0x7e) => i + 2,
+            None => i + 1,
+            Some(_) => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&patch[seg_start..i]);
+        i = end;
+        seg_start = end;
+    }
+    out.push_str(&patch[seg_start..]);
+    Cow::Owned(out)
+}
+
 /// Every file in a unified diff, as `git diff`, `git show`, `git format-patch` or `diff -u`
 /// write them: renames, copies, mode changes, added and deleted files, binary files and
 /// `\ No newline at end of file` included. Text around the diffs (a commit message, a mail
-/// header) is skipped. Word changes are paired as [`FileDiff::from_texts`] pairs them.
+/// header) is skipped, and ANSI escape sequences (such as `color.ui=always` output) are stripped
+/// via [`strip_ansi`]. Word changes are paired as [`FileDiff::from_texts`] pairs them.
 ///
 /// Returned entries have [`DiffBacking::PatchOnly`](super::DiffBacking::PatchOnly) because full
 /// file texts are absent; call [`FileDiff::fold`] on a single full-context hunk to attach whole
@@ -42,8 +124,9 @@ pub fn parse_folded(patch: &str, context: u32) -> Vec<FileDiff> {
 }
 
 fn parse_unpaired(patch: &str) -> Vec<FileDiff> {
+    let clean = strip_ansi(patch);
     let mut files: Vec<FileDiff> = Vec::new();
-    let lines: Vec<&str> = patch
+    let lines: Vec<&str> = clean
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
@@ -378,6 +461,10 @@ fn unquote(p: &str) -> String {
             continue;
         }
         match it.next() {
+            Some(b'a') => bytes.push(0x07),
+            Some(b'b') => bytes.push(0x08),
+            Some(b'f') => bytes.push(0x0c),
+            Some(b'v') => bytes.push(0x0b),
             Some(b'n') => bytes.push(b'\n'),
             Some(b't') => bytes.push(b'\t'),
             Some(b'r') => bytes.push(b'\r'),

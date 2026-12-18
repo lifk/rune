@@ -252,6 +252,13 @@ impl Scene {
     }
 
     #[inline]
+    pub(super) fn alloc_birth(&mut self) -> u64 {
+        let birth = self.next_birth;
+        self.next_birth = birth.checked_add(1).expect("scene node insertion counter overflow");
+        birth
+    }
+
+    #[inline]
     pub(super) fn slot(&self, id: NodeId) -> Option<usize> {
         match self.slot_ref(id) {
             Some(SlotRef::Active(i)) => Some(i),
@@ -303,15 +310,33 @@ impl Scene {
     }
 
     /// Unmounts a node and its subtree now (no exit), reporting them in `exited`.
-    pub(super) fn remove_now(&mut self, i: usize) {
-        self.bump_mutation_gen();
-        // Children first (active and lazy resting).
-        let mut c = self.nodes[i].first_child;
-        while c != NONE {
-            let next = self.nodes[c as usize].next_sibling;
-            self.remove_now(c as usize);
-            c = next;
+    pub(super) fn remove_now(&mut self, root: usize) {
+        if self.nodes[root].first_child == NONE {
+            self.remove_now_node(root);
+            return;
         }
+        // Post-order iterative traversal so active children unmount before their parents in exact
+        // `first_child` -> `next_sibling` order with O(1) call-stack depth (matching
+        // `remove_resting_subtree_unlinked`).
+        let mut stack: Vec<(u32, bool)> = vec![(root as u32, false)];
+        while let Some((idx, visited)) = stack.pop() {
+            let i = idx as usize;
+            if !visited {
+                stack.push((idx, true));
+                let mut c = self.nodes[i].last_child;
+                while c != NONE {
+                    let prev = self.nodes[c as usize].prev_sibling;
+                    stack.push((c, false));
+                    c = prev;
+                }
+                continue;
+            }
+            self.remove_now_node(i);
+        }
+    }
+
+    fn remove_now_node(&mut self, i: usize) {
+        self.bump_mutation_gen();
         if self.nodes[i].has_resting_children() {
             self.remove_resting_children_of_active(i);
         }
@@ -387,17 +412,27 @@ impl Scene {
     pub(super) fn rebuild_order(&mut self) {
         self.order.clear();
         self.order.reserve(self.materialized_len());
+        let sort_siblings = self.active_order_unsorted;
+        self.active_order_unsorted = false;
         let mut r = self.root_head;
         while r != NONE {
             self.order.push(r);
             r = self.nodes[r as usize].next_sibling;
         }
+        if sort_siblings {
+            self.sort_and_relink_siblings(NONE, 0);
+        }
         let mut k = 0;
         while k < self.order.len() {
-            let mut c = self.nodes[self.order[k] as usize].first_child;
+            let parent = self.order[k];
+            let start = self.order.len();
+            let mut c = self.nodes[parent as usize].first_child;
             while c != NONE {
                 self.order.push(c);
                 c = self.nodes[c as usize].next_sibling;
+            }
+            if sort_siblings {
+                self.sort_and_relink_siblings(parent, start);
             }
             k += 1;
         }
@@ -411,5 +446,28 @@ impl Scene {
             self.dirty_slots.reserve(need - self.dirty_slots.capacity());
         }
         self.order_dirty = false;
+    }
+
+    fn sort_and_relink_siblings(&mut self, parent: u32, start: usize) {
+        let slice = &mut self.order[start..];
+        let births = &self.node_births;
+        if slice.len() < 2 || slice.is_sorted_by_key(|&s| births[s as usize]) {
+            return;
+        }
+        super::sparse::sort_slots_by_u64_keys(slice, births);
+        for (idx, &s) in slice.iter().enumerate() {
+            let n = &mut self.nodes[s as usize];
+            n.prev_sibling = if idx == 0 { NONE } else { slice[idx - 1] };
+            n.next_sibling = if idx + 1 == slice.len() { NONE } else { slice[idx + 1] };
+        }
+        let (first, last) = (slice[0], slice[slice.len() - 1]);
+        if parent == NONE {
+            self.root_head = first;
+            self.root_tail = last;
+        } else {
+            let p = &mut self.nodes[parent as usize];
+            p.first_child = first;
+            p.last_child = last;
+        }
     }
 }

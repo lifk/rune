@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::el::El;
 use crate::platform::android::stack::PageStack;
@@ -17,7 +17,94 @@ use super::protocol::{
     ERR_INPUT_DENIED, ERR_INVALID_REQUEST, ERR_PARSE, ERR_SHUTDOWN, ERR_STALE_REVISION,
     SUPPORTED_METHODS,
 };
-use super::query::AppearancePatch;
+use super::query::{AppearancePatch, WindowAppearanceScheme};
+
+const _: () = {
+    use crate::runtime::tooling_hooks::mobile_inspect::{
+        MobileAppearancePatch, MobileInspectTarget,
+    };
+
+    impl MobileInspectHost for PageStackInspect<'_> {
+        fn windows(&self) -> Vec<MobileWindowSummary> {
+            MobileInspectTarget::windows(self)
+                .into_iter()
+                .map(|w| MobileWindowSummary {
+                    key: w.key,
+                    shown: w.shown,
+                    presented_frame: w.presented_frame,
+                    idle: w.idle,
+                    input_denied: w.input_denied,
+                })
+                .collect()
+        }
+
+        fn with_rt<R>(&self, key: &str, f: impl FnOnce(&RuntimeCore) -> R) -> Option<R> {
+            let mut f = Some(f);
+            let mut out = None;
+            MobileInspectTarget::with_rt_dyn(self, key, &mut |rt| {
+                if let Some(func) = f.take() {
+                    out = Some(func(rt));
+                }
+            });
+            out
+        }
+
+        fn with_rt_driver<R>(
+            &mut self,
+            key: &str,
+            f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R,
+        ) -> Option<R> {
+            let mut f = Some(f);
+            let mut out = None;
+            MobileInspectTarget::with_rt_driver_dyn(self, key, &mut |rt, driver| {
+                if let Some(func) = f.take() {
+                    out = Some(func(rt, driver));
+                }
+            });
+            out
+        }
+
+        fn is_shown(&self, key: &str) -> bool {
+            MobileInspectTarget::is_shown(self, key)
+        }
+
+        fn presented_frame(&self, key: &str) -> u64 {
+            MobileInspectTarget::presented_frame(self, key)
+        }
+
+        fn is_idle(&self, key: &str) -> bool {
+            MobileInspectTarget::is_idle(self, key)
+        }
+
+        fn input_denied(&self, key: &str) -> bool {
+            MobileInspectTarget::input_denied(self, key)
+        }
+
+        fn apply_appearance(&mut self, key: &str, patch: AppearancePatch) -> bool {
+            MobileInspectTarget::apply_appearance(
+                self,
+                key,
+                MobileAppearancePatch {
+                    scheme: patch.scheme.map(WindowAppearanceScheme::to_color_scheme),
+                    prefer: patch.prefer,
+                    text_scale: patch.text_scale,
+                },
+            )
+        }
+
+        fn request_redraw(&mut self) {
+            MobileInspectTarget::request_redraw(self);
+        }
+
+        fn cancel_frame_captures(&mut self, error: crate::CaptureError) {
+            MobileInspectTarget::cancel_frame_captures(self, error);
+        }
+
+        fn presented_counter(&self, key: &str) -> Option<Arc<AtomicU64>> {
+            MobileInspectTarget::presented_counter(self, key)
+        }
+    }
+};
 use super::transport::loopback::{is_strict_loopback, parse_loopback_endpoint};
 use super::{MAX_REQUEST_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION};
 
@@ -211,7 +298,7 @@ fn send_rpc_line(
     let mut resp = String::new();
     let n = reader.read_line(&mut resp).expect("read reply");
     assert!(n > 0, "expected JSON-RPC reply line before EOF");
-    serde_json::from_str(&resp).unwrap_or_else(|e| panic!("invalid JSON reply {resp:?}: {e}"))
+    rune_json::parse_owned(&resp).unwrap_or_else(|e| panic!("invalid JSON reply {resp:?}: {e}"))
 }
 
 #[test]
@@ -342,7 +429,7 @@ fn loopback_tcp_roundtrip_matches_desktop_vocabulary_and_enforces_size_cap() {
         let mut resp = String::new();
         let n = reader.read_line(&mut resp).expect("read oversized reply");
         assert!(n > 0, "expected -32600 reply before disconnect");
-        let too_big: Value = serde_json::from_str(&resp).expect("parse oversized reply");
+        let too_big: Value = rune_json::parse_owned(&resp).expect("parse oversized reply");
         assert_eq!(too_big["error"]["code"], ERR_INVALID_REQUEST);
 
     });
@@ -698,7 +785,7 @@ fn abstract_unix_socket_roundtrips_and_shuts_down_cleanly() {
         writer.flush().expect("flush");
         let mut line = String::new();
         reader.read_line(&mut line).expect("read");
-        let resp: Value = serde_json::from_str(&line).expect("json");
+        let resp: Value = rune_json::parse_owned(&line).expect("json");
         assert_eq!(resp["result"]["transport"], "unix-abstract");
     });
 

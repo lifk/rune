@@ -1,6 +1,10 @@
 //! Parity and coalescing tests for plain same-slot sibling `ReusedSpan` coalescing,
 //! preserved `inset_idx`, same-topology `NodeIndex` reuse, and RTL fail-closed placement.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, Direction, El, Env, Runtime, ScrollSpec, TextStyle, col, row, text};
 
@@ -260,7 +264,7 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
         merges + 4 >= hits,
         "expected contiguous sibling coalescing to collapse {hits} cells into <= 4 spans (merges={merges})"
     );
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
 
     let mut fresh = Runtime::new(rt.state.clone(), view, (640.0, 800.0), env);
     fresh.frame(0.0);
@@ -272,7 +276,7 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
         s.custom_text = Some((61, "UPDATED LONG LABEL 61"));
     });
     rt.frame(2.0 / 60.0);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_txt = Runtime::new(rt.state.clone(), view, (640.0, 800.0), env);
     fresh_txt.frame(0.0);
     assert_full_parity(&rt, &fresh_txt, "grid-text-mutation");
@@ -283,14 +287,14 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
         s.custom_pad = Some((62, 8.0));
     });
     rt.frame(3.0 / 60.0);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_sz = Runtime::new(rt.state.clone(), view, (640.0, 800.0), env);
     fresh_sz.frame(0.0);
     assert_full_parity(&rt, &fresh_sz, "grid-size-pad-mutation");
 
     rt.set_viewport((420.0, 360.0), 2.0);
     rt.frame(4.0 / 60.0);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt.state.clone(), view, (420.0, 360.0), env);
     if fresh_rsz.frame(0.0) {
         for _ in 0..12 {
@@ -366,7 +370,7 @@ fn rtl_grid_parent_fails_closed_and_matches_fresh_parity() {
         0,
         "RTL parent must fail closed on plain_reuse and sibling placement"
     );
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
 
     let mut fresh = Runtime::new(rt.state.clone(), view, (640.0, 200.0), env);
     fresh.frame(0.0);
@@ -377,7 +381,7 @@ fn rtl_grid_parent_fails_closed_and_matches_fresh_parity() {
         s.width = 480.0;
     });
     rt.frame(2.0 / 60.0);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_w = Runtime::new(rt.state.clone(), view, (640.0, 200.0), env);
     fresh_w.frame(0.0);
     assert_full_parity(&rt, &fresh_w, "rtl-resize");
@@ -896,9 +900,9 @@ fn plain_reuse_marks_frame_damage_rebuilt_without_repaint_or_memo_reuse_count() 
         .epoch();
     assert_eq!(row_epoch_after, row_epoch_before, "plain reuse must keep epoch intact for PaintKeep");
     assert_eq!(
-        rt.core().commit.memo.last_reused_nodes,
+        rt.core().commit.memo_reuse.last_reused_nodes,
         0,
-        "plain reuse without memo(...) must not count toward MemoCache::last_reused_nodes"
+        "plain reuse without memo(...) must not count toward MemoReuseCache::last_reused_nodes"
     );
     let dmg = rt.frame_damage();
     assert!(

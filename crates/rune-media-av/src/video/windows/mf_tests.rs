@@ -1,0 +1,414 @@
+use super::{
+    Anchor, LayerColorSpace, MAX_MF_AUDIO_RATE, MAX_MF_TICKS, MAX_MF_VIDEO_DIM,
+    MAX_MF_VIDEO_PIXELS, MIN_MF_AUDIO_RATE, clamp_aperture, even_layer_size, layer_input_space,
+    mf_picture_color, normalize_mf_duration_ticks, nv12_luma_rows, par_display_width,
+    seconds_to_mf_ticks, validate_mf_audio_rate, validate_mf_coded_size,
+};
+use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Orient, Transfer, nv12_reference};
+use std::time::Duration;
+
+#[test]
+fn anchor_when_handles_tiny_nonfinite_and_out_of_range_inputs_without_panicking() {
+    let at = rune_core::time::now();
+    let normal = Anchor { at, pos: 2.0, rate: 2.0 };
+    assert_eq!(normal.when(5.0), at + Duration::from_millis(1_500));
+
+    for rate in [1e-22, 0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let anchor = Anchor { at, pos: 1.0, rate };
+        for pos in [0.0, 2.0, -1e20, 1e20, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let _ = anchor.when(pos);
+        }
+    }
+    let anchor = Anchor { at, pos: 1.0, rate: 1.0 };
+    assert_eq!(anchor.when(f64::NAN), at);
+    assert_eq!(anchor.when(f64::INFINITY), at);
+    assert_eq!(anchor.when(-1e20), at);
+}
+
+#[test]
+fn mf_aperture_clamps_out_of_range_offsets_without_underflow_and_preserves_even_crop() {
+    // Neighbouring valid apertures stay exact.
+    assert_eq!(clamp_aperture((1920, 1088), 0, 0, 1920, 1080), (0, 0, 1920, 1080));
+    assert_eq!(clamp_aperture((1920, 1088), 16, 8, 1280, 720), (16, 8, 1280, 720));
+
+    // Offsets past coded size clamp inside coded without u32 underflow.
+    assert_eq!(clamp_aperture((640, 480), 2000, 3000, 640, 480), (638, 478, 2, 2));
+    assert_eq!(clamp_aperture((641, 481), 640, 480, 1, 1), (638, 478, 2, 2));
+    assert_eq!(clamp_aperture((2, 2), i16::MAX, i16::MAX, i32::MAX, i32::MAX), (0, 0, 2, 2));
+    assert_eq!(clamp_aperture((640, 480), -12, -8, 320, 240), (0, 0, 320, 240));
+    assert_eq!(clamp_aperture((640, 480), 0, 0, 0, 480), (0, 0, 640, 480));
+}
+
+#[test]
+fn mf_nv12_luma_rows_checks_pitch_and_buffer_length_before_raw_slice_reads() {
+    // Valid 1080-row and 1088-row NV12 buffers pass with exact luma row counts.
+    assert_eq!(
+        nv12_luma_rows(1920, 1920 * 1080 * 3 / 2, 1088, (0, 0, 1920, 1080)),
+        Some(1080)
+    );
+    assert_eq!(
+        nv12_luma_rows(1920, 1920 * 1088 * 3 / 2, 1088, (0, 0, 1920, 1080)),
+        Some(1088)
+    );
+
+    // Truncated buffer (missing chroma or smaller than crop) is rejected.
+    assert_eq!(nv12_luma_rows(640, 640 * 480, 480, (0, 0, 640, 480)), None);
+    assert_eq!(nv12_luma_rows(640, 128, 480, (0, 0, 640, 480)), None);
+
+    // Crop wider than pitch, odd crop, or non-positive pitch is rejected.
+    assert_eq!(nv12_luma_rows(320, 1_000_000, 480, (0, 0, 640, 480)), None);
+    assert_eq!(nv12_luma_rows(640, 1_000_000, 480, (322, 0, 320, 480)), None);
+    assert_eq!(nv12_luma_rows(0, 1_000_000, 480, (0, 0, 640, 480)), None);
+    assert_eq!(nv12_luma_rows(-640, 1_000_000, 480, (0, 0, 640, 480)), None);
+}
+
+#[test]
+fn mf_picture_color_maps_range_matrix_and_display_referred_transfer() {
+    // Media Foundation constants: range 1 = 0..255 (full), 2 = 16..235 (studio), 0 = unknown;
+    // matrix 1 = BT.709, 2 = BT.601, 0 = unknown, 4/5 = BT.2020.
+    let cases = [
+        (Some(2), Some(1), 1080, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
+        (Some(1), Some(1), 1080, Format::Nv12Full, Matrix::Bt709, LayerColorSpace::FullG22Bt709),
+        (Some(2), Some(2), 480, Format::Nv12Video, Matrix::Bt601, LayerColorSpace::StudioG22Bt601),
+        (Some(1), Some(2), 480, Format::Nv12Full, Matrix::Bt601, LayerColorSpace::FullG22Bt601),
+        // Explicit matrix overrides the height heuristic in both directions.
+        (Some(2), Some(1), 480, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
+        (Some(2), Some(2), 1080, Format::Nv12Video, Matrix::Bt601, LayerColorSpace::StudioG22Bt601),
+        // Absent or unknown range defaults to limited/studio range.
+        (None, Some(1), 1080, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
+        (Some(0), Some(1), 1080, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
+        // Absent or unknown matrix follows height (< 720 -> BT.601, >= 720 -> BT.709).
+        (None, None, 718, Format::Nv12Video, Matrix::Bt601, LayerColorSpace::StudioG22Bt601),
+        (None, None, 720, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
+        (None, Some(0), 576, Format::Nv12Video, Matrix::Bt601, LayerColorSpace::StudioG22Bt601),
+        (None, Some(0), 1080, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
+        // Unsupported matrix tags (e.g. BT.2020 = 4) fall back consistently across layer + shader.
+        (None, Some(4), 2160, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
+    ];
+
+    for (range, matrix_attr, height, want_fmt, want_matrix, want_space) in cases {
+        let (fmt, color) = mf_picture_color(range, matrix_attr, height);
+        assert_eq!(fmt, want_fmt, "range={range:?} matrix={matrix_attr:?} h={height}");
+        assert_eq!(
+            color,
+            ColorInfo { matrix: want_matrix, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb },
+            "range={range:?} matrix={matrix_attr:?} h={height}"
+        );
+        assert_eq!(layer_input_space(color.matrix, fmt), want_space);
+    }
+}
+
+#[test]
+fn mf_picture_color_matches_dcomp_g22_brightness_across_shader_and_cpu_paths() {
+    // Exact limited-range BT.709 neutral-chroma table from issue #4593:
+    // DComp G22 layer displays Y without camera-OETF lift; shader and CPU nv12 paths must match.
+    let (format, color) = mf_picture_color(Some(2), Some(1), 1080);
+    let expected_rows: &[(u8, u8)] = &[
+        (16, 0),
+        (30, 16),
+        (54, 44),
+        (128, 130),
+        (180, 191),
+        (235, 255),
+    ];
+    for &(y, want) in expected_rows {
+        let lin = nv12_reference(y, 128, 128, format, color);
+        let linear_target_u8 = (rune_core::color::srgb_encode(lin[0].clamp(0.0, 1.0)) * 255.0).round() as u8;
+        assert_eq!(linear_target_u8, want, "linear-target shader mismatch at Y={y}");
+
+        let frame = ByteFrame {
+            width: 2,
+            height: 2,
+            format,
+            color,
+            planes: [vec![y; 4], vec![128, 128]],
+        };
+        let Ok((w, h, rgba)) = crate::video::nv12::byte_frame_to_rgba(&frame, Orient::UP) else {
+            panic!("byte_frame_to_rgba failed for Y={y}");
+        };
+        assert_eq!((w, h), (2, 2));
+        assert_eq!([rgba[0], rgba[1], rgba[2], rgba[3]], [want, want, want, 255], "CPU nv12 mismatch at Y={y}");
+    }
+
+    // Full range (0..255) preserves every neutral luma code exactly across both matrices.
+    for matrix_attr in [1, 2] {
+        let (full_fmt, full_color) = mf_picture_color(Some(1), Some(matrix_attr), 1080);
+        for y in [0u8, 16, 30, 54, 128, 180, 235, 255] {
+            let lin = nv12_reference(y, 128, 128, full_fmt, full_color);
+            let encoded = (rune_core::color::srgb_encode(lin[0].clamp(0.0, 1.0)) * 255.0).round() as u8;
+            assert_eq!(encoded, y, "full-range mismatch at matrix={matrix_attr} Y={y}");
+        }
+    }
+
+    // Exhaustive studio-range (16..=235) parity between linear-target sRGB round-trip and G22 layer.
+    for y in 16u8..=235 {
+        let g22_layer = (((f32::from(y) - 16.0) / 219.0) * 255.0).round() as u8;
+        let lin = nv12_reference(y, 128, 128, format, color);
+        let shader_u8 = (rune_core::color::srgb_encode(lin[0].clamp(0.0, 1.0)) * 255.0).round() as u8;
+        assert_eq!(shader_u8, g22_layer, "studio-range Y={y} diverged from DComp G22");
+    }
+}
+
+#[test]
+fn mf_coded_size_par_and_seek_ticks_reject_oversized_and_clamp_extreme_inputs() {
+    assert_eq!(MAX_MF_VIDEO_DIM, 16_384);
+    assert_eq!(MAX_MF_VIDEO_PIXELS, 67_108_864);
+
+    for valid in [
+        (2, 2),
+        (1920, 1088),
+        (7680, 4320),
+        (8192, 8192),
+        (MAX_MF_VIDEO_DIM, 4096),
+        (4096, MAX_MF_VIDEO_DIM),
+    ] {
+        assert_eq!(validate_mf_coded_size(valid), Ok(()), "coded={valid:?}");
+    }
+    for too_small in [(0, 0), (0, 1080), (1920, 0), (1, 2), (2, 1)] {
+        assert_eq!(
+            validate_mf_coded_size(too_small).unwrap_err(),
+            "video track has no size",
+            "coded={too_small:?}"
+        );
+    }
+    for oversized in [
+        (MAX_MF_VIDEO_DIM + 1, 2),
+        (2, MAX_MF_VIDEO_DIM + 1),
+        (MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_DIM),
+        (MAX_MF_VIDEO_DIM, 4098),
+        (8194, 8192),
+        (u32::MAX, 2),
+        (u32::MAX, u32::MAX),
+    ] {
+        assert!(validate_mf_coded_size(oversized).is_err(), "coded={oversized:?}");
+    }
+
+    assert_eq!(par_display_width(1920, None), 1920);
+    assert_eq!(par_display_width(0, None), 1);
+    assert_eq!(par_display_width(MAX_MF_VIDEO_DIM + 500, None), MAX_MF_VIDEO_DIM);
+    assert_eq!(par_display_width(640, Some(1 << 32)), 640);
+    assert_eq!(par_display_width(0, Some(1 << 32)), 1);
+    assert_eq!(par_display_width(u32::MAX, Some(1 << 32)), MAX_MF_VIDEO_DIM);
+    assert_eq!(par_display_width(640, Some(1)), 640);
+    assert_eq!(par_display_width(640, Some(0)), 640);
+    assert_eq!(par_display_width(720, Some((4 << 32) | 3)), 960);
+    assert_eq!(par_display_width(1440, Some((4 << 32) | 3)), 1920);
+    assert_eq!(par_display_width(1920, Some((1 << 32) | u64::from(u32::MAX))), 1);
+    assert_eq!(
+        par_display_width(1920, Some((u64::from(u32::MAX) << 32) | 1)),
+        MAX_MF_VIDEO_DIM
+    );
+
+    for non_positive in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, -1.0, -1e30, 0.0] {
+        assert_eq!(seconds_to_mf_ticks(non_positive), 0, "seconds={non_positive:?}");
+    }
+    assert_eq!(seconds_to_mf_ticks(0.25), 2_500_000);
+    assert_eq!(seconds_to_mf_ticks(1.5), 15_000_000);
+    assert_eq!(seconds_to_mf_ticks(900_000_000_000.0), 9_000_000_000_000_000_000);
+    assert_eq!(seconds_to_mf_ticks(f64::INFINITY), 0);
+    assert!(MAX_MF_TICKS < i64::MAX);
+    for huge in [(i64::MAX as f64) / 10_000_000.0, 1e20, 1e30, 1e300, f64::MAX] {
+        let ticks = seconds_to_mf_ticks(huge);
+        assert_eq!(ticks, MAX_MF_TICKS, "seconds={huge:?}");
+        assert!(ticks < i64::MAX, "seconds={huge:?}");
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+#[test]
+#[allow(unsafe_code)]
+fn mf_buffer_lock_guard_unlocks_2d_and_1d_buffers_on_drop_and_unwind() {
+    use super::super::mf::MfBufferLockGuard;
+    use crate::win_com::mf::{IMF2DBuffer2, IMFMediaBuffer, MF2DBuffer_LockFlags};
+    use crate::win_com::{ComInterface, DxWrapper, Guid, HResult, IUnknownVtbl};
+    use core::ffi::c_void;
+    use core::mem::{align_of, offset_of, size_of};
+    use core::ptr;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct FakeMediaBufferVtbl {
+        base: IUnknownVtbl,
+        lock: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HResult,
+        unlock: unsafe extern "system" fn(*mut c_void) -> HResult,
+        _pad_5: usize,
+        set_current_length: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
+        _pad_7: usize,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Fake2DBuffer2Vtbl {
+        base: IUnknownVtbl,
+        _pad_3: usize,
+        unlock_2d: unsafe extern "system" fn(*mut c_void) -> HResult,
+        _pad_5_9: [usize; 5],
+        lock_2d_size: unsafe extern "system" fn(
+            *mut c_void,
+            MF2DBuffer_LockFlags,
+            *mut *mut u8,
+            *mut i32,
+            *mut *mut u8,
+            *mut u32,
+        ) -> HResult,
+        _pad_11: usize,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct FakeObj<V> {
+        vtbl: *const V,
+        unlocks: *const AtomicUsize,
+    }
+
+    const _: () = {
+        assert!(size_of::<FakeMediaBufferVtbl>() == size_of::<<IMFMediaBuffer as ComInterface>::Vtbl>());
+        assert!(align_of::<FakeMediaBufferVtbl>() == align_of::<<IMFMediaBuffer as ComInterface>::Vtbl>());
+        assert!(offset_of!(FakeMediaBufferVtbl, unlock) == 4 * size_of::<usize>());
+        assert!(size_of::<Fake2DBuffer2Vtbl>() == size_of::<<IMF2DBuffer2 as ComInterface>::Vtbl>());
+        assert!(align_of::<Fake2DBuffer2Vtbl>() == align_of::<<IMF2DBuffer2 as ComInterface>::Vtbl>());
+        assert!(offset_of!(Fake2DBuffer2Vtbl, unlock_2d) == 4 * size_of::<usize>());
+    };
+
+    unsafe extern "system" fn qi(_: *mut c_void, _: *const Guid, ppv: *mut *mut c_void) -> HResult {
+        if !ppv.is_null() {
+            // SAFETY: Caller supplies a writable out-pointer per COM `QueryInterface` rules.
+            unsafe { ppv.write(ptr::null_mut()) };
+        }
+        HResult::E_NOINTERFACE
+    }
+    unsafe extern "system" fn add_ref(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn release(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "system" fn lock_1d(
+        _: *mut c_void,
+        _: *mut *mut u8,
+        _: *mut u32,
+        _: *mut u32,
+    ) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn set_current_length(_: *mut c_void, _: u32) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn lock_2d_size(
+        _: *mut c_void,
+        _: MF2DBuffer_LockFlags,
+        _: *mut *mut u8,
+        _: *mut i32,
+        _: *mut *mut u8,
+        _: *mut u32,
+    ) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn unlock_1d(this: *mut c_void) -> HResult {
+        // SAFETY: `this` points to a live `FakeObj<FakeMediaBufferVtbl>` for the guard's lifetime.
+        let obj = unsafe { &*this.cast::<FakeObj<FakeMediaBufferVtbl>>().cast_const() };
+        // SAFETY: `obj.unlocks` references a live `AtomicUsize` outliving `obj`.
+        unsafe { &*obj.unlocks }.fetch_add(1, Ordering::SeqCst);
+        HResult::S_OK
+    }
+    unsafe extern "system" fn unlock_2d(this: *mut c_void) -> HResult {
+        // SAFETY: `this` points to a live `FakeObj<Fake2DBuffer2Vtbl>` for the guard's lifetime.
+        let obj = unsafe { &*this.cast::<FakeObj<Fake2DBuffer2Vtbl>>().cast_const() };
+        // SAFETY: `obj.unlocks` references a live `AtomicUsize` outliving `obj`.
+        unsafe { &*obj.unlocks }.fetch_add(1, Ordering::SeqCst);
+        HResult::S_OK
+    }
+
+    const BASE_VTBL: IUnknownVtbl = IUnknownVtbl {
+        QueryInterface: qi,
+        AddRef: add_ref,
+        Release: release,
+    };
+    static ONE_D_VTBL: FakeMediaBufferVtbl = FakeMediaBufferVtbl {
+        base: BASE_VTBL,
+        lock: lock_1d,
+        unlock: unlock_1d,
+        _pad_5: 0,
+        set_current_length,
+        _pad_7: 0,
+    };
+    static TWO_D_VTBL: Fake2DBuffer2Vtbl = Fake2DBuffer2Vtbl {
+        base: BASE_VTBL,
+        _pad_3: 0,
+        unlock_2d,
+        _pad_5_9: [0; 5],
+        lock_2d_size,
+        _pad_11: 0,
+    };
+
+    let unlocks_1d = AtomicUsize::new(0);
+    let obj_1d = FakeObj { vtbl: &ONE_D_VTBL, unlocks: ptr::from_ref(&unlocks_1d) };
+    let raw_1d: *mut c_void = ptr::from_ref(&obj_1d).cast_mut().cast();
+    // SAFETY: `raw_1d` points to a live `#[repr(C)]` object whose vtable matches `IMFMediaBuffer`'s
+    // COM ABI layout and outlives `buf_1d`.
+    let buf_1d = unsafe { IMFMediaBuffer::from_raw_borrowed(&raw_1d) }.expect("non-null 1D fake");
+
+    let unlocks_2d = AtomicUsize::new(0);
+    let obj_2d = FakeObj { vtbl: &TWO_D_VTBL, unlocks: ptr::from_ref(&unlocks_2d) };
+    let raw_2d: *mut c_void = ptr::from_ref(&obj_2d).cast_mut().cast();
+    // SAFETY: `raw_2d` points to a live `#[repr(C)]` object whose vtable matches `IMF2DBuffer2`'s
+    // COM ABI layout and outlives `buf_2d`.
+    let buf_2d = unsafe { IMF2DBuffer2::from_raw_borrowed(&raw_2d) }.expect("non-null 2D fake");
+
+    let guard_1d = MfBufferLockGuard::OneD(buf_1d);
+    assert_eq!(unlocks_1d.load(Ordering::SeqCst), 0);
+    drop(guard_1d);
+    assert_eq!(unlocks_1d.load(Ordering::SeqCst), 1);
+
+    let unwind_1d = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = MfBufferLockGuard::OneD(buf_1d);
+        panic!("simulated unwind holding 1D MF buffer lock");
+    }));
+    assert!(unwind_1d.is_err());
+    assert_eq!(unlocks_1d.load(Ordering::SeqCst), 2);
+    assert_eq!(unlocks_2d.load(Ordering::SeqCst), 0);
+
+    let guard_2d = MfBufferLockGuard::TwoD(buf_2d);
+    assert_eq!(unlocks_2d.load(Ordering::SeqCst), 0);
+    drop(guard_2d);
+    assert_eq!(unlocks_2d.load(Ordering::SeqCst), 1);
+
+    let unwind_2d = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = MfBufferLockGuard::TwoD(buf_2d);
+        panic!("simulated unwind holding 2D MF buffer lock");
+    }));
+    assert!(unwind_2d.is_err());
+    assert_eq!(unlocks_2d.load(Ordering::SeqCst), 2);
+    assert_eq!(unlocks_1d.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn mf_audio_rate_duration_ticks_and_even_layer_size_bounds() {
+    assert_eq!(MIN_MF_AUDIO_RATE, 8_000);
+    assert_eq!(MAX_MF_AUDIO_RATE, 384_000);
+    for rate in [MIN_MF_AUDIO_RATE, 44_100, 48_000, MAX_MF_AUDIO_RATE] {
+        assert_eq!(validate_mf_audio_rate(rate), Ok(()), "rate={rate}");
+    }
+    for rate in [0, 1, MIN_MF_AUDIO_RATE - 1, MAX_MF_AUDIO_RATE + 1, u32::MAX] {
+        assert!(validate_mf_audio_rate(rate).is_err(), "rate={rate}");
+    }
+
+    assert_eq!(normalize_mf_duration_ticks(0), 0.0);
+    assert_eq!(normalize_mf_duration_ticks(10_000_000), 1.0);
+    assert_eq!(normalize_mf_duration_ticks(25_000_000), 2.5);
+    let max_secs = normalize_mf_duration_ticks(MAX_MF_TICKS as u64);
+    assert!(max_secs.is_finite() && max_secs > 0.0);
+    assert_eq!(normalize_mf_duration_ticks(MAX_MF_TICKS as u64 + 1), 0.0);
+    assert_eq!(normalize_mf_duration_ticks(i64::MAX as u64), 0.0);
+    assert_eq!(normalize_mf_duration_ticks(u64::MAX), 0.0);
+
+    assert_eq!(even_layer_size((0, 1)), (2, 2));
+    assert_eq!(even_layer_size((2, 3)), (2, 4));
+    assert_eq!(even_layer_size((1920, 1081)), (1920, 1082));
+    assert_eq!(
+        even_layer_size((MAX_MF_VIDEO_DIM - 1, MAX_MF_VIDEO_DIM)),
+        (MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_DIM)
+    );
+    assert_eq!(
+        even_layer_size((MAX_MF_VIDEO_DIM + 1, u32::MAX)),
+        (MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_DIM)
+    );
+}

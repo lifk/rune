@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+use rune_win32::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 
 use super::*;
 
@@ -57,7 +57,7 @@ impl FakeClockBackend {
     }
 }
 
-impl ClockBackend for Arc<FakeClockBackend> {
+impl ClockBackend for FakeClockBackend {
     fn reset_control(&self) {
         let mut s = self.state.lock().unwrap();
         s.ctrl_signaled = false;

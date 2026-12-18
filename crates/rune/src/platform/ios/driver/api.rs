@@ -70,6 +70,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);
+    fn set_keep_awake_lifecycle(&mut self, signal: crate::platform::idle_inhibit::ios::LifecycleSignal);
     /// Releases caches and invokes `on_rest` (and `on_memory_warning` when `memory_warning` is
     /// true). Returns `true` when the runtime is stale and should redraw once visible.
     fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool;
@@ -129,6 +130,8 @@ pub(in crate::platform::ios) trait IosApp {
     fn keys_lost(&mut self);
     fn can_perform_edit_action(&mut self, action: EditAction) -> bool;
     fn perform_edit_action(&mut self, action: EditAction) -> bool;
+    fn perform_responder_paste(&mut self, from_open_popup: bool) -> bool;
+    fn wants_system_paste_shortcut(&mut self) -> bool;
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot>;
     fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool;
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;

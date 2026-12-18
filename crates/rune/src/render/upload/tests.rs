@@ -218,6 +218,7 @@ fn a_frame_with_nothing_to_upload_never_touches_the_staging() {
     renderer.before_submit(&mut encoder);
     assert_eq!(writes.stats().flushes, flushes);
     queue.submit([encoder.finish()]);
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("drain before drop");
 }
 
 /// A compositor asking for `IMMEDIATES` gets the adapter's immediate size and can colour a
@@ -234,6 +235,7 @@ fn a_device_asked_for_immediates_draws_with_them() {
     } else {
         assert_eq!(plain.device.limits().max_immediate_size, 0, "only when asked");
     }
+    crate::gpu::register_wgsl_compiler();
     let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: None,
         source: rune_gpu::ShaderSource::Wgsl("
@@ -429,7 +431,7 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
         assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
     }
     let runs_before = renderer.uploads.batch_runs;
-    let edges_upright = renderer.layers.plan_edges(0);
+    let edges_upright = renderer.layers_fx().plan_edges(0);
 
     // Frame 1: rotate glyph to 45 deg inside the open opacity layer via arm_loop.
     instances[2].params[0] = std::f32::consts::FRAC_PI_4;
@@ -441,7 +443,7 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
     assert!(!renderer.cycle_leaves_layers(), "patched glyph inside layer must re-plan layers");
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(renderer.uploads.batch_runs, runs_before, "rotation angle patch must not rebatch");
-    let edges_turned = renderer.layers.plan_edges(0);
+    let edges_turned = renderer.layers_fx().plan_edges(0);
     assert!(
         edges_turned[0] < edges_upright[0] && edges_turned[2] > edges_upright[2],
         "layer bounds must expand for rotated glyph: upright={edges_upright:?} turned={edges_turned:?}",

@@ -11,7 +11,7 @@ rune-kit-core = { workspace = true }
 
 [features]
 default = ["syntax", "studio"]
-# Built-in syntax highlighting via `rune-highlights` (80 languages). Disable with
+# Built-in syntax highlighting via `rune-highlights` (190 languages). Disable with
 # `default-features = false` to drop the lexers when an app provides its own highlighter or
 # draws no code.
 syntax = ["rune-kit-core/syntax"]
@@ -75,15 +75,13 @@ name = "markdown_large_bench"
 required-features = ["markdown"]
 
 [dev-dependencies]
-png = { workspace = true }
+rune-codecs = { workspace = true, default-features = false }
 procwatch = { workspace = true }
 rune = { workspace = true, default-features = true }
 # Reference rasteriser for the built-in glyphs (tests/integration/glyphs.rs).
 rune-svg = { workspace = true, features = ["svg"] }
 # The fixture goldens render with the OpenCode theme's tokens and fonts (tests/mermaid/markdown_fixture.rs).
 rune-theme-opencode = { workspace = true }
-# The accessibility tree tests read and write `Runtime::accessibility_json` (tests/a11y).
-serde_json = { workspace = true }
 
 [[test]]
 name = "a11y"

@@ -11,21 +11,16 @@ fn encode_png_rgba(w: u32, h: u32, rgba: &[u8], icc: Option<Vec<u8>>) -> Vec<u8>
 }
 
 fn encode_fast_rgb_png(w: u32, h: u32, row_fn: impl Fn(u32) -> Vec<u8>) -> Vec<u8> {
-    use std::io::Write;
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.set_filter(png::Filter::NoFilter);
-    let mut writer = enc.write_header().unwrap();
-    let mut stream = writer.stream_writer().unwrap();
+    let mut raw = Vec::with_capacity(w as usize * h as usize * 3);
     for y in 0..h {
-        stream.write_all(&row_fn(y)).unwrap();
+        raw.extend_from_slice(&row_fn(y));
     }
-    stream.finish().unwrap();
-    drop(writer);
-    out
+    let opts = rune_codecs::png::EncodeOptions {
+        compression: 1,
+        filter: rune_codecs::png::FilterStrategy::None,
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    rune_codecs::png::encode_rgb8_with_options(w, h, &raw, &opts).unwrap()
 }
 
 fn encode_rgb_jpeg(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
@@ -472,7 +467,11 @@ fn avif_quarter_turn_orientation_applied_before_contain_fit() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../www/public/img/hello-320.avif");
     let orig = std::fs::read(&path).unwrap();
-    let (w, h, base_pixels) = crate::avif::rgba(&orig).unwrap();
+    let (w, h, base_pixels) = match crate::avif::rgba(&orig) {
+        Ok(decoded) => decoded,
+        Err(err) if crate::avif::is_codec_unavailable(&err) => return,
+        Err(err) => panic!("unexpected AVIF decode error: {err}"),
+    };
     assert_ne!(w, h);
 
     // Inject irot(1) (90 deg CCW = Rotate270) and fit inside an asymmetric box so orientation
@@ -750,7 +749,7 @@ fn large_jpeg_streamed_png_panorama_and_multi_entry_icns_contain_decodes() {
         }
     }
     let big_jpg = inject_jpeg_exif_orientation(&encode_rgb_jpeg(1024, 512, &jpg_rgb), 6);
-    // Direct RGB8->RGBA8 downsampling via zune-jpeg succeeds at exact 1.5 MiB RGB8 source alloc
+    // Direct RGB8->RGBA8 downsampling via rune-jpeg succeeds at exact 1.5 MiB RGB8 source alloc
     // (strictly below the 2 MiB full-size RGBA8 buffer) under 64 KiB output max_alloc, and
     // rejects source budgets below the 1.5 MiB RGB8 decode buffer.
     let jpg_limits = ImageLimits::new()

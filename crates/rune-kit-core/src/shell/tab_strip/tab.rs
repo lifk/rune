@@ -6,7 +6,7 @@ use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, Tr
 use super::drag::{DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane};
 use super::layout::{Strip, TabBind, TabBindCtx, TabItemCore};
 use super::{TabDensity, TabItemStatus};
-use crate::{ControlSize, Kit};
+use crate::{ControlSize, FocusRingMetrics, Kit};
 
 mod heading;
 mod press;
@@ -64,6 +64,9 @@ pub(super) struct Place {
     /// Whether something stands before it and after it in the list, a tab or a break: a
     /// vertical row reaches half the gap toward each.
     pub reach: [bool; 2],
+    /// Built inside a scroll-virtualized band (`count > BAND_PAST`): mounts its subtree whole
+    /// and retires immediately without a presence transition so scrolling avoids offscreen layers.
+    pub virtual_band: bool,
 }
 
 /// The hover group a tab shares with the separator after it (`Place::separator` of the next).
@@ -88,8 +91,6 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let group_torn = group_lifted && st.drag.torn_out();
     let editing = item.editor.is_some();
     let status = item.status;
-    // Emphasized whatever the pointer does; a hover emphasizes the rest (`title`, `status_slot`).
-    let emphasized = at.active || status.is_some() || editing;
     let icon_only = at.density == TabDensity::IconOnly;
     let dotted = matches!(status, Some(TabItemStatus::Attention | TabItemStatus::Unread | TabItemStatus::Failed));
     let busy = status == Some(TabItemStatus::Busy);
@@ -116,7 +117,8 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
 
     // The keyboard ring goes on the pill, inside it: the strip scrolls and would clip a ring
     // drawn outside, and a vertical slot reaches into the gaps (`tabs.css`, opencode#64909).
-    let mut pill = row().key("pill").w_full().h(h).radius(st.tab_radius).center_y().focus_ring(2.0, -2.0, c.border_focus);
+    let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+    let mut pill = row().key("pill").w_full().h(h).radius(st.tab_radius).center_y().focus_ring(fr.width, fr.offset, c.border_focus);
     pill = if lifted {
         grounded(pill, composite, st.tab_radius)
     } else if drop_onto_target {
@@ -150,7 +152,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let slot_auto_title = auto_help && (item.pinned || title_hides_on_hover(&at, has_slot, room, k));
     let auto_label_help = auto_help && !slot_auto_title;
     let title = (!icon_only).then(|| {
-        title(&item.title, item.editor, &at, TitleLook { vertical, emphasized: emphasized || touch, has_slot, room }, k)
+        title(&item.title, item.editor, &at, TitleLook { vertical, slot_at_rest: status.is_some() || touch, has_slot, room }, k)
     });
     pill = match (item.subtitle, title) {
         (Some(sub), Some(t)) if vertical => {
@@ -167,7 +169,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     };
     // What the pointer lays over the slot's ground where the tab has no overlay of its own.
     let hover_overlay = (overlay == Color::TRANSPARENT).then_some(c.hover);
-    let look = SlotLook { status, active: at.active, vertical, icon_only, hover_overlay, closable, composite, h, width: at.width, touch };
+    let look = SlotLook { status, active: at.active, icon_only, hover_overlay, closable, composite, h, width: at.width, touch };
     if let Some(slot) = status_slot(look, st, bind, &id, k) {
         pill = pill.child(slot);
     }
@@ -233,8 +235,12 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // Tabs step aside for a drag on the reorder spring; everything else (a drop, a tab opening,
         // closing or moving because another view reordered them) reflows.
         .motion(if reordering { st.spring } else { rune_motion::motion::REFLOW })
-        .offset(shift[0], shift[1])
-        .transition(Transition::scale(0.95).springs(SpringPair::new(rune_motion::motion::SNAP, rune_motion::motion::SNAP_EXIT)).hold_layout());
+        .offset(shift[0], shift[1]);
+    slot = if at.virtual_band {
+        slot.mount_whole().transition(Transition::none())
+    } else {
+        slot.transition(Transition::scale(0.95).springs(SpringPair::new(rune_motion::motion::SNAP, rune_motion::motion::SNAP_EXIT)).hold_layout())
+    };
     slot = match at.width {
         Some(w) if washes => slot.w(w).h(h).radius(st.tab_radius).hover(c.hover),
         Some(w) => slot.w(w).h(h),
@@ -353,7 +359,10 @@ fn lead(avatar: Option<El>, glyph: Option<&'static rune::Icon>, active: bool, ba
 
 struct TitleLook {
     vertical: bool,
-    emphasized: bool,
+    /// The slot shows something without the pointer (a status mark, or a touch screen's close
+    /// button), so the title fades clear of it at rest. Otherwise the slot is empty until a
+    /// hover, and only the hovered title makes room for it, active tab or not.
+    slot_at_rest: bool,
     has_slot: bool,
     room: f32,
 }
@@ -362,7 +371,6 @@ struct TitleLook {
 struct SlotLook {
     status: Option<TabItemStatus>,
     active: bool,
-    vertical: bool,
     icon_only: bool,
     /// The overlay the slot's ground takes under the pointer, when the tab has none at rest.
     hover_overlay: Option<Color>,

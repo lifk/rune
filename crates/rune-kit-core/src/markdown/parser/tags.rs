@@ -129,6 +129,7 @@ pub(super) fn start(
                     head: Vec::new(),
                     rows: Vec::new(),
                     cell_maps: Vec::new(),
+                    parsed_cells: 0,
                 })),
                 Vec::new(),
                 Vec::new(),
@@ -143,7 +144,9 @@ pub(super) fn start(
         }
         Tag::TableCell => {
             b.flush_inline();
-            if b.table().is_some_and(|(_, cells, ..)| cells.len() >= MAX_TABLE_COLUMNS) {
+            if b.table().is_some_and(|(_, cells, ..)| cells.len() >= MAX_TABLE_COLUMNS)
+                || b.table_cell_budget_exhausted()
+            {
                 b.skip_cell = true;
             } else {
                 b.inline = Some((InlineKind::Cell, Inline::default(), Vec::new(), SpanMap::default()));
@@ -153,11 +156,11 @@ pub(super) fn start(
         Tag::Emphasis => open(b, Style::Em, None),
         Tag::Strikethrough if b.active.is_some_and(|(_, at, end)| (at..end).contains(&range.start)) => b.skip_strike_end = true,
         Tag::Strikethrough => open(b, Style::Strike, None),
-        Tag::Link { dest_url, .. } => open(b, Style::Link, Some(dest_url.into_string())),
+        Tag::Link { dest_url, .. } => open(b, Style::Link, Some(dest_url.into_owned())),
         Tag::Image { dest_url, title, .. } => {
             let start = b.inline().1.text.len();
             b.image_starts.push(start);
-            b.image_dests.push((dest_url.into_string(), title.into_string()));
+            b.image_dests.push((dest_url.into_owned(), title.into_owned()));
         }
         Tag::HtmlBlock if dialect.html_as_text => {
             b.drop_active();
@@ -177,20 +180,8 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
                 b.push_code(text, fence, map, false);
             }
         }
-        TagEnd::TableHead => {
-            b.flush_inline();
-            if let Some((t, cells, head, _, cell_maps)) = b.table() {
-                t.head = std::mem::take(cells);
-                *head = std::mem::take(cell_maps);
-            }
-        }
-        TagEnd::TableRow => {
-            b.flush_inline();
-            if let Some((t, cells, _, rows, cell_maps)) = b.table() {
-                t.rows.push(std::mem::take(cells));
-                rows.push(std::mem::take(cell_maps));
-            }
-        }
+        TagEnd::TableHead => b.finish_table_head(),
+        TagEnd::TableRow => b.finish_table_row(),
         TagEnd::BlockQuote(_) => {
             if matches!(b.quote_slots.pop(), Some(QuoteSlot::Nested)) {
                 b.pop_container();

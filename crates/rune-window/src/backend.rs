@@ -78,6 +78,8 @@ pub(crate) trait WindowBackend: Send + Sync {
     fn id(&self) -> WindowId;
     fn scale_factor(&self) -> f64;
     fn request_redraw(&self);
+    fn pre_present_notify(&self) {}
+    fn cancel_present_notify(&self) {}
     fn reset_dead_keys(&self) {}
     fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError>;
     fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError>;
@@ -175,7 +177,7 @@ pub(crate) use crate::web::{
         target_os = "android",
         target_os = "redox",
     )),
-    any(feature = "wayland", feature = "x11"),
+    any(feature = "wayland", feature = "wayland-core", feature = "x11"),
 ))]
 pub(crate) use crate::unix::{
     UnixActiveLoop as ActiveLoopInner, UnixDisplayHandle as DisplayHandleInner,
@@ -194,7 +196,7 @@ pub(crate) use crate::unix::{
             target_os = "android",
             target_os = "redox",
         )),
-        any(feature = "wayland", feature = "x11"),
+        any(feature = "wayland", feature = "wayland-core", feature = "x11"),
     ),
 )))]
 mod stub {
@@ -321,7 +323,7 @@ mod stub {
             target_os = "android",
             target_os = "redox",
         )),
-        any(feature = "wayland", feature = "x11"),
+        any(feature = "wayland", feature = "wayland-core", feature = "x11"),
     ),
 )))]
 pub(crate) use stub::{

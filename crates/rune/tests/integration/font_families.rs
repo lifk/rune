@@ -80,8 +80,17 @@ fn default_faces_keep_batch_c_pixels() {
         // line is the largest reach above the baseline plus the largest below. Plex reaches a
         // pixel further under the baseline than Inter, so a 13/16 table cell with inline code is
         // 17 tall at 1× in official OpenCode, not 16. This is the hash from before #448 cut the
-        // span's box to fit (Kit's 70909822 followed that); 1× doesn't change.
-        let expected = if scale == 1.0 { 17045220814369067823 } else { 10933675232581112092 };
+        // span's box to fit (Kit's 70909822 followed that); #8391 refreshed only the 1× digest
+        // after #8111 replaced `zeno` with `rune_svg::aaa` because the 1× assertion panicked
+        // before checking 2×. Refresh the macOS and Windows 2× `FontSmoothing::On` digest
+        // (`Part of #6275`) and keep `10933675232581112092` until Linux Shard 2 confirms it.
+        let expected = if scale == 1.0 {
+            4890242563851754801
+        } else if cfg!(any(target_os = "macos", target_os = "windows")) {
+            6769976400333023412
+        } else {
+            10933675232581112092
+        };
         assert_eq!(hash.finish(), expected, "sans/mono pixels changed at {scale}×");
     }
 }

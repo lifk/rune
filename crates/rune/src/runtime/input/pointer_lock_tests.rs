@@ -3,7 +3,8 @@ use std::rc::Rc;
 
 use super::{LockEffect, LockEvent, LockState, PointerLock, step};
 use crate::runtime::input::action::Action;
-use crate::tooling::{Kind, ScriptEvent, load_script, script_input};
+use crate::app::ScriptEvent;
+use crate::tooling::{Kind, load_script, script_input};
 use crate::{
     Cx, Drag, El, Env, Key, KeyEvent, Live, Mods, Phase, PhysicalInput, PhysicalKeyCode,
     PointerButton, Runtime, col, el, memo, text,
@@ -514,7 +515,7 @@ fn unsupported_host_never_captures_and_leaves_input_unchanged() {
 
 #[test]
 fn script_pointer_motion_parses_and_dispatches() {
-    let json = serde_json::json!([
+    let json = rune_json::json!([
         {"t": 0.1, "type": "pointer-motion", "dx": 40, "dy": -2.5}
     ]);
     let events = load_script(&json);

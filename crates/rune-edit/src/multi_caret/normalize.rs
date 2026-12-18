@@ -17,7 +17,37 @@ impl Entry {
     }
 }
 
+fn pill_around_in(pills: &[(usize, usize)], i: usize) -> Option<(usize, usize)> {
+    pills.get(pills.partition_point(|&(_, e)| e <= i)).copied().filter(|&(s, e)| s < i && i < e)
+}
+
+pub(super) fn out_of_pill_in(pills: &[(usize, usize)], i: usize, forward: bool) -> usize {
+    pill_around_in(pills, i).map_or(i, |(s, e)| if forward { e } else { s })
+}
+
+fn snap_pair_to_pill_list(pills: &[(usize, usize)], anchor: usize, focus: usize) -> (usize, usize) {
+    if pills.is_empty() {
+        return (anchor, focus);
+    }
+    if anchor == focus {
+        let to = pill_around_in(pills, focus)
+            .map_or(focus, |(s, e)| if focus - s < e - focus { s } else { e });
+        (to, to)
+    } else {
+        let forward = focus > anchor;
+        (out_of_pill_in(pills, anchor, !forward), out_of_pill_in(pills, focus, forward))
+    }
+}
+
 impl TextEdit {
+    pub(super) fn collect_pill_ranges(&self) -> Vec<(usize, usize)> {
+        if self.marks.iter().any(|m| m.mark.is_pill()) {
+            self.pills().map(|(r, _)| (r.start, r.end)).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn snap_pair_to_pills(&self, mut anchor: usize, mut focus: usize) -> (usize, usize) {
         if !self.marks.iter().any(|m| m.mark.is_pill()) {
             return (anchor, focus);
@@ -35,21 +65,43 @@ impl TextEdit {
         (anchor, focus)
     }
 
-    /// Clamps primary and secondary carets to char boundaries, snaps them out of pills, and
-    /// merges overlapping or duplicate carets while keeping primary primary and secondary sorted.
+    /// Clamps primary and secondary carets to char boundaries, snaps them out of pills and
+    /// collapsed carets off horizontal rules (dropping collapsed secondary carets on all-rule
+    /// documents), and merges overlapping or duplicate carets while keeping primary primary and
+    /// secondary sorted.
     pub(crate) fn normalize_carets(&mut self) {
+        self.normalize_carets_with_rule_dir(true);
+    }
+
+    pub(super) fn normalize_carets_with_rule_dir(&mut self, forward: bool) {
         self.anchor = Self::clamp_char_boundary(&self.text, self.anchor);
         self.focus = Self::clamp_char_boundary(&self.text, self.focus);
-        let (pa, pf) = self.snap_pair_to_pills(self.anchor, self.focus);
-        let (pa, pf) = self.snap_pair_to_display_transforms(pa, pf);
-        self.anchor = pa;
-        self.focus = pf;
-        if self.secure {
-            self.secondary.clear();
+        let has_rules = !self.secure && self.blocks.contains(Block::Rule);
+        if self.secure || self.secondary.is_empty() {
+            if has_rules {
+                self.snap_off_rules(forward);
+            }
+            let (pa, pf) = self.snap_pair_to_pills(self.anchor, self.focus);
+            let (pa, pf) = self.snap_pair_to_display_transforms(pa, pf);
+            (self.anchor, self.focus) = (pa, pf);
+            if has_rules {
+                self.snap_off_rules(forward);
+            }
+            if self.secure {
+                self.secondary.clear();
+            }
             return;
         }
-        if self.secondary.is_empty() {
-            return;
+        // Hoist sorted canonical pills once so snapping `K` carets runs in `O(M + K log P)`.
+        let pills = self.collect_pill_ranges();
+        if has_rules {
+            self.snap_off_rules(forward);
+        }
+        let (pa, pf) = snap_pair_to_pill_list(&pills, self.anchor, self.focus);
+        let (pa, pf) = self.snap_pair_to_display_transforms(pa, pf);
+        (self.anchor, self.focus) = (pa, pf);
+        if has_rules {
+            self.snap_off_rules(forward);
         }
         let mut entries = Vec::with_capacity(1 + self.secondary.len());
         entries.push(Entry {
@@ -61,11 +113,25 @@ impl TextEdit {
             affinity: self.affinity,
         });
         let prev_secondary = std::mem::take(&mut self.secondary);
-        for (idx, mut c) in prev_secondary.into_iter().enumerate() {
-            c.anchor = Self::clamp_char_boundary(&self.text, c.anchor);
-            c.focus = Self::clamp_char_boundary(&self.text, c.focus);
-            let (a, f) = self.snap_pair_to_pills(c.anchor, c.focus);
-            let (a, f) = self.snap_pair_to_display_transforms(a, f);
+        for (idx, c) in prev_secondary.into_iter().enumerate() {
+            let mut a = Self::clamp_char_boundary(&self.text, c.anchor);
+            let mut f = Self::clamp_char_boundary(&self.text, c.focus);
+            if has_rules && a == f && self.on_rule(f) {
+                let to = self.out_of_rule(f, true);
+                if self.on_rule(to) {
+                    continue;
+                }
+                (a, f) = (to, to);
+            }
+            (a, f) = snap_pair_to_pill_list(&pills, a, f);
+            (a, f) = self.snap_pair_to_display_transforms(a, f);
+            if has_rules && a == f && self.on_rule(f) {
+                let to = self.out_of_rule(f, true);
+                if self.on_rule(to) {
+                    continue;
+                }
+                (a, f) = (to, to);
+            }
             entries.push(Entry {
                 order: idx + 1,
                 primary: false,
@@ -75,9 +141,8 @@ impl TextEdit {
                 affinity: c.affinity,
             });
         }
-        entries.sort_unstable_by_key(|e| {
-            let (s, end) = e.range();
-            (s, end, !e.primary, e.order)
+        rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| {
+            (a.range(), !a.primary, a.order) < (b.range(), !b.primary, b.order)
         });
         let mut merged: Vec<Entry> = Vec::with_capacity(entries.len());
         for cur in entries {

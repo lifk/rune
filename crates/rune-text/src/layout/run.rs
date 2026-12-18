@@ -5,28 +5,7 @@ use crate::{BrokenParagraph, Entry, Face, PositionedItem, TextSystem};
 use super::hash;
 use rune_core::tok::TextStyle;
 
-/// A string that several text cells each show one grapheme of (see `El::advance_in`), hashed
-/// once so cells and frames can look up its shaped layout without rehashing it.
-#[derive(Clone, Debug)]
-pub struct Run {
-    text: Rc<str>,
-    #[doc(hidden)]
-    pub hash: u64,
-}
-
-impl Run {
-    pub fn new(text: impl Into<Rc<str>>) -> Run {
-        let text = text.into();
-        Run { hash: hash::run_hash(&text), text }
-    }
-    pub fn as_str(&self) -> &str {
-        &self.text
-    }
-    /// The run's cache key for one style and scale.
-    pub(crate) fn key(&self, style: TextStyle, scale: f32) -> u64 {
-        hash::run_key(self.hash, style, scale)
-    }
-}
+pub use rune_text_types::spec::Run;
 
 pub(crate) struct RunFace {
     pub(crate) face: Face,
@@ -64,7 +43,7 @@ impl RunLayout {
             for item in line.items() {
                 let PositionedItem::GlyphRun(glyph_run) = item else { continue };
                 let mut coords = Vec::new();
-                let face = Face::of(&glyph_run, &mut coords);
+                let face = crate::atlas::glyph_emit::face_of(&glyph_run, &mut coords);
                 let shift_x = glyph_run.mono_shift_px();
                 faces.push(RunFace { face, coords });
                 let face = faces.len() as u16 - 1;
@@ -87,7 +66,10 @@ impl RunLayout {
                 }
             }
         }
-        glyphs.sort_unstable_by_key(|g| (g.0, g.1));
+        // Skip heapsort past 20 glyphs on already-sorted LTR runs.
+        if !glyphs.is_sorted_by_key(|g| (g.0, g.1)) {
+            rune_core::sort::small_sort_unstable_by(&mut glyphs, |a, b| (a.0, a.1) < (b.0, b.1));
+        }
         let mut graphemes = Vec::with_capacity(starts.len() + 1);
         let mut prev = 0.0;
         for (i, &start) in starts.iter().enumerate() {
@@ -118,7 +100,7 @@ impl TextSystem {
     /// `run` shaped as one line in `style`, cached as [`Self::end_commit`] keeps layouts.
     pub fn run_layout(&mut self, run: &Run, style: TextStyle, scale: f32) -> Rc<RunLayout> {
         self.follow_family_features();
-        let key = hash::mix_family_features_hash(run.key(style, scale), self.family_features_hash);
+        let key = hash::mix_family_features_hash(run.key(style, scale), self.font_state.family_features_hash);
         let g = self.generation;
         if let Some(Entry { value: r, used, .. }) = self.runs.get_mut(&key) {
             *used = g;

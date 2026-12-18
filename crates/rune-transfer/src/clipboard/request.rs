@@ -1,6 +1,8 @@
 //! The clipboard worker's request and reply messages, and how a paste purpose is answered.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, mpsc};
 
 use rune_core::Waker;
@@ -9,11 +11,60 @@ use rune_core::Waker;
 use super::{ClipboardOffer, CopyError};
 use super::{Backend, ClipboardContent, ClipboardWrite, CopyImageError, MemoryClipboard, Slot};
 
+/// RAII counter token for one queued or executing mutating clipboard request.
+///
+/// Increments `in_flight_writes` before enqueueing and decrements it exactly once on drop—whether
+/// sending fails, the worker finishes handling the request, or the receiver is dropped with the
+/// request still buffered during teardown.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct InFlightWriteGuard(Arc<AtomicU64>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl InFlightWriteGuard {
+    pub(super) fn acquire(counter: &Arc<AtomicU64>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for InFlightWriteGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Worker-channel envelope pairing a [`Request`] with its optional [`InFlightWriteGuard`].
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub struct TrackedRequest {
+    pub(super) request: Request,
+    pub(super) _guard: Option<InFlightWriteGuard>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TrackedRequest {
+    pub(super) fn untracked(request: Request) -> Self {
+        Self { request, _guard: None }
+    }
+
+    pub(super) fn into_parts(self) -> (Request, Option<InFlightWriteGuard>) {
+        (self.request, self._guard)
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone)]
 pub enum Route {
     #[cfg(not(target_arch = "wasm32"))]
     System(mpsc::Sender<Request>),
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    SystemTracked {
+        sender: mpsc::Sender<TrackedRequest>,
+        in_flight_writes: Arc<AtomicU64>,
+        mutation_gen: Arc<AtomicU64>,
+    },
     Memory(MemoryClipboard),
 }
 impl Route {
@@ -21,6 +72,16 @@ impl Route {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Route::System(worker) => { worker.send(request).ok(); }
+            #[cfg(not(target_arch = "wasm32"))]
+            Route::SystemTracked { sender, in_flight_writes, mutation_gen } => {
+                let guard = if request.is_mutating() {
+                    mutation_gen.fetch_add(1, Ordering::AcqRel);
+                    Some(InFlightWriteGuard::acquire(in_flight_writes))
+                } else {
+                    None
+                };
+                sender.send(TrackedRequest { request, _guard: guard }).ok();
+            }
             Route::Memory(m) => m.handle(request),
         }
     }
@@ -47,7 +108,7 @@ pub enum Purpose {
 pub enum Forms {
     /// A plain field or a plain `on_paste`.
     Text,
-    /// A rich [`TextEdit`](rune_edit::TextEdit) with no hook: text, HTML and RTF.
+    /// A rich `TextEdit` with no hook: text, HTML and RTF.
     Rich,
     /// A hook (`on_input_paste`, `on_paste_content`): every form, images too.
     All,
@@ -92,6 +153,18 @@ pub enum Request {
     Clear(Option<Arc<Slot>>),
     #[cfg(not(target_arch = "wasm32"))]
     Read { purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker },
+    /// Paste content already read synchronously on the UIKit main thread (iOS 16+ silent paste),
+    /// reconciled on the worker for `own_pills` without re-reading `UIPasteboard` off-thread
+    /// unless a newer write (`write_gen`) ran before this request reached the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    ReadPrefetched {
+        purpose: Purpose,
+        content: Option<ClipboardContent>,
+        revision: Option<u64>,
+        write_gen: u64,
+        reply: mpsc::Sender<Reply>,
+        wake: Waker,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Formats { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
     #[cfg(not(target_arch = "wasm32"))]
@@ -109,6 +182,15 @@ pub enum Request {
     #[cfg(any(target_os = "linux", test))]
     ReadPrimaryFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
 }
+impl Request {
+    /// Whether this request mutates OS clipboard contents (`Write`, `WriteDirect`, or `Clear`)
+    /// and therefore participates in `in_flight_writes` / `write_gen` FIFO ordering.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn is_mutating(&self) -> bool {
+        matches!(self, Request::Write(..) | Request::WriteDirect { .. } | Request::Clear(_))
+    }
+}
+
 impl Purpose {
     pub fn forms(&self) -> Forms {
         match self {

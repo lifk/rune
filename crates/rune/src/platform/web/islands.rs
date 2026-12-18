@@ -2,6 +2,7 @@
 //! per-canvas input/resize/redraw routing, shared-state dirty fan-out, and clean single-island
 //! `IslandHandle::unmount()`.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,8 +25,8 @@ mod pending;
 mod start;
 
 pub use pending::mount_island;
-pub(crate) use pending::{PendingIsland, pending_from_app};
-pub(super) use pending::pending_from_shared;
+#[allow(unused_imports)]
+pub(crate) use pending::{PendingIsland, pending_from_app, pending_from_erased};
 
 /// Shares an already-acquired WebGPU device with another `<canvas>` by creating a new
 /// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue
@@ -467,9 +468,10 @@ impl IslandManager {
                     continue;
                 }
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
+                let wake_rest = web_math::raf_wake::take_about_to_wait_rest_wake(&mut r.raf_wake);
                 if !covered {
                     r.reset_covered_trim();
-                    let rest_redraw = r.step_rest(crate::window::RestEvent::Woke { now });
+                    let rest_redraw = wake_rest && r.step_rest(crate::window::RestEvent::Woke { now });
                     let idle_reclaim = r.step_idle_surface_tick(now);
                     if rest_redraw || idle_reclaim {
                         if idle_reclaim { r.frame_cap.clear_deferred(); }

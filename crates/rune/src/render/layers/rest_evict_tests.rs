@@ -83,11 +83,11 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
     let before_hide = out.read(&gpu.device);
 
     assert!(
-        renderer.layers.targets.iter().any(Option::is_some),
+        renderer.layers_fx().targets.iter().any(Option::is_some),
         "monolithic El::cache target must be active before hide",
     );
     assert!(
-        !renderer.layers.tiled.active.is_empty(),
+        !renderer.layers_fx().tiled.active.is_empty(),
         "tiled El::cache layer must be active before hide",
     );
     assert!(
@@ -96,7 +96,7 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
     );
     assert!(renderer.layer_stats().targets >= 5);
     assert!(renderer.layer_stats().bytes > 0);
-    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_ne!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 
     // Full active eviction (wasm32 tab hide path) drops every monolithic + tiled target,
     // removes their resident entries, clears plan_guard, and releases layer slabs.
@@ -121,15 +121,15 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
         rt.core().text.atlas.resident_cache_tiles.is_empty(),
         "full active eviction must clear resident_cache_tiles",
     );
-    assert!(renderer.layers.targets.is_empty());
-    assert!(renderer.layers.retained.is_empty());
-    assert!(renderer.layers.tiled.active.is_empty());
-    assert!(renderer.layers.tiled.retained.is_empty());
-    assert!(renderer.layers.tiled.by_layer.is_empty());
-    assert!(renderer.layers.plan.is_empty());
-    assert!(renderer.layers.plan_guard.is_none());
-    assert!(!renderer.layers.has_any_targets());
-    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert!(renderer.layers_fx().targets.is_empty());
+    assert!(renderer.layers_fx().retained.is_empty());
+    assert!(renderer.layers_fx().tiled.active.is_empty());
+    assert!(renderer.layers_fx().tiled.retained.is_empty());
+    assert!(renderer.layers_fx().tiled.by_layer.is_empty());
+    assert!(renderer.layers_fx().plan.is_empty());
+    assert!(renderer.layers_fx().plan_guard.is_none());
+    assert!(!renderer.layers_fx().has_any_targets());
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 
     let stats = renderer.layer_stats();
     assert_eq!(stats.targets, 0);
@@ -160,8 +160,8 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
-    assert!(renderer.layers.targets.iter().any(Option::is_some));
-    assert!(!renderer.layers.tiled.active.is_empty());
+    assert!(renderer.layers_fx().targets.iter().any(Option::is_some));
+    assert!(!renderer.layers_fx().tiled.active.is_empty());
     assert!(rt.core().text.atlas.resident_caches.len() >= 2);
     let after_resume = out.read(&gpu.device);
     for (i, (&before, &after)) in before_hide.iter().zip(&after_resume).enumerate() {
@@ -287,7 +287,8 @@ fn release_hidden_then_gpu_give_back_shrinks_outlines_and_atlas_and_rebuilds_cle
         crate::text::AtlasBacking::Gpu
     );
     if !cfg!(target_vendor = "apple")
-        && !renderer.core.is_software_adapter()
+        && !renderer.core.uses_cpu_atlas_fills()
+        && renderer.core.allows_atlas_t2t_copy()
         && rt.core().text.atlas.outlines.has_records()
     {
         assert_eq!(
@@ -424,7 +425,7 @@ fn rect_only_isolated_layer_after_overflow_glyph_renders_without_missing_page_pa
         renderer
             .image_batches
             .iter()
-            .any(|(r, b)| r.contains(&2) && *b == rune_render::BatchBind::Image(0)),
+            .any(|(r, b)| r.contains(&2) && *b == rune_render_core::BatchBind::Image(0)),
         "rect-only isolated layer must not inherit BatchBind::Glyph(0): {:?}",
         renderer.image_batches,
     );

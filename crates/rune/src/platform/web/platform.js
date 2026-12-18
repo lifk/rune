@@ -817,7 +817,7 @@ export function scheduleIdleTask(cb, timeoutMs = 200, fallbackMs = 50) {
     return cancel;
 }
 
-// Matches `MAX_FONT_BYTES` in `rune-text` (`crates/rune-text/src/fonts/full_faces.rs`).
+// Matches `MAX_FONT_BYTES` in `rune-text-fonts` (`crates/rune-text-fonts/src/fonts/full_faces.rs`).
 export const DEFAULT_MAX_FETCH_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
@@ -1215,7 +1215,21 @@ export function viewport(canvas, callback, embedded) {
         lastTextScale = next;
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
-    const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+    let focusRetry = false;
+    const focus = () => {
+        if (disposed) return;
+        if (callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() })) !== false) {
+            focusRetry = false;
+            return;
+        }
+        if (disposed || focusRetry) return;
+        focusRetry = true;
+        queueMicrotask(() => {
+            if (!focusRetry || disposed) return;
+            focusRetry = false;
+            callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+        });
+    };
     let lastHourCycle = null;
     const languageChange = () => {
         if (disposed) return;
@@ -1384,6 +1398,7 @@ export function viewport(canvas, callback, embedded) {
     const dispose = () => {
         if (disposed) return;
         disposed = true;
+        focusRetry = false;
         cancelVisualRaf();
         activeViewportDisposers.delete(dispose);
         dprMedia?.removeEventListener('change', onDpr);
@@ -1435,6 +1450,8 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
         ['outline', 'none'],
         ['user-select', 'none'],
         ['-webkit-user-select', 'none'],
+        ['-webkit-touch-callout', 'none'],
+        ['-webkit-tap-highlight-color', 'transparent'],
     ];
     for (const [name, value] of props) style.setProperty(name, value);
     if (fitHeight || !Number.isFinite(specHeight) || specHeight <= 0) return;

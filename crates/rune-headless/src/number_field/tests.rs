@@ -7,14 +7,14 @@ use super::{
     format_number, parse_commit_number, parse_draft, round_to_decimals, step_draft, step_scrub,
 };
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -185,7 +185,7 @@ fn headless_number_field_aria_keys_steppers_scrub_and_disabled() {
     let spin = find_a11y(&tree, "input").expect("spinbutton node");
     assert_eq!(spin["role"], "spin-button");
     assert_eq!(spin["name"], "Quantity");
-    assert_eq!(spin["range"], serde_json::json!([5.0, 0.0, 20.0, 1.0]));
+    assert_eq!(spin["range"], rune::rune_json::json!([5.0, 0.0, 20.0, 1.0]));
 
     // Click to focus and step with Up/Down/PageUp/PageDown.
     let ir = rect_of(&rt, "input");
@@ -800,4 +800,19 @@ fn headless_number_field_preserve_invalid_draft_f64_codec_and_controlled() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.nf.text(), "20");
     assert!(!rt.state.nf.is_invalid());
+}
+
+#[test]
+fn scrub_active_ignores_non_finite_moves_without_poisoning_last_x() {
+    let spec = NumberFieldSpec::normalized(Some(0.0), Some(100.0), 1.0, None, Some(1), false, true);
+    let ctx = ScrubContext { spec, rate: DEFAULT_SCRUB_RATE, current_value: Some(10.0), current_text: "10" };
+    let mut st = ScrubState::Idle;
+    assert!(st.step(ScrubEvent::Down { point: [20.0, 10.0] }, ctx).is_empty());
+    let started: Vec<_> = st.step(ScrubEvent::Move { point: [28.0, 10.0], shift: false, alt: false }, ctx).into_iter().collect();
+    assert_eq!(started, vec![ScrubEffect::Began(10.0), ScrubEffect::Changed(12.0)]);
+    for bad_x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(st.step(ScrubEvent::Move { point: [bad_x, 10.0], shift: false, alt: false }, ctx).is_empty());
+    }
+    let next: Vec<_> = st.step(ScrubEvent::Move { point: [32.0, 10.0], shift: false, alt: false }, ctx).into_iter().collect();
+    assert_eq!(next, vec![ScrubEffect::Changed(13.0)]);
 }

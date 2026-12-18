@@ -1,5 +1,5 @@
 //! Which tracks moved in the last tick, and which are set to move.
-use super::{AnimationStore, TrackId};
+use super::{AnimationStore, TOUCH_LOG_CAP, TrackId};
 use crate::props::{NodeId, PropId};
 
 /// What a track is doing at this frame's time. The one place a hold is decided, so the tick,
@@ -22,9 +22,10 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    /// Nothing on screen changes until something moves it, so no sample is needed.
+    /// Nothing on screen changes until something moves or wakes it, so no sample is needed.
+    /// [`Mode::Settled`] is excluded so `tick` always retires settled tracks and emits events.
     pub(super) fn holds(self) -> bool {
-        matches!(self, Mode::Waiting { .. } | Mode::Settled | Mode::Frozen)
+        matches!(self, Mode::Waiting { .. } | Mode::Frozen)
     }
 }
 
@@ -61,9 +62,57 @@ impl AnimationStore {
         let now = self.time_of(t);
         self.t_settle_at[t] <= now && self.t_next_due[t].is_finite()
     }
+
+    /// Applies any delayed pending segments on `id` that are due at its current clock time.
+    #[inline]
+    pub(crate) fn flush_due_track(&mut self, id: TrackId) {
+        if !self.contains(id) {
+            return;
+        }
+        let t = id.index as usize;
+        let now = self.time_of(t);
+        if self.t_next_due[t] <= now {
+            self.apply_due(t, now);
+        }
+    }
 }
 
 impl AnimationStore {
+    /// Monotonic count of filtered (spatial by default) deactivated/settled and ticked-`set`
+    /// touches appended to the bounded touch ring. Pass back to [`Self::touches_since`].
+    #[inline]
+    pub fn touch_seq(&self) -> u64 {
+        self.touch_seq
+    }
+
+    /// Returns `Some((head, tail))` covering every `(NodeId, PropId)` that settled, deactivated,
+    /// or was directly `set` and ticked since `since`, or `None` if more than the ring capacity
+    /// elapsed (callers should treat all tracked state as dirty). Allocation-free.
+    #[inline]
+    pub fn touches_since(&self, since: u64) -> Option<(&[(NodeId, PropId)], &[(NodeId, PropId)])> {
+        let count = self.touch_seq.wrapping_sub(since);
+        if count == 0 {
+            return Some((&[], &[]));
+        }
+        if count > TOUCH_LOG_CAP as u64 {
+            return None;
+        }
+        let len = count as usize;
+        let cap = self.touch_log.len();
+        let start = (since as usize) & (TOUCH_LOG_CAP - 1);
+        if len > cap || start >= cap {
+            return None;
+        }
+        if start + len <= cap {
+            Some((&self.touch_log[start..start + len], &[]))
+        } else if cap == TOUCH_LOG_CAP {
+            let first = cap - start;
+            Some((&self.touch_log[start..], &self.touch_log[..len - first]))
+        } else {
+            None
+        }
+    }
+
     /// Tracks sampled (or `set`) in the last tick: what changed on screen.
     pub fn touched(&self) -> impl Iterator<Item = (NodeId, PropId)> + '_ {
         self.touched_tracks().map(|(_, node, prop)| (node, prop))
@@ -108,6 +157,39 @@ impl AnimationStore {
             let m = &self.t_meta[id.index as usize];
             (id, m.node, m.prop)
         })
+    }
+
+    /// True when `node` currently owns at least one live track in this store.
+    #[inline]
+    pub(crate) fn has_node_tracks(&self, node: NodeId) -> bool {
+        if self.node_head.is_empty() {
+            return false;
+        }
+        let mut t = self.node_head.get(&node.0).copied().unwrap_or(super::NONE);
+        while t != super::NONE {
+            let meta = &self.t_meta[t as usize];
+            if meta.is_alive() {
+                return true;
+            }
+            t = meta.node_next;
+        }
+        false
+    }
+
+    /// Visits every live `(prop, track_id)` currently linked to `node`.
+    pub(crate) fn for_each_node_track(&self, node: NodeId, mut f: impl FnMut(PropId, TrackId)) {
+        if self.node_head.is_empty() {
+            return;
+        }
+        let mut t = self.node_head.get(&node.0).copied().unwrap_or(super::NONE);
+        while t != super::NONE {
+            let idx = t as usize;
+            let meta = self.t_meta[idx];
+            if meta.is_alive() {
+                f(meta.prop, self.id_of(idx));
+            }
+            t = meta.node_next;
+        }
     }
 }
 

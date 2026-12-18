@@ -29,14 +29,14 @@ fn press_text<S: 'static>(rt: &mut Runtime<S>, s: &str) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -201,7 +201,7 @@ fn disclosure_state_machine_and_headless_disclosure_aria_and_keyboard() {
     let trig = find_a11y(&tree, "faq-trigger").expect("open trigger");
     let content = find_a11y(&tree, "faq-content").expect("open content");
     assert!(has_state(trig, "expanded"));
-    assert_eq!(trig["controls"], serde_json::json!(["faq-content"]));
+    assert_eq!(trig["controls"], rune::rune_json::json!(["faq-content"]));
     assert_eq!(content["role"], "region");
 
     press_text(&mut rt, " ");
@@ -431,7 +431,7 @@ fn headless_tabs_automatic_and_manual_activation_with_disabled_skip() {
     assert_eq!(find_a11y(&tree, "settings-tablist").unwrap()["role"], "tab-list");
     assert_eq!(find_a11y(&tree, "settings-tab-0").unwrap()["role"], "tab");
     assert!(has_state(find_a11y(&tree, "settings-tab-0").unwrap(), "selected"));
-    assert_eq!(find_a11y(&tree, "settings-tab-0").unwrap()["controls"], serde_json::json!(["settings-panel-0"]));
+    assert_eq!(find_a11y(&tree, "settings-tab-0").unwrap()["controls"], rune::rune_json::json!(["settings-panel-0"]));
     assert_eq!(find_a11y(&tree, "settings-panel-0").unwrap()["role"], "tab-panel");
 
     auto_rt.update(|_, tx| tx.focus("settings-tab-0", true));
@@ -517,7 +517,7 @@ fn headless_popover_mounts_anchored_surface_and_dismisses_on_escape_and_outside_
     let non_modal_tree = rt.accessibility_json();
     let trig_open = find_a11y(&non_modal_tree, "pop-btn").expect("non-modal trigger visible");
     assert!(has_state(trig_open, "expanded"));
-    assert_eq!(trig_open["controls"], serde_json::json!(["custom-content"]));
+    assert_eq!(trig_open["controls"], rune::rune_json::json!(["custom-content"]));
     press_key(&mut rt, Key::Escape);
     assert!(!rt.state.open);
 
@@ -902,4 +902,32 @@ fn toggle_switch_checkbox_aria_disabled_keeps_focus_and_drops_handlers() {
     settle(&mut rt);
     assert_ne!(focused_key(&rt).as_deref(), Some("cb-hard"), "hard disabled wins over aria_disabled");
     assert_eq!(rt.state.hits, 0, "aria_disabled drops toggle handlers");
+}
+
+#[test]
+fn roving_type_ahead_usize_max_and_menu_wire_trigger_controls() {
+    let labels = ["alpha", "apricot", "beta"];
+    let mut rf = RovingFocus::vertical();
+    rf.set_active(Some(usize::MAX));
+    // `2^(2k) - 1` is divisible by 3, so `usize::MAX % 3 == 0` -> `(0 + 1) % 3 == 1` ("apricot").
+    assert_eq!(
+        rf.handle_key(&text_key("a"), Direction::Ltr, 0.0, labels.len(), |i| labels[i], |_| false),
+        RovingOutcome::Moved(1),
+    );
+    rf.set_active(Some(usize::MAX));
+    assert_eq!(
+        rf.handle_key(&text_key("al"), Direction::Ltr, 2.0, labels.len(), |i| labels[i], |_| false),
+        RovingOutcome::Moved(0),
+    );
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let closed = Menu::new("act").open(false).wire_trigger(el().key("btn-closed").role("button"));
+        let open = Menu::new("act").open(true).wire_trigger(el().key("btn-open").role("button"));
+        col().child(closed).child(open).child(el().key("act-menu").role("menu"))
+    }
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(find_a11y(&tree, "btn-closed").unwrap().get("controls").is_none());
+    assert_eq!(find_a11y(&tree, "btn-open").unwrap()["controls"], rune::rune_json::json!(["act-menu"]));
 }

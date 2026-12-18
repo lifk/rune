@@ -9,7 +9,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -485,4 +485,22 @@ fn tooltip_and_hover_card_anchor_rect_anchor_key_and_build_overlay() {
     settle(&mut rt);
     assert_eq!(find_el(&rt, "ht-tooltip").target, [30.0, 64.0, 80.0, 24.0]);
     assert_eq!(find_el(&rt, "hh-card").target, [86.0, 40.0, 90.0, 30.0]);
+}
+
+#[test]
+fn tooltip_state_overflowing_deadline_completes_immediately_and_tick_recovers() {
+    let mut st = TooltipState::new(f64::MAX, f64::MAX);
+    assert_eq!(effects(st.step(TooltipEvent::TriggerEnter { now: f64::MAX })), vec![TooltipEffect::Opened]);
+    assert_eq!(st.phase(), TooltipPhase::Open);
+
+    assert_eq!(effects(st.step(TooltipEvent::TriggerLeave { now: f64::MAX })), vec![TooltipEffect::Closed]);
+    assert_eq!(st.phase(), TooltipPhase::Closed);
+
+    st.phase = TooltipPhase::Opening { due: f64::INFINITY };
+    assert_eq!(effects(st.step(TooltipEvent::Tick { now: 0.0 })), vec![TooltipEffect::Opened]);
+    assert_eq!(st.phase(), TooltipPhase::Open);
+
+    st.phase = TooltipPhase::Closing { due: f64::NAN };
+    assert_eq!(effects(st.step(TooltipEvent::Tick { now: 0.0 })), vec![TooltipEffect::Closed]);
+    assert_eq!(st.phase(), TooltipPhase::Closed);
 }

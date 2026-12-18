@@ -36,16 +36,7 @@ impl Drop for GpuBudgetGuard {
 }
 
 fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().expect("png header");
-    writer
-        .write_image_data(&rgba.repeat((w * h) as usize))
-        .expect("png body");
-    drop(writer);
-    out
+    crate::tooling::test_png::encode_solid_rgba(w, h, rgba)
 }
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -155,14 +146,14 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
     assert_eq!(ImageCache::gpu_stats().resident_bytes, BUDGET);
 
     // Re-show image 0 -> exact pixels on first frame with 0 writes and 0 reloads!
-    let _reset = rune_render::take_image_upload_thread_counters();
+    let _reset = rune_render_core::take_image_upload_thread_counters();
     rt.update(|cur, tx| {
         *cur = Some(imgs[0].clone());
         tx.instant();
     });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    let ui = rune_render::take_image_upload_thread_counters();
+    let ui = rune_render_core::take_image_upload_thread_counters();
     assert_eq!(ui.texture_writes, 0, "re-showing resident image must do 0 texture writes");
     assert_eq!(imgs[0].decoded_bytes(), 0, "re-showing resident image must do 0 reloads");
     let out = target.read(&gpu.device);
@@ -387,7 +378,7 @@ fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows
     }
 
     // First draw in BOTH windows: 0 UI-thread texture creates, 0 UI-thread writes, and 0 upload blits!
-    let _reset = rune_render::take_image_upload_thread_counters();
+    let _reset = rune_render_core::take_image_upload_thread_counters();
     rt_a.frame(0.0);
     r_a.upload_images(&gpu.device, &gpu.queue, &mut rt_a.images);
     rt_b.frame(0.0);
@@ -401,7 +392,7 @@ fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows
     }
     r_a.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_a, &mut rt_a);
     r_b.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_b, &mut rt_b);
-    let first_ui = rune_render::take_image_upload_thread_counters();
+    let first_ui = rune_render_core::take_image_upload_thread_counters();
     assert_eq!(first_ui.textures_created, 0, "UI thread must create 0 image textures");
     assert_eq!(first_ui.texture_writes, 0, "UI thread must run 0 image texture writes");
 
@@ -414,10 +405,10 @@ fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows
 
     // Steady frame in window A: 0 pages visited in `upload_images` and 0 slot scans!
     let visits_before = rt_a.images.slot_visits();
-    let _reset2 = rune_render::take_image_upload_thread_counters();
+    let _reset2 = rune_render_core::take_image_upload_thread_counters();
     rt_a.frame(1.0 / 60.0);
     r_a.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_a, &mut rt_a);
-    let steady_ui = rune_render::take_image_upload_thread_counters();
+    let steady_ui = rune_render_core::take_image_upload_thread_counters();
     assert_eq!(steady_ui.upload_pages_visited, 0, "steady frame must visit 0 image pages");
     assert_eq!(steady_ui.textures_created, 0);
     assert_eq!(steady_ui.texture_writes, 0);
@@ -474,7 +465,7 @@ fn batched_offthread_uploads_coalesce_command_encoders() {
         .collect();
 
     let blits_before = rune_gpu::metal_device_blit_encoders_created(&gpu.device);
-    let enc_before = rune_render::upload_encoders_submitted();
+    let enc_before = rune_render_core::upload_encoders_submitted();
     for img in &imgs {
         img.warm();
     }
@@ -492,7 +483,7 @@ fn batched_offthread_uploads_coalesce_command_encoders() {
             "Shared Metal path must open 0 blit encoders"
         );
     } else {
-        let enc_used = rune_render::upload_encoders_submitted() - enc_before;
+        let enc_used = rune_render_core::upload_encoders_submitted() - enc_before;
         assert!(
             enc_used >= 1 && enc_used <= N as u64,
             "non-Shared worker must upload through batched CommandEncoders (got {enc_used} for {N} images)"

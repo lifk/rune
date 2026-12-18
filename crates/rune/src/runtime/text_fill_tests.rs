@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -64,7 +66,7 @@ fn waiting_in_reach(rt: &Runtime<DocState>, key: &str) -> bool {
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
         return false;
     };
-    let eff_reach = effective_reach(node.input.is_some(), rows, Some(1.0));
+    let eff_reach = effective_reach(node.input.is_some(), false, rows, Some(1.0));
     has_waiting_in_reach(p, rows, eff_reach)
 }
 

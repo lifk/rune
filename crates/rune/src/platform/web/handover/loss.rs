@@ -1,6 +1,7 @@
 //! WebGL2 context-loss watching, device/shader loss handling, terminal GPU-loss latch, and
 //! WebGL2 context restore scheduling for [`Browser`].
 
+use crate::platform::web::app::WebAppExt as _;
 use rune_window::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
 
 #[cfg(feature = "webgl")]
@@ -437,7 +438,7 @@ impl Browser {
                 self.proxy.clone(),
                 self.shared.clone(),
             );
-            wasm_bindgen_futures::spawn_local(async move {
+            rune_core::web_promise::spawn_local(async move {
                 let result =
                     gpu::try_webgl2(&canvas, features, &shared.quitting, reject_software).await;
                 deliver_gpu(result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, false).await;

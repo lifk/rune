@@ -5,18 +5,28 @@
 
 use rune_paint::Instance;
 
+use super::latch::used;
 use super::{CapturedLayer, PresentBridge};
 
 impl PresentBridge {
     /// Returns `true` when this bridge has been manually driven outside `El::retained_layer`.
     #[inline]
     pub fn is_manual_active(&self) -> bool {
-        self.manual_active
+        used() && self.manual_active
     }
 
     /// Number of eligible retained layers already captured during the current `build()`.
     #[inline]
     pub fn eligible_capture_count(&self) -> usize {
+        if !used() {
+            return 0;
+        }
+        self.eligible_capture_count_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eligible_capture_count_cold(&self) -> usize {
         self.frame_captures
             .iter()
             .filter(|c| matches!(c, CapturedLayer::Eligible { .. }))
@@ -28,6 +38,9 @@ impl PresentBridge {
     /// captures in front of it even on equal `z_slot`.
     #[inline]
     pub fn composited_offset_for_capture(&self, base_index: usize, retained_slot: usize) -> usize {
+        if !used() {
+            return base_index;
+        }
         let mut add = 0usize;
         for &(z_slot, content_idx, _, inserted) in &self.spliced_captures {
             if z_slot < base_index || (z_slot == base_index && content_idx < retained_slot) {
@@ -42,7 +55,21 @@ impl PresentBridge {
     /// Mirrors in-place mutations made to composited `instances` at `patched` back into
     /// `base_instances`. Returns `false` and invalidates `has_base_stream` if any index fell
     /// inside a retained splice or out of bounds.
+    #[inline]
     pub fn sync_base_instances_from_composited(
+        &mut self,
+        composited: &[Instance],
+        patched: &[u32],
+    ) -> bool {
+        if !used() {
+            return true;
+        }
+        self.sync_base_instances_from_composited_cold(composited, patched)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_base_instances_from_composited_cold(
         &mut self,
         composited: &[Instance],
         patched: &[u32],
@@ -71,6 +98,7 @@ impl PresentBridge {
 
     /// Mirrors a base-stream leaf splice (`base_start..base_end` -> `new_slice`) into
     /// `base_instances`, `base_marks`, and all base-coordinate slot offsets.
+    #[inline]
     pub fn splice_base_instances(
         &mut self,
         base_start: usize,
@@ -78,46 +106,82 @@ impl PresentBridge {
         new_slice: &[Instance],
         mark: Option<u32>,
     ) {
-        if !self.has_base_stream || base_start > base_end || base_end > self.base_instances.len() {
+        if !used() {
             return;
         }
-        let delta = new_slice.len() as isize - (base_end - base_start) as isize;
+        self.splice_base_instances_cold(base_start, base_end, new_slice, mark);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn splice_base_instances_cold(
+        &mut self,
+        base_start: usize,
+        base_end: usize,
+        new_slice: &[Instance],
+        mark: Option<u32>,
+    ) {
+        let orig_len = self.base_instances.len();
+        if !self.has_base_stream || base_start > base_end || base_end > orig_len {
+            return;
+        }
+        let old_len = base_end - base_start;
+        let new_len = new_slice.len();
         self.invalidate_base_fingerprint();
-        if delta == 0 {
+        if old_len == new_len {
             self.base_instances[base_start..base_end].copy_from_slice(new_slice);
-            if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut())
-                && base_end <= base_marks.len()
-            {
-                base_marks[base_start..base_end].fill(m);
+            if let Some(base_marks) = self.base_marks.as_mut() {
+                if base_marks.len() != orig_len {
+                    base_marks.resize(orig_len, 0);
+                }
+                base_marks[base_start..base_end].fill(mark.unwrap_or(0));
             }
+            for c in &mut self.contents {
+                if let Some(sc) = c.scroll_chrome.as_mut()
+                    && let Some(slot) = sc.base_thumb_slot
+                    && (slot as usize) >= base_start
+                    && (slot as usize) < base_end
+                {
+                    sc.base_thumb_slot = None;
+                }
+            }
+            self.reset_pose_to_full_quiet();
+            self.update_gauge();
             return;
         }
         self.base_instances
             .splice(base_start..base_end, new_slice.iter().copied());
-        if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut())
-            && base_end <= base_marks.len()
-        {
+        if let Some(base_marks) = self.base_marks.as_mut() {
+            if base_marks.len() != orig_len {
+                base_marks.resize(orig_len, 0);
+            }
             base_marks.splice(
                 base_start..base_end,
-                core::iter::repeat_n(m, new_slice.len()),
+                core::iter::repeat_n(mark.unwrap_or(0), new_len),
             );
         }
         let shift_usize = |v: &mut usize| {
             if *v >= base_end {
-                *v = (*v as isize + delta) as usize;
+                *v = (*v - old_len).saturating_add(new_len);
             }
         };
         let shift_u32 = |v: &mut u32| {
             if *v as usize >= base_end {
-                *v = (*v as isize + delta) as u32;
+                *v = u32::try_from((*v as usize - old_len).saturating_add(new_len))
+                    .unwrap_or(u32::MAX);
             }
         };
         for c in &mut self.contents {
             shift_usize(&mut c.z_slot);
             if let Some(sc) = c.scroll_chrome.as_mut()
-                && let Some(slot) = sc.base_thumb_slot.as_mut()
+                && let Some(mut slot) = sc.base_thumb_slot
             {
-                shift_u32(slot);
+                if (slot as usize) >= base_start && (slot as usize) < base_end {
+                    sc.base_thumb_slot = None;
+                } else {
+                    shift_u32(&mut slot);
+                    sc.base_thumb_slot = Some(slot);
+                }
             }
         }
         for (z_slot, _, _, _) in &mut self.spliced_captures {
@@ -142,6 +206,7 @@ impl PresentBridge {
     /// Mirrors a late zero-length base-stream insertion at `(base_at, retained_slot)` (such as a
     /// `DotCycle` CA fallback) into `base_instances`, `base_marks`, `contents[*].z_slot`, and
     /// `shifts`.
+    #[inline]
     pub fn insert_base_instances_at_capture(
         &mut self,
         base_at: usize,
@@ -149,21 +214,49 @@ impl PresentBridge {
         new_slice: &[Instance],
         mark: Option<u32>,
     ) {
+        if !used() {
+            return;
+        }
+        self.insert_base_instances_at_capture_cold(base_at, retained_slot, new_slice, mark);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_base_instances_at_capture_cold(
+        &mut self,
+        base_at: usize,
+        retained_slot: usize,
+        new_slice: &[Instance],
+        mark: Option<u32>,
+    ) {
         let count = new_slice.len();
-        if !self.has_base_stream || count == 0 || base_at > self.base_instances.len() {
+        let orig_len = self.base_instances.len();
+        if !self.has_base_stream || count == 0 || base_at > orig_len {
             return;
         }
         self.base_instances
             .splice(base_at..base_at, new_slice.iter().copied());
-        if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut()) {
-            if base_marks.len() < base_at {
-                base_marks.resize(base_at, 0);
+        if let Some(base_marks) = self.base_marks.as_mut() {
+            if base_marks.len() != orig_len {
+                base_marks.resize(orig_len, 0);
             }
-            base_marks.splice(base_at..base_at, core::iter::repeat_n(m, count));
+            base_marks.splice(
+                base_at..base_at,
+                core::iter::repeat_n(mark.unwrap_or(0), count),
+            );
         }
+        let add = u32::try_from(count).unwrap_or(u32::MAX);
         for (idx, c) in self.contents.iter_mut().enumerate() {
             if c.z_slot > base_at || (c.z_slot == base_at && idx >= retained_slot) {
                 c.z_slot = c.z_slot.saturating_add(count);
+            }
+            if let Some(slot) = c
+                .scroll_chrome
+                .as_mut()
+                .and_then(|sc| sc.base_thumb_slot.as_mut())
+                && (*slot as usize) >= base_at
+            {
+                *slot = slot.saturating_add(add);
             }
         }
         for (z_slot, content_idx, _, _) in &mut self.spliced_captures {
@@ -171,13 +264,13 @@ impl PresentBridge {
                 *z_slot = z_slot.saturating_add(count);
             }
         }
-        self.spliced_captures
-            .sort_unstable_by_key(|&(z_slot, content_idx, _, _)| (z_slot, content_idx));
+        rune_core::sort::small_sort_unstable_by(&mut self.spliced_captures, |a, b| {
+            (a.0, a.1) < (b.0, b.1)
+        });
         self.shifts.clear();
         for &(z_slot, _, surface_slot, inserted) in &self.spliced_captures {
             self.shifts.push_merged(z_slot, surface_slot, inserted);
         }
-        let add = count as u32;
         for off in &mut self.base_surface_offsets {
             if *off as usize >= base_at {
                 *off = off.saturating_add(add);
@@ -193,6 +286,7 @@ impl PresentBridge {
                 *off = off.saturating_add(add);
             }
         }
+        self.reset_pose_to_full_quiet();
         self.invalidate_base_fingerprint();
         self.update_gauge();
     }
@@ -201,10 +295,21 @@ impl PresentBridge {
     /// streams in place (e.g. when at-rest image-atlas compaction relocates shelf UVs), keeping
     /// recomposition (`recomposite_from_base`) and content hashes synchronized so presenter updates
     /// before the next `build()` never overwrite compacted UVs with stale saved streams.
+    #[inline]
     pub fn remap_saved_instances(
         &mut self,
         mut needs_remap: impl FnMut(&[Instance]) -> bool,
         mut remap: impl FnMut(&mut [Instance]) -> bool,
+    ) -> bool {
+        used() && self.remap_saved_instances_cold(&mut needs_remap, &mut remap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remap_saved_instances_cold(
+        &mut self,
+        needs_remap: &mut dyn FnMut(&[Instance]) -> bool,
+        remap: &mut dyn FnMut(&mut [Instance]) -> bool,
     ) -> bool {
         let mut changed = false;
         if self.has_base_stream && remap(self.base_instances.as_mut_slice()) {
@@ -250,3 +355,7 @@ impl PresentBridge {
         changed
     }
 }
+
+#[cfg(test)]
+#[path = "base_sync_tests.rs"]
+mod tests;

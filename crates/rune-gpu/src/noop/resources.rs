@@ -7,10 +7,8 @@ use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::types::{
-    BufferAddress, BufferAsyncError, BufferDescriptor, BufferSize, BufferUsages, Extent3d,
-    MapMode, MapRangeError, Origin3d, QueryType, TexelCopyTextureInfo, TextureAspect,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
-    TextureViewDimension,
+    BufferAddress, BufferAsyncError, BufferDescriptor, BufferSize, BufferUsages, MapMode,
+    MapRangeError, QueryType,
 };
 
 use super::{NoopDeviceInner, PendingCallback};
@@ -75,25 +73,51 @@ impl Eq for NoopBuffer {}
 
 impl NoopBuffer {
     pub(crate) fn new(device: &Arc<NoopDeviceInner>, desc: &BufferDescriptor<crate::types::Label<'_>>) -> Self {
-        let (bytes, valid) = match usize::try_from(desc.size) {
-            Ok(len) => {
-                #[allow(clippy::slow_vector_initialization)]
-                let mut v = Vec::new();
-                if v.try_reserve_exact(len).is_ok() {
-                    v.resize(len, 0u8);
-                    (v, true)
-                } else {
+        let name = desc.label.unwrap_or("buffer");
+        let max = device.limits.max_buffer_size;
+        let validation_err = if desc.usage.is_empty() {
+            Some(format!("{name}: buffer usage must not be empty"))
+        } else if !BufferUsages::all().contains(desc.usage) {
+            Some(format!("{name}: buffer usage contains unknown flags"))
+        } else if desc.usage.contains(BufferUsages::MAP_READ | BufferUsages::MAP_WRITE) {
+            Some(format!("{name}: buffer usage must not combine MAP_READ and MAP_WRITE"))
+        } else if desc.size > max {
+            Some(format!("{name}: buffer size {} exceeds max_buffer_size ({max})", desc.size))
+        } else if desc.mapped_at_creation
+            && !desc.size.is_multiple_of(crate::types::COPY_BUFFER_ALIGNMENT)
+        {
+            Some(format!(
+                "{name}: mapped_at_creation buffer size {} must be a multiple of {}",
+                desc.size,
+                crate::types::COPY_BUFFER_ALIGNMENT,
+            ))
+        } else {
+            None
+        };
+        let (bytes, valid) = if let Some(msg) = validation_err {
+            device.hub.report_validation(msg);
+            (Vec::new(), false)
+        } else {
+            match usize::try_from(desc.size) {
+                Ok(len) => {
+                    #[allow(clippy::slow_vector_initialization)]
+                    let mut v = Vec::new();
+                    if v.try_reserve_exact(len).is_ok() {
+                        v.resize(len, 0u8);
+                        (v, true)
+                    } else {
+                        device.hub.report_oom(format!(
+                            "NoopBuffer: failed to allocate {} bytes", desc.size
+                        ));
+                        (Vec::new(), false)
+                    }
+                }
+                Err(_) => {
                     device.hub.report_oom(format!(
-                        "NoopBuffer: failed to allocate {} bytes", desc.size
+                        "NoopBuffer: requested size {} exceeds host address space", desc.size
                     ));
                     (Vec::new(), false)
                 }
-            }
-            Err(_) => {
-                device.hub.report_oom(format!(
-                    "NoopBuffer: requested size {} exceeds host address space", desc.size
-                ));
-                (Vec::new(), false)
             }
         };
         let initial_state = if valid && desc.mapped_at_creation {
@@ -118,6 +142,10 @@ impl NoopBuffer {
                 _live: LiveCounter::new(&device.counters.buffers),
             }),
         }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.inner.valid.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -188,8 +216,16 @@ impl NoopBuffer {
     pub fn destroy(&self) {
         self.inner.destroyed.store(true, Ordering::Release);
         self.inner.map_gen.fetch_add(1, Ordering::AcqRel);
-        let mut st = self.inner.map_state.lock().unwrap_or_else(|e| e.into_inner());
-        *st = MapState::Unmapped;
+        {
+            let mut st = self.inner.map_state.lock().unwrap_or_else(|e| e.into_inner());
+            *st = MapState::Unmapped;
+        }
+        *self.inner.data.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_capacity(&self) -> usize {
+        self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).capacity()
     }
 
     pub(crate) fn write_bytes(&self, offset: u64, src: &[u8]) {
@@ -203,6 +239,9 @@ impl NoopBuffer {
             return;
         };
         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.destroyed.load(Ordering::Acquire) {
+            return;
+        }
         if end <= guard.len() {
             guard[start..end].copy_from_slice(src);
         }
@@ -222,6 +261,9 @@ impl NoopBuffer {
             return;
         };
         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.destroyed.load(Ordering::Acquire) {
+            return;
+        }
         if end <= guard.len() {
             guard[start..end].fill(0);
         }
@@ -278,6 +320,16 @@ impl<'a> NoopBufferSlice<'a> {
         mode: MapMode,
         callback: impl FnOnce(Result<(), BufferAsyncError>) + crate::types::WasmNotSend + 'static,
     ) {
+        let at = self.buffer.inner.device.current_submission();
+        self.map_async_at(at, mode, callback);
+    }
+
+    pub(crate) fn map_async_at(
+        &self,
+        at: u64,
+        mode: MapMode,
+        callback: impl FnOnce(Result<(), BufferAsyncError>) + crate::types::WasmNotSend + 'static,
+    ) {
         let range = self.offset..self.offset.saturating_add(self.size);
         let invalid = !self.buffer.inner.valid.load(Ordering::Acquire)
             || self.buffer.inner.destroyed.load(Ordering::Acquire)
@@ -287,7 +339,7 @@ impl<'a> NoopBufferSlice<'a> {
             self.buffer
                 .inner
                 .device
-                .enqueue_callback(PendingCallback::Map(Box::new(move || {
+                .enqueue_callback_at(at, PendingCallback::Map(Box::new(move || {
                     callback(Err(BufferAsyncError));
                 })));
             return;
@@ -304,7 +356,7 @@ impl<'a> NoopBufferSlice<'a> {
                 self.buffer
                     .inner
                     .device
-                    .enqueue_callback(PendingCallback::Map(Box::new(move || {
+                    .enqueue_callback_at(at, PendingCallback::Map(Box::new(move || {
                         callback(Err(BufferAsyncError));
                     })));
                 return;
@@ -321,7 +373,7 @@ impl<'a> NoopBufferSlice<'a> {
         self.buffer
             .inner
             .device
-            .enqueue_callback(PendingCallback::Map(Box::new(move || {
+            .enqueue_callback_at(at, PendingCallback::Map(Box::new(move || {
                 let ok = {
                     let mut st = inner.map_state.lock().unwrap_or_else(|e| e.into_inner());
                     if matches!(&*st, MapState::Pending { generation, .. } if *generation == expected_gen)
@@ -377,18 +429,18 @@ impl<'a> NoopBufferSlice<'a> {
             .map_state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match &*st {
+        let generation = match &*st {
             MapState::Mapped {
+                generation,
                 mode: MapMode::Write,
                 range,
-                ..
-            } if self.offset >= range.start && end <= range.end => {}
+            } if self.offset >= range.start && end <= range.end => *generation,
             _ => {
                 return Err(MapRangeError(
                     "buffer is not write-mapped for requested range".into(),
                 ));
             }
-        }
+        };
         drop(st);
         let data = self.buffer.inner.data.lock().unwrap_or_else(|e| e.into_inner());
         let start = usize::try_from(self.offset).map_err(|_| MapRangeError("offset overflow".into()))?;
@@ -398,6 +450,7 @@ impl<'a> NoopBufferSlice<'a> {
             .ok_or_else(|| MapRangeError("mapped range out of bounds".into()))?;
         Ok(NoopBufferViewMut {
             buffer: Arc::clone(&self.buffer.inner),
+            generation,
             offset: start,
             bytes: slice.to_vec(),
         })
@@ -419,9 +472,11 @@ impl Deref for NoopBufferView {
     }
 }
 
-/// Mutable mapped view into a [`NoopBuffer`]; commits modified bytes back on drop.
+/// Mutable mapped view into a [`NoopBuffer`]; commits modified bytes back on drop while the
+/// originating write mapping remains active.
 pub struct NoopBufferViewMut {
     buffer: Arc<BufferInner>,
+    generation: u64,
     offset: usize,
     bytes: Vec<u8>,
 }
@@ -463,12 +518,36 @@ impl DerefMut for NoopBufferViewMut {
 
 impl Drop for NoopBufferViewMut {
     fn drop(&mut self) {
-        if self.buffer.destroyed.load(Ordering::Acquire) {
+        // Hold `map_state` before `data` to keep lock ordering strict and prevent a concurrent
+        // `unmap()` or `destroy()` from invalidating the mapping mid-commit.
+        let st = self.buffer.map_state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.buffer.destroyed.load(Ordering::Acquire)
+            || self.buffer.map_gen.load(Ordering::Acquire) != self.generation
+        {
+            return;
+        }
+        let Some(end) = self.offset.checked_add(self.bytes.len()) else {
+            return;
+        };
+        let (Ok(start_u64), Ok(end_u64)) = (u64::try_from(self.offset), u64::try_from(end)) else {
+            return;
+        };
+        let active = matches!(
+            &*st,
+            MapState::Mapped {
+                generation,
+                mode: MapMode::Write,
+                range,
+            } if *generation == self.generation && start_u64 >= range.start && end_u64 <= range.end
+        );
+        if !active {
             return;
         }
         let mut guard = self.buffer.data.lock().unwrap_or_else(|e| e.into_inner());
-        let end = self.offset.saturating_add(self.bytes.len());
-        if end <= guard.len() {
+        if !self.buffer.destroyed.load(Ordering::Acquire)
+            && self.buffer.map_gen.load(Ordering::Acquire) == self.generation
+            && end <= guard.len()
+        {
             guard[self.offset..end].copy_from_slice(&self.bytes);
         }
     }
@@ -514,126 +593,7 @@ impl Drop for NoopQueueWriteBufferView<'_> {
     }
 }
 
-struct TextureInner {
-    device: Arc<NoopDeviceInner>,
-    size: Extent3d,
-    mip_level_count: u32,
-    sample_count: u32,
-    dimension: TextureDimension,
-    format: TextureFormat,
-    usage: TextureUsages,
-    _live: LiveCounter,
-}
-
-/// Headless noop texture handle storing full descriptor metadata.
-#[derive(Clone)]
-pub struct NoopTexture {
-    inner: Arc<TextureInner>,
-}
-
-impl PartialEq for NoopTexture {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-}
-impl Eq for NoopTexture {}
-
-impl fmt::Debug for NoopTexture {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NoopTexture")
-            .field("size", &self.inner.size)
-            .field("format", &self.inner.format)
-            .finish()
-    }
-}
-
-impl NoopTexture {
-    pub(crate) fn new(
-        device: &Arc<NoopDeviceInner>,
-        desc: &TextureDescriptor<crate::types::Label<'_>, &[TextureFormat]>,
-    ) -> Self {
-        Self {
-            inner: Arc::new(TextureInner {
-                device: Arc::clone(device),
-                size: desc.size,
-                mip_level_count: desc.mip_level_count.max(1),
-                sample_count: desc.sample_count.max(1),
-                dimension: desc.dimension,
-                format: desc.format,
-                usage: desc.usage,
-                _live: LiveCounter::new(&device.counters.textures),
-            }),
-        }
-    }
-
-    #[inline] #[must_use] pub fn size(&self) -> Extent3d { self.inner.size }
-    #[inline] #[must_use] pub fn width(&self) -> u32 { self.inner.size.width }
-    #[inline] #[must_use] pub fn height(&self) -> u32 { self.inner.size.height }
-    #[inline] #[must_use] pub fn depth_or_array_layers(&self) -> u32 { self.inner.size.depth_or_array_layers }
-    #[inline] #[must_use] pub fn mip_level_count(&self) -> u32 { self.inner.mip_level_count }
-    #[inline] #[must_use] pub fn sample_count(&self) -> u32 { self.inner.sample_count }
-    #[inline] #[must_use] pub fn dimension(&self) -> TextureDimension { self.inner.dimension }
-    #[inline] #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }
-    #[inline] #[must_use] pub fn usage(&self) -> TextureUsages { self.inner.usage }
-
-    #[must_use]
-    pub fn as_image_copy(&self) -> TexelCopyTextureInfo<&Self> {
-        TexelCopyTextureInfo {
-            texture: self,
-            mip_level: 0,
-            origin: Origin3d::ZERO,
-            aspect: TextureAspect::All,
-        }
-    }
-
-    #[must_use]
-    pub fn create_view(&self, desc: &TextureViewDescriptor<crate::types::Label<'_>>) -> NoopTextureView {
-        let format = desc.format.unwrap_or(self.inner.format);
-        let dimension = desc.dimension.unwrap_or(match self.inner.dimension {
-            TextureDimension::D1 => TextureViewDimension::D1,
-            TextureDimension::D2 if self.inner.size.depth_or_array_layers > 1 => {
-                TextureViewDimension::D2Array
-            }
-            TextureDimension::D2 => TextureViewDimension::D2,
-            TextureDimension::D3 => TextureViewDimension::D3,
-        });
-        NoopTextureView {
-            texture: self.clone(),
-            _inner: Arc::new(TextureViewInner {
-                _format: format,
-                _dimension: dimension,
-                _live: LiveCounter::new(&self.inner.device.counters.texture_views),
-            }),
-        }
-    }
-
-    pub fn destroy(&self) {}
-}
-
-struct TextureViewInner {
-    _format: TextureFormat,
-    _dimension: TextureViewDimension,
-    _live: LiveCounter,
-}
-
-#[derive(Clone)]
-pub struct NoopTextureView {
-    texture: NoopTexture,
-    _inner: Arc<TextureViewInner>,
-}
-impl NoopTextureView {
-    #[inline]
-    #[must_use]
-    pub fn texture(&self) -> &NoopTexture {
-        &self.texture
-    }
-}
-
-impl fmt::Debug for NoopTextureView {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("NoopTextureView")
-    }
-}
+pub use super::texture::{NoopTexture, NoopTextureView};
 
 #[derive(Clone, Debug)]
 pub struct NoopSampler {
@@ -701,7 +661,7 @@ pub struct NoopRenderPipeline {
     _live: Arc<LiveCounter>,
 }
 macro_rules! impl_noop_arc_eq { ($($ty:ident . $field:ident),+ $(,)?) => { $(impl PartialEq for $ty { fn eq(&self, o: &Self) -> bool { Arc::ptr_eq(&self.$field, &o.$field) } } impl Eq for $ty {})+ }; }
-impl_noop_arc_eq!(NoopTextureView._inner, NoopSampler._live, NoopBindGroupLayout._live, NoopBindGroup._live, NoopPipelineLayout._live, NoopRenderPipeline._live, NoopComputePipeline._live, NoopQuerySet._live);
+impl_noop_arc_eq!(NoopSampler._live, NoopBindGroupLayout._live, NoopBindGroup._live, NoopPipelineLayout._live, NoopRenderPipeline._live, NoopComputePipeline._live, NoopQuerySet._live);
 
 impl fmt::Debug for NoopRenderPipeline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

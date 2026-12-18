@@ -15,7 +15,10 @@ use super::frame::{
 use super::geom::PresentRect;
 use super::machine::PresentState;
 use super::patch::{PatchApplyError, ScenePatch, SceneSnapshot};
-use super::query::{HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust};
+use super::query::{HitOutcome, HitQuery};
+#[cfg(any(feature = "retained-layers", test))]
+use super::query::{HitRejectReason, HitTimestampTrust};
+#[cfg(any(feature = "retained-layers", test))]
 use super::registry::TargetRegistry;
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
 
@@ -171,6 +174,8 @@ impl InlinePresenter {
         /// Explicitly marks an unconfirmed submitted frame as discarded so hit-testing never
         /// selects it and immediately releases its GPU resource fences.
         fn mark_discarded(&mut self, frame_id: FrameId) -> bool => mark_discarded;
+        /// Resizes the hit-test history ring (clamped to `1..=MAX_HISTORY_CAPACITY`).
+        fn set_history_capacity(&mut self, capacity: usize) => set_history_capacity;
         /// Explicitly retires GPU in-flight resource fences for all frames `<= frame_id` without
         /// evicting them from the hit-test ring.
         fn retire_gpu_frame(&mut self, frame_id: FrameId) => retire_gpu_frame;
@@ -181,6 +186,7 @@ impl InlinePresenter {
         fn hit_test(&self, query: &HitQuery) -> HitOutcome => hit_test;
     }
 
+    #[cfg(any(feature = "retained-layers", test))]
     pub(crate) fn select_frame_for_query(
         &self,
         query: &HitQuery,
@@ -225,6 +231,11 @@ impl InlinePresenter {
     #[inline]
     pub fn history_len(&self) -> usize {
         self.engine.history().len()
+    }
+
+    #[inline]
+    pub fn history_evictions(&self) -> u64 {
+        self.engine.history().evictions()
     }
 
     forward! {

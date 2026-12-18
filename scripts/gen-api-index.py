@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate and verify docs/api-index.md from crates/rune/src without cargo.
+"""Generate and verify docs/api-index.md from crates/rune/src (and crates/rune-el/src when present) without cargo.
 
 Parses explicit `pub fn` items and declarative builder/setter/handler/forwarder
 macros on `El`, `Cx`, `Tx`, `App`, and `AppSpec` (plus `pub` fields on `AppSpec`),
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 TARGET_TYPES = ("El", "Cx", "Tx", "App", "AppSpec")
+FULL_RUNTIME_CFG = 'feature = "full-runtime"'
 TARGET_SET = frozenset(TARGET_TYPES)
 KNOWN_MACROS = frozenset({
     "app_setters", "canvas_handlers", "cx_core_forwarders",
@@ -472,9 +473,11 @@ def collect_mod_cfgs(src_root: Path, repo_root: Path) -> dict[str, tuple[str, ..
             if m.cfg_test: i = skip_to(toks, i, n, True); continue
             _, after_vis = is_plain_pub(toks, i)
             if m.cfgs and after_vis + 2 < n and toks[after_vis].text == "mod" and toks[after_vis + 1].kind == "IDENT" and toks[after_vis + 2].text == ";":
-                mod_name = toks[after_vis + 1].text
-                for tgt in ((f"{parent_dir}/{m.path}",) if m.path else (f"{base}/{mod_name}.rs", f"{base}/{mod_name}/")):
-                    mod_cfgs[tgt] = combine_cfgs(mod_cfgs.get(tgt, ()), m.cfgs)
+                cfgs = tuple(c for c in m.cfgs if c != FULL_RUNTIME_CFG)
+                if cfgs:
+                    mod_name = toks[after_vis + 1].text
+                    for tgt in ((f"{parent_dir}/{m.path}",) if m.path else (f"{base}/{mod_name}.rs", f"{base}/{mod_name}/")):
+                        mod_cfgs[tgt] = combine_cfgs(mod_cfgs.get(tgt, ()), cfgs)
                 i = after_vis + 3; continue
             i = skip_to(toks, i, n, True)
     return mod_cfgs
@@ -515,14 +518,36 @@ def parse_file(path: Path, rel: str, warnings: list[str], file_cfgs: tuple[str, 
 
 
 def generate_index(repo_root: Path) -> tuple[str, list[str]]:
-    src_root = repo_root / "crates" / "rune" / "src"
-    mod_cfgs = collect_mod_cfgs(src_root, repo_root)
+    src_roots = [repo_root / "crates" / "rune" / "src"]
+    rune_el_src = repo_root / "crates" / "rune-el" / "src"
+    if rune_el_src.is_dir():
+        src_roots.append(rune_el_src)
+    rune_runtime_src = repo_root / "crates" / "rune-runtime" / "src"
+    if rune_runtime_src.is_dir():
+        src_roots.append(rune_runtime_src)
+    rune_runtime_a11y_src = repo_root / "crates" / "rune-runtime-a11y" / "src"
+    if rune_runtime_a11y_src.is_dir():
+        src_roots.append(rune_runtime_a11y_src)
+    rune_runtime_paint_src = repo_root / "crates" / "rune-runtime-paint" / "src"
+    if rune_runtime_paint_src.is_dir():
+        src_roots.append(rune_runtime_paint_src)
+    rune_host_src = repo_root / "crates" / "rune-host" / "src"
+    if rune_host_src.is_dir():
+        src_roots.append(rune_host_src)
+    rune_shell_src = repo_root / "crates" / "rune-shell" / "src"
+    if rune_shell_src.is_dir():
+        src_roots.append(rune_shell_src)
+    rune_devtools_src = repo_root / "crates" / "rune-devtools" / "src"
+    if rune_devtools_src.is_dir():
+        src_roots.append(rune_devtools_src)
     entries, warnings = [], []
-    for path in sorted(src_root.rglob("*.rs")):
-        rel = path.relative_to(repo_root).as_posix()
-        if not TEST_FILE_RE.search(rel):
-            f_cfgs = combine_cfgs(*(c for k, c in mod_cfgs.items() if rel == k or (k.endswith("/") and rel.startswith(k))))
-            entries.extend(parse_file(path, rel, warnings, f_cfgs))
+    for src_root in src_roots:
+        mod_cfgs = collect_mod_cfgs(src_root, repo_root)
+        for path in sorted(src_root.rglob("*.rs")):
+            rel = path.relative_to(repo_root).as_posix()
+            if not TEST_FILE_RE.search(rel):
+                f_cfgs = combine_cfgs(*(c for k, c in mod_cfgs.items() if rel == k or (k.endswith("/") and rel.startswith(k))))
+                entries.extend(parse_file(path, rel, warnings, f_cfgs))
     buckets: dict[tuple[str, str, str, str], list[Entry]] = {}
     for e in sorted(entries, key=lambda x: (x.owner, x.kind, x.name, x.rel_path, x.line)):
         buckets.setdefault((e.owner, e.kind, e.name, e.signature), []).append(e)

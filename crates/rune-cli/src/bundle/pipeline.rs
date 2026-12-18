@@ -9,7 +9,7 @@ use std::process::Command;
 
 use crate::CliError;
 use crate::args::error_fmt;
-use crate::bundle::archive::hash_file;
+use crate::bundle::archive::{hash_file, non_symlink_metadata};
 use crate::bundle::config::{ResolvedBundleConfig, resolve_bundle_config};
 use crate::bundle::{
     BundleArch, BundleArgs, BundleArtifact, BundleFormat, BundleReceipt, BundleTargetOs,
@@ -34,7 +34,7 @@ pub fn run(args: &BundleArgs) -> Result<(), CliError> {
         );
         for art in &receipt.artifacts {
             let hash_info = match &art.sha256 {
-                Some(sha) => format!(" ({} bytes, sha256:{})", art.bytes, &sha[..12]),
+                Some(sha) => format!(" ({} bytes, sha256:{})", art.bytes, short_sha_prefix(sha)),
                 None => " (dir)".to_string(),
             };
             println!("  [{:<9}] {}{hash_info}", art.format.as_str(), art.path.display());
@@ -44,6 +44,18 @@ pub fn run(args: &BundleArgs) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+/// Returns up to the first 12 Unicode scalar values of `s` on a valid UTF-8 boundary.
+pub(crate) fn short_sha_prefix(s: &str) -> &str {
+    if s.is_ascii() {
+        &s[..s.len().min(12)]
+    } else {
+        match s.char_indices().nth(12) {
+            Some((idx, _)) => &s[..idx],
+            None => s,
+        }
+    }
 }
 
 /// Returns the deterministic path for `<out_dir>/<stem>.bundle.json`.
@@ -274,15 +286,14 @@ fn measure_artifact(
     }
 }
 
-fn dir_byte_size(root: &Path) -> Result<u64, CliError> {
+pub(super) fn dir_byte_size(root: &Path) -> Result<u64, CliError> {
     let mut total = 0u64;
     for entry in fs::read_dir(root)
         .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", root.display())))?
     {
         let entry = entry.map_err(|err| error_fmt(format_args!("failed to read dir entry: {err}")))?;
         let path = entry.path();
-        let meta = fs::metadata(&path)
-            .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;
+        let meta = non_symlink_metadata(&path)?;
         if meta.is_dir() {
             total = total.saturating_add(dir_byte_size(&path)?);
         } else {

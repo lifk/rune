@@ -1,6 +1,8 @@
 //! End-to-end `Runtime` + `PaintKeep` + `Uploads` + `Damage` + headless GPU pixel-parity tests
 //! for verified same-offset unchanged GPU prefix skipping.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::pixels::Pixels;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::window::damage::{Damage, GlyphAtlas, Plan};
@@ -978,8 +980,9 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         base_stream_gen: sync_before.stream_gen, next_stream_gen: missed_gen, ..sync_proof
     };
     rig.fast.next_instances_with_prefix(paint + 2, Some(vec![tail_slot]), Some(missed_proof), &missed_insts);
+    let fast_fmt = rig.fast.format();
     assert_eq!(
-        rig.fast.arm_loop(&gpu.device, &gpu.queue, paint + 2, &missed_insts, &[tail_slot], [0.0, 0.0, 0.0, 1.0], rig.size, rig.fast.format(), true),
+        rig.fast.arm_loop(&gpu.device, &gpu.queue, paint + 2, &missed_insts, &[tail_slot], [0.0, 0.0, 0.0, 1.0], rig.size, fast_fmt, true),
         Err("stream"),
         "missed loop frame must decline arm_loop before partial damage"
     );

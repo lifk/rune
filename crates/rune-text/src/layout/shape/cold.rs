@@ -1,6 +1,8 @@
 //! Build a cold layout using first-party Stage-1 [`ShapedParagraph`] + Stage-2 [`BrokenParagraph`],
 //! reusing its backing `BrokenParagraph` across correction passes.
 
+use rune_core::zeroize::Zeroizing;
+
 use crate::engine::{
     LineHeight as EngineLineHeight, SpanInput, VerticalAlign as EngineVerticalAlign,
 };
@@ -8,7 +10,7 @@ use crate::fonts::locale::{FontStyle, FontWeight};
 use super::compose::{
     Prop, SpanArena, push_inline_boxes, push_no_wrap_props,
     push_span_line_height_modes, push_span_props, resolve_default_features,
-    resolve_engine_variations, resolve_family_stack,
+    resolve_engine_variations, resolve_family_stack, resolve_family_stack_split,
 };
 use super::*;
 
@@ -51,6 +53,7 @@ impl TextSystem {
         key: u64,
         g: u32,
         scratch: &mut ShapeScratch,
+        prev_hint: Option<&BrokenParagraph>,
     ) -> Rc<BrokenParagraph> {
         let TextInput {
             content: text,
@@ -103,6 +106,13 @@ impl TextSystem {
         rune_core::marks::add("text.shaped", 1);
         let _shape_ns = rune_core::marks::Timed::start("text.shape_ns", true);
         let _shape_time = crate::profile::TextScope::enter();
+        if let Some(l) = self.try_layout_incremental(
+            spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id,
+            allow_keyboard_route, byte_order, base, has_indented_blocks, fit, pretty,
+            cache, no_inline_extras, plain_single, shape_key, key, g, prev_hint,
+        ) {
+            return l;
+        }
         let scan = prepare::TextScanFlags::scan(text);
         if scan.is_ascii
             && !scan.has_ctrl
@@ -115,10 +125,10 @@ impl TextSystem {
             && spans.is_empty()
             && span_styles.is_empty()
             && style.size > 0.0
-            && self.script_fallbacks.is_empty()
+            && self.font_state.script_fallbacks.is_empty()
             && let Some(l) = self.try_layout_plain_ascii(
-                spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id, byte_order, base,
-                cache, shape_key, key, g,
+                spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id,
+                allow_keyboard_route, byte_order, base, cache, shape_key, key, g,
             )
         {
             return l;
@@ -135,7 +145,7 @@ impl TextSystem {
         let spaced;
         let orig_text = text;
         let text = if let Some(first) = first_tab {
-            spaced = zeroize::Zeroizing::new(crate::layout::rich::replace_tabs_with_spaces(text, first));
+            spaced = Zeroizing::new(crate::layout::rich::replace_tabs_with_spaces(text, first));
             spaced.as_str()
         } else {
             text
@@ -146,10 +156,10 @@ impl TextSystem {
                 scratch.dirty |= crate::layout::shape_styles::DIRTY_ZERO_SPACING;
             }
         }
-        let script_runs = if scan.is_ascii && !self.script_fallbacks.contains_key(b"Latn") {
+        let script_runs = if scan.is_ascii && !self.font_state.script_fallbacks.contains_key(b"Latn") {
             Vec::new()
         } else {
-            crate::fonts::script_fonts::script_runs(text, &self.script_fallbacks)
+            crate::fonts::script_fonts::script_runs(text, &self.font_state.script_fallbacks)
         };
         let has_mono_span = spans.iter().any(|s| s.mono);
         if self.needs_system_mono(style.family, has_mono_span) {
@@ -164,9 +174,12 @@ impl TextSystem {
         if !scan.is_ascii {
             Self::populate_non_ascii_routes(text, style.family, allow_keyboard_route, &flat_styles, scratch);
         }
-        let language = prepare::resolve_paragraph_languages(text, self.language, scan, scratch);
+        let language = match spec.language {
+            Some(explicit) => Some(explicit),
+            None => prepare::resolve_paragraph_languages(text, self.font_state.language, scan, scratch),
+        };
         let mono_spans = if has_mono_span
-            && (!scan.is_ascii || !flat_styles.is_empty() || !self.family_features.is_empty())
+            && (!scan.is_ascii || !flat_styles.is_empty() || !self.font_state.family_features.is_empty())
         {
             SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())))
         } else {
@@ -176,6 +189,11 @@ impl TextSystem {
             self.load_fallbacks(text, style, spans, &mono_spans, &flat_styles, &scratch.routes, language);
             if !scratch.lang_overrides.is_empty() {
                 self.load_cjk_overrides(text, style, &scratch.lang_overrides);
+            }
+            for s in &flat_styles {
+                if let Some(slang) = s.span_lang() {
+                    self.load_cjk_overrides(text, style, &[(s.range(), Some(slang))]);
+                }
             }
         }
         let resolved_features = self.feature_cache.resolve(style.features, element_features);
@@ -211,7 +229,7 @@ impl TextSystem {
             self.resolve_route_families(scratch, style.family, has_mono_span);
         let has_resolved = !flat_styles.is_empty()
             || !script_runs.is_empty()
-            || self.script_fallbacks.contains_key(b"Zmth");
+            || self.font_state.script_fallbacks.contains_key(b"Zmth");
         let unligated: std::borrow::Cow<'_, [crate::engine::Feature]> = if mono_style && !features.is_empty() {
             std::borrow::Cow::Owned(
                 features.iter().chain(&crate::layout::span::LIGATURES_OFF).copied().collect(),
@@ -230,9 +248,10 @@ impl TextSystem {
         let (sans_stack, mono_stack) = self.resolve_base_family_stacks(style.family, has_mono_span);
         let sans = sans_stack.as_slice();
         let mono = mono_stack.as_ref().map_or(&[][..], crate::layout::shape_styles::FamilyStack::as_slice);
+        let mono_tail_len = mono_stack.as_ref().map_or(0, crate::layout::shape_styles::FamilyStack::tail_len);
         self.route_stacks(
-            scratch, &mono_spans, sans, mono, &preferred_emoji, &selected_emoji_mono,
-            &selected_emoji_sans, &keyboard_families,
+            scratch, &mono_spans, sans, sans_stack.tail_len(), mono, mono_tail_len,
+            &preferred_emoji, &selected_emoji_mono, &selected_emoji_sans, &keyboard_families,
         );
         let (pua_ranges, pua_families) = if scan.is_ascii {
             (Vec::new(), Vec::new())
@@ -259,21 +278,47 @@ impl TextSystem {
             mono_style, features, explicit_trak, unligated.as_ref(), predicted_family_feats.as_deref(),
         );
 
-        let sans_ids = resolve_family_stack(&self.fonts, &self.family_aliases, sans);
-        let mono_ids = has_mono_span.then(|| resolve_family_stack(&self.fonts, &self.family_aliases, mono));
+        let sans_ids = resolve_family_stack_split(&self.font_state.fonts, &self.font_state.family_aliases, sans, sans_stack.primary_len());
+        let mono_ids = mono_stack.as_ref().map(|m| resolve_family_stack_split(&self.font_state.fonts, &self.font_state.family_aliases, m.as_slice(), m.primary_len()));
         let engine_lang = language;
         let default_vars = resolve_engine_variations(style, style.size, &base_axes);
         let analysis_mode = AnalysisMode { byte_order_ltr: byte_order, no_wrap: no_wrap_analysis };
 
+        let can_record_incr = keep != Keep::Secret
+            && !spec.redacted
+            && stamp_id
+            && text.len() >= incremental::MIN_INCR_TEXT_BYTES
+            && text.len() <= incremental::MAX_INCR_TEXT_BYTES
+            && (keep == Keep::Owned || crate::paragraphs::keying::hints::lookup_edit_hint(text).is_some())
+            && !scan.has_para_break
+            && first_tab.is_none()
+            && !scan.has_ctrl
+            && !scan.may_have_guarded_symbol
+            && spans.is_empty()
+            && flat_styles.is_empty()
+            && no_inline_extras
+            && inline_boxes.is_empty()
+            && !fit
+            && !has_indented_blocks
+            && !pretty
+            && spec.line_layouts.is_empty()
+            && spec.code_block == crate::CodeBlockLayout::DEFAULT
+            && style.size > 0.0
+            && self.font_state.script_fallbacks.is_empty()
+            && !(mono_style && !scan.is_ascii)
+            && pua_routed.is_empty();
+        let mut final_default_span: Option<incremental::OwnedDefaultSpan> = None;
+        let mut final_certified_ascii = None;
         let mut arena = SpanArena::default();
         let mut engine_boxes = Vec::new();
-        let build_into = |target: &mut BrokenParagraph,
-                          engine_scratch: &mut crate::engine::EngineScratch,
-                          fonts: &Collection,
-                          aliases: &crate::fonts::aliases::FamilyAliases,
-                          arena: &mut SpanArena,
-                          engine_boxes: &mut Vec<crate::engine::InlineBox>,
-                          p: BuildPass<'_>| {
+        let mut build_into = |target: &mut BrokenParagraph,
+                              engine_scratch: &mut crate::engine::EngineScratch,
+                              fonts: &Collection,
+                              aliases: &crate::fonts::aliases::FamilyAliases,
+                              arena: &mut SpanArena,
+                              engine_boxes: &mut Vec<crate::engine::InlineBox>,
+                              recycled_shaped: Option<std::sync::Arc<crate::ShapedParagraph>>,
+                              p: BuildPass<'_>| {
             let BuildPass { exact, weights, fits, font_scales, bold, family_overrides, mono_quant } = p;
             arena.clear();
             let corrected = base_spacing != 0.0
@@ -339,8 +384,9 @@ impl TextSystem {
             push_span_line_height_modes(
                 arena, text, &flat_styles, &resized_ranges, line_height_mode, line_px, rel_ratio, scale,
             );
-            for (range, stack) in &scratch.resolved_styles.scripts {
-                let fi = arena.intern_families(resolve_family_stack(fonts, aliases, stack));
+            for (i, (range, stack)) in scratch.resolved_styles.scripts.iter().enumerate() {
+                let primary_len = scratch.resolved_styles.script_primary_lens.get(i).copied().unwrap_or(stack.len());
+                let fi = arena.intern_families(resolve_family_stack_split(fonts, aliases, stack, primary_len));
                 arena.push(range.clone(), Prop::Families(fi));
             }
             for (range, w) in weights {
@@ -362,7 +408,7 @@ impl TextSystem {
                 arena.push(range.clone(), Prop::SynthBold(true));
             }
             for (range, stack) in &scratch.routed {
-                let fi = arena.intern_families(resolve_family_stack(fonts, aliases, &scratch.stacks[*stack]));
+                let fi = arena.intern_families(resolve_family_stack_split(fonts, aliases, &scratch.stacks[*stack], scratch.stack_primary_lens[*stack]));
                 arena.push(range.clone(), Prop::Families(fi));
             }
             for (range, stack) in &pua_routed {
@@ -410,20 +456,43 @@ impl TextSystem {
             }
             push_inline_boxes(arena, scratch, engine_boxes);
             let override_spans = arena.compose(text, &default_span);
+            if can_record_incr {
+                final_default_span = if override_spans.is_empty() {
+                    Some(incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, None))
+                } else if override_spans.len() == 1 && override_spans[0].range == (0..text.len()) {
+                    Some(incremental::OwnedDefaultSpan::from_span_input(&override_spans[0], 1, None))
+                } else if exact.is_empty()
+                    && weights.is_empty()
+                    && fits.is_empty()
+                    && font_scales.is_empty()
+                    && bold.is_empty()
+                    && family_overrides.is_empty()
+                    && mono_quant.is_empty()
+                {
+                    Some(incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, None))
+                } else {
+                    None
+                };
+            }
             engine_scratch.shaper.ascii_font_hint = None;
+            final_certified_ascii = None;
+            engine_scratch.shaper.clear_last_certified_ascii_table();
+            let recycled = recycled_shaped.or_else(|| target.take_shaped_if_unique());
             let shaped = crate::fonts::web_fallback::with_platform_family_scope(
                 text, sans, mono, mono_style, spans, &scratch.resolved_styles.families,
                 || {
-                    engine_scratch.shape_analyzed_paragraph(
+                    engine_scratch.shape_analyzed_paragraph_with_recycled(
                         text,
                         &default_span,
                         &override_spans,
                         engine_boxes,
                         true,
                         fonts,
+                        recycled,
                     )
                 },
             );
+            final_certified_ascii = engine_scratch.shaper.take_last_certified_ascii_table();
             line_break::break_new(
                 engine_scratch,
                 target,
@@ -449,7 +518,7 @@ impl TextSystem {
         if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
             self.engine_scratch.note_oversized_shape();
         }
-        let system = cfg!(target_os = "windows") && !self.font_files.is_empty();
+        let system = cfg!(target_os = "windows") && !self.font_state.font_files.is_empty();
         let weight_map = if system {
             SpanMap::new(spans.iter().filter_map(|s| s.weight.map(|w| (span_range(s), w))))
         } else {
@@ -458,7 +527,7 @@ impl TextSystem {
         let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
         let (mut weights, pre_bold) = if system {
             predict_windows_weights_and_bold(
-                &self.fonts, &self.font_files, text, spans, &weight_map,
+                &self.font_state.fonts, &self.font_state.font_files, text, spans, &weight_map,
                 &scratch.resolved_styles.families, &scratch.resolved_styles.scripts,
                 &scratch.routed, &pua_routed, style, sans, mono,
             )
@@ -472,12 +541,17 @@ impl TextSystem {
         } else {
             Vec::new()
         };
-        let (mut layout_rc, recycled_cap, _) = if keep == Keep::Secret {
+        let is_secret = keep == Keep::Secret || spec.redacted;
+        let (mut layout_rc, recycled_cap, _) = if is_secret {
             (Rc::new(BrokenParagraph::default()), 0, false)
         } else {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
+        let recycled_shaped = (!is_secret)
+            .then(|| self.layouts.take_recycled_shaped(text.len()))
+            .flatten();
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
+        layout.redacted.set(is_secret);
         let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
         self.engine_scratch.analyze_paragraph(
             text,
@@ -487,8 +561,8 @@ impl TextSystem {
             LINE_BREAK_CONFIG,
         );
         build_into(
-            layout, &mut self.engine_scratch, &self.fonts, &self.family_aliases,
-            &mut arena, &mut engine_boxes,
+            layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
+            &mut arena, &mut engine_boxes, recycled_shaped,
             BuildPass { exact: &[], weights: &weights, fits: &pre_fits, font_scales: &[], bold: &pre_bold, family_overrides: &[], mono_quant: &no_quant },
         );
         let plain_ascii_clean = scan.is_ascii
@@ -505,8 +579,8 @@ impl TextSystem {
             if !weight_corr.is_empty() || !font_scales.is_empty() || !family_overrides.is_empty() {
                 weights.extend(weight_corr);
                 build_into(
-                    layout, &mut self.engine_scratch, &self.fonts, &self.family_aliases,
-                    &mut arena, &mut engine_boxes,
+                    layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
+                    &mut arena, &mut engine_boxes, None,
                     BuildPass { exact: &[], weights: &weights, fits: &pre_fits, font_scales: &font_scales, bold: &pre_bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -524,14 +598,14 @@ impl TextSystem {
             });
             let bolds = system && (style.weight >= 600.0 || spans.iter().any(|s| s.weight.is_some_and(|w| w >= 600.0)));
             let bold = if bolds {
-                system_weight::synthetic_bold(&mut self.system_faces, &self.fonts, &self.font_files, layout, wanted)
+                system_weight::synthetic_bold(&mut self.font_state.system_faces, &self.font_state.fonts, &self.font_state.font_files, layout, wanted)
             } else {
                 Vec::new()
             };
             if fits != pre_fits || bold != pre_bold {
                 build_into(
-                    layout, &mut self.engine_scratch, &self.fonts, &self.family_aliases,
-                    &mut arena, &mut engine_boxes,
+                    layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
+                    &mut arena, &mut engine_boxes, None,
                     BuildPass { exact: &[], weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -546,7 +620,7 @@ impl TextSystem {
                     scale,
                     |at| given_map.get(at).map_or(base_spacing, |v| v.0),
                     |face, sz| {
-                        let Some(trak) = font_trak(&mut self.traks, &face.blob, face.index) else { return 0.0 };
+                        let Some(trak) = font_trak(&mut self.font_state.traks, &face.blob, face.index) else { return 0.0 };
                         let run_feats = self.face_family_features(&face.blob, face.index);
                         let on = crate::fonts::family_features::resolve_tracked(run_feats.as_deref(), explicit_trak);
                         trak_spacing(Some(trak), sz, on)
@@ -561,8 +635,8 @@ impl TextSystem {
             }
             if !exact.is_empty() {
                 build_into(
-                    layout, &mut self.engine_scratch, &self.fonts, &self.family_aliases,
-                    &mut arena, &mut engine_boxes,
+                    layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
+                    &mut arena, &mut engine_boxes, None,
                     BuildPass { exact: &exact, weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -574,8 +648,8 @@ impl TextSystem {
                 );
                 if !mono_quant.is_empty() {
                     build_into(
-                        layout, &mut self.engine_scratch, &self.fonts, &self.family_aliases,
-                        &mut arena, &mut engine_boxes,
+                        layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
+                        &mut arena, &mut engine_boxes, None,
                         BuildPass { exact: &exact, weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &mono_quant },
                     );
                 }
@@ -586,13 +660,28 @@ impl TextSystem {
             &scratch.resolved_styles.families, &scratch.resolved_styles.scripts, &scratch.routes,
         );
         self.check_embedded_inter_demand(layout, text, style, spans, &flat_styles);
-        if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(layout) {
-            self.has_unresolved_fallback = true;
+        if !self.font_state.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(layout) {
+            self.font_state.has_unresolved_fallback = true;
         }
-        self.finish_cold_layout(
+        drop(build_into);
+        let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id,
             plain_single && !scan.has_newline, cache, shape_key, key, g,
-        )
+        );
+        if let Some(owned_span) = final_default_span
+            && finished.shaped.para_base_levels.is_empty()
+            && finished.shaped.isolate_events.is_empty()
+            && finished.shaped.inline_boxes.is_empty()
+        {
+            let cert = final_certified_ascii.filter(|_| {
+                finished.shaped.runs.len() == 1 && finished.shaped.faces.len() == 1 && !finished.shaped.base_level.is_rtl()
+            });
+            self.record_incremental_slot(
+                spec, scale, max_width, keep, stamp_id, base, byte_order,
+                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, owned_span, cert,
+            );
+        }
+        finished
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -617,6 +617,21 @@ fn avis_header_bounds_tracks_frames_duration_and_scan_limit() {
     assert_eq!(check(&build_avis(b"avis", b"avismsf1", Some((32, 32)), (1000, 1000), std::slice::from_ref(&ok_track))), Ok(()));
     assert_eq!(check(&build_avis(b"avis", b"avismsf1", None, (1000, 1000), std::slice::from_ref(&ok_track))), Ok(()), "moov-only avis");
     assert_eq!(check(&build_avis(b"msf1", b"avismsf1", None, (1000, 1000), std::slice::from_ref(&ok_track))), Ok(()), "compat brand avis");
+    let mixed_avif_avis = build_avis(b"avif", b"avismsf1", Some((32, 32)), (1000, 1000), std::slice::from_ref(&ok_track));
+    assert_eq!(check(&mixed_avif_avis), Ok(()), "avif major with compat avis must route through check_avis");
+    assert_eq!(
+        crate::header::bmff::avif_dimensions_with_limits(&mixed_avif_avis, crate::ImageLimits::new())
+            .err()
+            .map(|e| e.0.contains("animated")),
+        Some(true),
+        "still-only AVIF preflight must reject avif major with compat avis"
+    );
+    #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+    assert_eq!(
+        crate::avif::rgba(&mixed_avif_avis).err().map(|e| e.0.contains("animated")),
+        Some(true),
+        "native still AVIF decode must reject avif major with compat avis before decoder dispatch"
+    );
     assert_eq!(check(&build_avis(b"avis", b"avis", Some((32, 32)), (1000, 1000), &[ok_track.clone(), ok_track.clone()])), Ok(()), "color + alpha tracks");
 
     // Large mdat after moov does not trip the header scan limit.
@@ -754,5 +769,97 @@ fn header_check_with_limits_enforces_caller_pixel_budget_across_formats() {
         assert_eq!(check_with_limits(bytes, exact), Ok(()), "{name} should pass exact budget");
         assert!(check_with_limits(bytes, tight_side).is_err(), "{name} should fail max_side");
         assert!(check_with_limits(bytes, tight_px).is_err(), "{name} should fail max_pixels");
+    }
+}
+
+#[test]
+fn gif_header_bounds_all_frames_lct_and_zero_padding_blocks() {
+    use super::{check_with_limits, probe_dimensions_with_limits};
+    use crate::ImageLimits;
+
+    let push_desc = |out: &mut Vec<u8>, w: u16, h: u16, packed: u8| {
+        out.push(0x2c);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.push(packed);
+    };
+    let push_frame = |out: &mut Vec<u8>, w: u16, h: u16, lct_bits: Option<u8>, sub_blocks: &[&[u8]]| {
+        let packed = lct_bits.map_or(0, |b| 0x80 | (b & 0x07));
+        push_desc(out, w, h, packed);
+        if let Some(b) = lct_bits {
+            let lct_len = 3usize << ((b & 0x07) + 1);
+            // Plant a decoy oversized 0x2c descriptor inside the LCT to prove it is skipped.
+            let decoy = [0x2c, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0];
+            for idx in 0..lct_len {
+                out.push(decoy[idx % decoy.len()]);
+            }
+        }
+        out.push(2); // LZW minimum code size
+        for sb in sub_blocks {
+            out.push(sb.len() as u8);
+            out.extend_from_slice(sb);
+        }
+        out.push(0); // block terminator
+    };
+    let base_prefix = || {
+        let mut out = gif_header(b"GIF89a", 16, 16);
+        out.extend_from_slice(&[0x80, 0, 0]); // 2-entry GCT (6 bytes)
+        out.extend_from_slice(&[0x2c, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&[0x00, 0x00]); // zero padding
+        out.extend_from_slice(&[0x21, 0xf9, 4, 0x2c, 0xff, 0xff, 0, 0]); // GCE with decoy 0x2c
+        out.push(0x00);
+        push_frame(&mut out, 16, 16, Some(1), &[&[0x2c, 0x3b, 0xff], &[0x2c, 0x00]]);
+        out.extend_from_slice(&[0x00, 0x00]);
+        out
+    };
+
+    // Valid later frame larger than the logical screen updates the returned max dimensions, and
+    // trailing garbage after the 0x3b trailer is ignored.
+    let mut multi = base_prefix();
+    push_frame(&mut multi, 48, 24, Some(0), &[&[0x01, 0x02]]);
+    multi.push(0x3b);
+    push_desc(&mut multi, (MAX_SIDE + 1) as u16, 16, 0);
+    assert_eq!(probe_dimensions_with_limits(&multi, ImageLimits::new().with_max_side(64)), Ok((48, 24)));
+    assert!(check_with_limits(&multi, ImageLimits::new().with_max_side(47)).is_err());
+
+    // Oversized, zero-sized, and truncated later frame descriptors are rejected.
+    let mut oversized = base_prefix();
+    push_frame(&mut oversized, (MAX_SIDE + 1) as u16, 8, None, &[]);
+    assert!(check(&oversized).is_err());
+
+    for (fw, fh) in [(0, 8), (8, 0)] {
+        let mut zero = base_prefix();
+        push_desc(&mut zero, fw, fh, 0);
+        assert!(check(&zero).is_err(), "expected zero frame ({fw}x{fh}) to fail");
+    }
+
+    let mut trunc_desc = base_prefix();
+    trunc_desc.extend_from_slice(&[0x2c, 0, 0, 0, 0]);
+    assert!(check(&trunc_desc).is_err());
+
+    // Unknown introducer stops scanning without inspecting following bytes.
+    let mut unknown = base_prefix();
+    unknown.push(0x99);
+    push_desc(&mut unknown, (MAX_SIDE + 1) as u16, 16, 0);
+    assert_eq!(probe_dimensions_with_limits(&unknown, ImageLimits::new()), Ok((16, 16)));
+
+    // Truncated tails inside an extension, LCT, missing LZW min code size, or data sub-block break cleanly.
+    let mut trunc_ext = gif_header(b"GIF89a", 16, 16);
+    trunc_ext.extend_from_slice(&[0x00, 0x00, 0x00, 0x21, 0xfe, 5, 1, 2]);
+    let mut trunc_lct = gif_header(b"GIF89a", 16, 16);
+    trunc_lct.extend_from_slice(&[0x00, 0x00, 0x00]);
+    push_desc(&mut trunc_lct, 16, 16, 0x81);
+    trunc_lct.extend_from_slice(&[0; 4]);
+    let mut trunc_lzw = gif_header(b"GIF89a", 16, 16);
+    trunc_lzw.extend_from_slice(&[0x00, 0x00, 0x00]);
+    push_desc(&mut trunc_lzw, 16, 16, 0);
+    let mut trunc_data = gif_header(b"GIF89a", 16, 16);
+    trunc_data.extend_from_slice(&[0x00, 0x00, 0x00]);
+    push_desc(&mut trunc_data, 16, 16, 0);
+    trunc_data.extend_from_slice(&[2, 4, 0xaa, 0xbb]);
+    for sample in [trunc_ext, trunc_lct, trunc_lzw, trunc_data] {
+        assert_eq!(probe_dimensions_with_limits(&sample, ImageLimits::new()), Ok((16, 16)));
     }
 }

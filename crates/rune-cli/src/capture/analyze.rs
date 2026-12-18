@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use rune_json::Value;
+
+use crate::json::{json, opt_values_eq};
 
 use super::IDLE_GAP_THRESHOLD_MS;
 use super::types::{CliSemanticNode, CliSemanticSnapshot, RunecapPayload, SemanticDiff};
@@ -47,10 +49,11 @@ pub fn find_first_bad_frame(payload: &RunecapPayload) -> Option<Value> {
         .filter(|&dt| dt.is_finite() && dt >= 0.0 && dt < IDLE_GAP_THRESHOLD_MS)
         .collect();
     if !active.is_empty() {
-        // O(N) selection of the upper median: `total_cmp` is a total order, so the value at
-        // `len / 2` is the one a full sort would put there.
+        // Upper median: `total_cmp` is a total order, so the value at `len / 2` matches
+        // `select_nth_unstable_by` without instantiating `core::slice::sort::select`.
         let mid = active.len() / 2;
-        let (_, &mut median, _) = active.select_nth_unstable_by(mid, f64::total_cmp);
+        rune_core::sort::small_sort_unstable_by(&mut active, |a, b| a.total_cmp(b).is_lt());
+        let median = active[mid];
         let threshold = (median * 2.5).max(25.0);
         if let Some(&(frame_idx, dt)) = payload
             .frame_intervals
@@ -180,18 +183,18 @@ fn added_detail(id: u64) -> String {
 
 /// Finds the first difference between two serialized allowlisted semantic snapshots.
 pub fn first_semantic_diff(expected: &Value, actual: &Value) -> Option<SemanticDiff> {
-    let exp_rev = expected["revision"].as_u64().unwrap_or(0);
-    let act_rev = actual["revision"].as_u64().unwrap_or(0);
-    let exp_nodes = expected["nodes"].as_array().map_or(&[][..], Vec::as_slice);
-    let act_nodes = actual["nodes"].as_array().map_or(&[][..], Vec::as_slice);
+    let exp_rev = expected.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    let act_rev = actual.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    let exp_nodes = expected.get("nodes").and_then(Value::as_array).unwrap_or(&[]);
+    let act_nodes = actual.get("nodes").and_then(Value::as_array).unwrap_or(&[]);
 
     let exp_map: BTreeMap<u64, &Value> = exp_nodes
         .iter()
-        .filter_map(|n| n["id"].as_u64().map(|id| (id, n)))
+        .filter_map(|n| n.get("id").and_then(Value::as_u64).map(|id| (id, n)))
         .collect();
     let act_map: BTreeMap<u64, &Value> = act_nodes
         .iter()
-        .filter_map(|n| n["id"].as_u64().map(|id| (id, n)))
+        .filter_map(|n| n.get("id").and_then(Value::as_u64).map(|id| (id, n)))
         .collect();
 
     for (&id, &en) in &exp_map {
@@ -201,7 +204,7 @@ pub fn first_semantic_diff(expected: &Value, actual: &Value) -> Option<SemanticD
                 actual_revision: act_rev,
                 kind: "removed".into(),
                 capture_id: id,
-                static_name: en["name"].as_str().map(str::to_owned),
+                static_name: en.get("name").and_then(Value::as_str).map(str::to_owned),
                 changed_fields: Vec::new(),
                 detail: missing_detail(id),
             });
@@ -214,7 +217,7 @@ pub fn first_semantic_diff(expected: &Value, actual: &Value) -> Option<SemanticD
                 actual_revision: act_rev,
                 kind: "added".into(),
                 capture_id: id,
-                static_name: an["name"].as_str().map(str::to_owned),
+                static_name: an.get("name").and_then(Value::as_str).map(str::to_owned),
                 changed_fields: Vec::new(),
                 detail: added_detail(id),
             });
@@ -231,7 +234,7 @@ pub fn first_semantic_diff(expected: &Value, actual: &Value) -> Option<SemanticD
                 ("o", "opacity"),
                 ("f", "flags"),
             ] {
-                if en.get(wire) != an.get(wire) {
+                if !opt_values_eq(en.get(wire), an.get(wire)) {
                     changed.push(label.to_owned());
                 }
             }
@@ -241,7 +244,7 @@ pub fn first_semantic_diff(expected: &Value, actual: &Value) -> Option<SemanticD
                     actual_revision: act_rev,
                     kind: "updated".into(),
                     capture_id: id,
-                    static_name: an["name"].as_str().map(str::to_owned),
+                    static_name: an.get("name").and_then(Value::as_str).map(str::to_owned),
                     detail: format!("capture node #{id} changed fields: {}", changed.join(", ")),
                     changed_fields: changed,
                 });

@@ -6,7 +6,7 @@ use crate::PositionedItem;
 
 use super::*;
 use crate::fonts::full_faces::TestFaceRegistry;
-use crate::fonts::system_fonts::tests::make_test_font;
+use crate::fonts_tests::system_fonts::tests::make_test_font;
 
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const INTER_SEMI: &[u8] = include_bytes!("../../../rune/assets/Inter-SemiBold.ttf");
@@ -40,6 +40,13 @@ fn layout_ptrs(pl: &ParagraphLayout) -> Vec<usize> {
     pl.paragraphs
         .iter()
         .map(|p| Rc::as_ptr(&p.layout).addr())
+        .collect()
+}
+
+fn layout_weaks(pl: &ParagraphLayout) -> Vec<std::rc::Weak<BrokenParagraph>> {
+    pl.paragraphs
+        .iter()
+        .map(|p| Rc::downgrade(&p.layout))
         .collect()
 }
 
@@ -323,6 +330,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         None,
     );
     let base_ptrs = layout_ptrs(as_paragraphs(&base_tl));
+    let base_weaks = layout_weaks(as_paragraphs(&base_tl));
     register_synthetic_cjk(&mut ts2);
     register_synthetic_emoji(&mut ts2);
 
@@ -361,6 +369,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
             );
         }
     }
+    drop(base_weaks);
 }
 
 /// Suite 3: Shared-family priority (`"RuneTestArrivingSans7270, Inter"`), same-family bold arrival
@@ -370,12 +379,18 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
 fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation() {
     let ascii_chars: Vec<char> = (0x20u8..=0x7Eu8).map(char::from).collect();
     let doc = "iiiiiiiiii 0123456789\niiiiiiiiii 0123456789\niiiiiiiiii 0123456789";
+    let assert_rebuilt_shared = |pl: &ParagraphLayout, old: &[usize], label: &str| {
+        let ptrs = layout_ptrs(pl);
+        assert_eq!(ptrs.len(), 3, "{label}: expected 3 paragraphs");
+        assert!(ptrs.iter().all(|p| !old.contains(p)), "{label}: every line must get a new Rc");
+        assert!(ptrs.iter().all(|&p| p == ptrs[0]), "{label}: adjacent identical lines share one Rc");
+    };
 
     // 3a. Shared-family priority: "RuneTestArrivingSans7270, Inter" starts on Inter, then
     //     "RuneTestArrivingSans7270" arrives via follow_async_fallbacks() -> must fully rebuild.
     let mut ts_prio = isolated_inter_ts(true);
     ts_prio.set_async_fallback_waker(Some(Arc::new(|| {})));
-    ts_prio.installed.insert("runetestarrivingsans7270".to_owned());
+    ts_prio.font_state.installed.insert("runetestarrivingsans7270".to_owned());
     let prio_style = TextStyle {
         family: Family::Named("RuneTestArrivingSans7270, Inter"),
         ..TextStyle::new(14.0, 400.0)
@@ -413,8 +428,8 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         Some(prio0),
     );
     let prio1_pl = as_paragraphs(&prio1);
-    assert_eq!(ts_prio.shaped - shaped_before, 3, "all 3 pure-ASCII lines must rebuild in arriving higher-priority family");
-    assert_ne!(layout_ptrs(prio1_pl), prio0_ptrs);
+    assert_eq!(ts_prio.shaped - shaped_before, 1, "3 identical lines shape once and share Rc via fresh reuse after invalidation");
+    assert_rebuilt_shared(prio1_pl, &prio0_ptrs, "3a");
     assert!(
         (prio1_pl.full_width - prio0_w).abs() > 10.0,
         "monospace custom family width {} must replace proportional Inter width {}",
@@ -445,6 +460,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         None,
     );
     let bold0_ptrs = layout_ptrs(as_paragraphs(&bold0));
+    let bold0_weaks = layout_weaks(as_paragraphs(&bold0));
     let reg0_ptrs = layout_ptrs(as_paragraphs(&reg0));
 
     let semi_blob = Blob::new(Arc::new(INTER_SEMI));
@@ -463,8 +479,9 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         Alignment::Start,
         Some(bold0),
     );
-    assert_eq!(ts_bold.shaped - shaped_before_bold, 3, "weight 600 note must rebuild on Inter-SemiBold arrival");
-    assert_ne!(layout_ptrs(as_paragraphs(&bold1)), bold0_ptrs);
+    assert_eq!(ts_bold.shaped - shaped_before_bold, 1, "weight 600 identical lines shape once and share Rc on Inter-SemiBold arrival");
+    assert_rebuilt_shared(as_paragraphs(&bold1), &bold0_ptrs, "3b");
+    assert!(bold0_weaks.iter().all(|w| w.upgrade().is_none()));
 
     let shaped_before_reg = ts_bold.shaped;
     let reg1 = ts_bold.layout_text_owned(
@@ -493,6 +510,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         None,
     );
     let gen0_ptrs = layout_ptrs(as_paragraphs(&gen0));
+    let gen0_weaks = layout_weaks(as_paragraphs(&gen0));
     register_synthetic_cjk(&mut ts_gen);
     let shaped_before_gen = ts_gen.shaped;
     let gen1 = ts_gen.layout_text_owned(
@@ -503,8 +521,9 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         Alignment::Start,
         Some(gen0),
     );
-    assert_eq!(ts_gen.shaped - shaped_before_gen, 3, "Generic(_) prefix must force full rebuild");
-    assert_ne!(layout_ptrs(as_paragraphs(&gen1)), gen0_ptrs);
+    assert_eq!(ts_gen.shaped - shaped_before_gen, 1, "Generic(_) prefix identical lines shape once and share Rc on full rebuild");
+    assert_rebuilt_shared(as_paragraphs(&gen1), &gen0_ptrs, "3c");
+    assert!(gen0_weaks.iter().all(|w| w.upgrade().is_none()));
 }
 
 /// Suite 4: Non-fallback invalidations (`set_language`, `set_script_fallback`,
@@ -535,6 +554,7 @@ fn non_fallback_font_mutations_retain_full_invalidation() {
             None,
         );
         let ptrs0 = layout_ptrs(as_paragraphs(&tl0));
+        let old_weaks = layout_weaks(as_paragraphs(&tl0));
         let ep0 = ts.text_epoch();
         mutate(&mut ts);
         assert!(ts.text_epoch() > ep0, "{label}: must advance shaped_epoch");
@@ -553,6 +573,7 @@ fn non_fallback_font_mutations_retain_full_invalidation() {
         );
         assert_eq!(ts.shaped - shaped_before, 3, "{label}: must rebuild all 3 paragraphs");
         assert_ne!(layout_ptrs(as_paragraphs(&tl1)), ptrs0, "{label}: must not reuse old Layout Rcs");
+        assert!(old_weaks.iter().all(|w| w.upgrade().is_none()), "{label}: old Layout Rcs must be dropped");
     };
 
     check_full_invalidation("set_language", true, |ts| {
@@ -573,7 +594,8 @@ fn non_fallback_font_mutations_retain_full_invalidation() {
     check_full_invalidation("add_font", false, |ts| {
         let reg = TestFaceRegistry::new();
         reg.add_font(INTER_SEMI);
-        assert!(reg.follow(ts));
+        assert!(reg.follow(&mut ts.font_state, (&ts.sans, &ts.mono)));
+        ts.flush_font_effects();
     });
 }
 
@@ -908,4 +930,65 @@ fn slnt_variable_italic_paragraph_stays_base_clean_across_fontique_sign_bridge()
     let pl1 = as_paragraphs(&tl1);
     assert_eq!(ts.shaped, shaped_before, "base-clean slnt italic layout must promote with 0 shapes");
     assert_eq!(layout_ptrs(pl1), ptrs0);
+}
+
+#[test]
+fn fill_paragraphs_refreshes_stale_waiting_layout_after_additive_fallback() {
+    let mut ts = isolated_inter_ts(false);
+    let style = TextStyle::new(14.0, 400.0);
+    let doc: String = (0..120)
+        .map(|i| if i == 0 { "ime line 000 漢字".to_owned() } else { format!("ascii line {i:03} payload") })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tl0 = ts.layout_text_owned(&editor_input(&doc, &[], style), true, 1.0, Some(420.0), Alignment::Start, None);
+    let mut pl = as_paragraphs(&tl0).clone();
+    let snap = pl.clone();
+    assert!(pl.waiting() && count_notdef(&pl.paragraphs[0].layout) > 0);
+    register_synthetic_cjk(&mut ts);
+
+    let (filled_ref, _) = ts.fill_paragraphs(&snap, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).expect("stale fill_paragraphs");
+    assert!(!filled_ref.waiting() && count_notdef(&filled_ref.paragraphs[0].layout) == 0);
+    assert!(snap.waiting() && count_notdef(&snap.paragraphs[0].layout) > 0, "snapshot must stay immutable");
+
+    assert!(ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_some());
+    assert!(!pl.waiting() && pl.shaped_epoch.get() == ts.text_epoch() && count_notdef(&pl.paragraphs[0].layout) == 0);
+
+    // Hard reset must still reject stale fills.
+    let mut ts_hard = isolated_inter_ts(false);
+    let mut pl_hard = as_paragraphs(&ts_hard.layout_text_owned(&editor_input(&doc, &[], style), true, 1.0, Some(420.0), Alignment::Start, None)).clone();
+    ts_hard.drop_shaped();
+    assert!(ts_hard.fill_paragraphs(&pl_hard, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_none());
+    assert!(ts_hard.fill_paragraphs_in_place(&mut pl_hard, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_none());
+}
+
+#[test]
+fn edit_after_fallback_retains_boot_ascii_bold_span_and_skips_double_shape() {
+    let mut ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER, INTER_SEMI]).families("Inter", "Inter").system_fonts(false));
+    let style = TextStyle::new(14.0, 400.0);
+    let mut doc: String = (0..120)
+        .map(|i| match i {
+            0 => "line 000 café 漢字".to_owned(),
+            27 => "spanned target line 027".to_owned(),
+            _ => format!("ascii line {i:03} payload"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let l27_s = doc.find("spanned target line 027").expect("l27 start");
+    let l27_e = l27_s + "spanned target line 027".len();
+    let spans = vec![Span::new(l27_s, l27_s + 7).bold()];
+    let mut pl = as_paragraphs(&ts.layout_text_owned(&editor_input(&doc, &spans, style), true, 1.0, Some(420.0), Alignment::Start, None)).clone();
+    let lh = pl.waiting_ascii().expect("ascii").height;
+    assert!(ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (25.5 * lh, 30.5 * lh), 0.0).is_some());
+    let line27_rc = pl.resolved_paragraphs().find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped()).expect("l27").layout.clone();
+
+    register_synthetic_cjk(&mut ts);
+    let e_at = doc.find('é').expect("e acute");
+    doc.replace_range(e_at..e_at + 'é'.len_utf8(), "ê");
+    let shaped_before = ts.shaped;
+    let tl1 = ts.layout_text_owned(&editor_input(&doc, &spans, style), true, 1.0, Some(420.0), Alignment::Start, Some(TextLayout::Paragraphs(pl)));
+    assert_eq!(ts.shaped - shaped_before, 1, "edit after fallback must shape only the edited line");
+    let pl1 = as_paragraphs(&tl1);
+    assert!(pl1.waiting() && count_notdef(&pl1.paragraphs[0].layout) == 0);
+    let l27_after = pl1.resolved_paragraphs().find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped()).expect("l27 after");
+    assert!(Rc::ptr_eq(&l27_after.layout, &line27_rc), "boot-ASCII bold span must keep identical Rc<BrokenParagraph>");
 }

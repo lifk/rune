@@ -5,8 +5,11 @@
 //! (`CpuPainter` + BGRA source-over) and GPU (WebGPU / WebGL2 via `Renderer::draw_over`) paths,
 //! and routes pointer, wheel, keyboard, and IME events to the topmost / focused in-canvas frame.
 
+use crate::platform::web::app::WebAppExt as _;
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rune_window::event::{ElementState, WindowEvent};
 use rune_window::event_loop::EventLoopProxy;
@@ -28,29 +31,25 @@ use super::{Running, Wake, input, web_math};
 thread_local! {
     static OPENED_WAKE: RefCell<Option<EventLoopProxy<Wake>>> = const { RefCell::new(None) };
 }
+static NOTIFY_OPENED: OnceLock<fn()> = OnceLock::new();
 
 /// Registers the primary browser event loop proxy so [`crate::open_window`] wakes the loop even
 /// when called from timers, `on_ready`, or async tasks.
 pub(super) fn install_wake(proxy: &EventLoopProxy<Wake>) {
-    OPENED_WAKE.with(|slot| {
-        *slot.borrow_mut() = Some(proxy.clone());
-    });
+    NOTIFY_OPENED.set(notify_opened_impl).ok();
+    OPENED_WAKE.with(|slot| *slot.borrow_mut() = Some(proxy.clone()));
 }
 
 /// Clears the thread-local wake proxy when the browser event loop exits.
-pub(super) fn clear_wake() {
-    OPENED_WAKE.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+pub(super) fn clear_wake() { OPENED_WAKE.with(|slot| *slot.borrow_mut() = None); }
+
+fn notify_opened_impl() {
+    OPENED_WAKE.with(|slot| { if let Some(proxy) = slot.borrow().as_ref() { proxy.send_event(Wake::App).ok(); } });
 }
 
 /// Wakes the running browser event loop when [`crate::open_window`] queues a window spec.
 pub(crate) fn notify_opened() {
-    OPENED_WAKE.with(|slot| {
-        if let Some(proxy) = slot.borrow().as_ref() {
-            proxy.send_event(Wake::App).ok();
-        }
-    });
+    if let Some(&hook) = NOTIFY_OPENED.get() { hook(); }
 }
 
 struct SlotGpu {
@@ -411,6 +410,7 @@ impl WebWindows {
         });
         self.manager.sync_window_gpu_adapter_info(Some(&adapter_info), |idx| self.has_live_renderer(idx));
     }
+    pub(super) fn before_submit(&self, enc: &mut rune_gpu::CommandEncoder) { for s in self.gpu.iter().flatten() { s.renderer.before_submit(enc); } }
 
     /// Paints every visible in-canvas window and overlay onto `dst` (premultiplied BGRA8) in
     /// bottom-to-top z-order and returns the dirty pixel rects that were modified.
@@ -540,7 +540,7 @@ impl Running {
                     if matches!(out.action, Some(crate::input::host_events::ButtonAction::SecondaryDown))
                         && let Some((rt, _)) = self.in_canvas.manager.focused_rt()
                     {
-                        input::sync_secondary(&self.input.handle, rt.secondary_claim());
+                        input::sync_secondary(&self.input.handle, rt.secondary_claim_web());
                     }
                     if out.focus_text_field {
                         self.sync_input(true);
@@ -618,11 +618,11 @@ impl Running {
         }
     }
 
-    /// Routes DOM bridge focus, leave, key, IME, and edit events when an in-canvas window owns
-    /// keyboard focus. Returns `Some(redraw)` when handled here.
+    /// Routes DOM bridge focus, leave, key, IME, edit, paste, and secondary-browser events when an
+    /// in-canvas window owns keyboard focus. Returns `Some(redraw)` when handled here.
     pub(super) fn in_canvas_bridge_event(
         &mut self,
-        event: &mut serde_json::Value,
+        event: &mut rune_json::Value,
         window: &Arc<Window>,
     ) -> Option<bool> {
         let kind = event["kind"].as_str()?;
@@ -649,16 +649,18 @@ impl Running {
                     let _ = rt.frame(app, 0.0);
                 });
             }
+            "paste" => if !self.in_canvas_paste(event) { return Some(false); },
+            "secondary_browser" => {
+                if let Some((rt, _)) = self.in_canvas.manager.focused_rt_mut() { rt.secondary_abandon(); }
+                return Some(false);
+            }
             "ime" => {
-                let changed = self
-                    .in_canvas
-                    .manager
-                    .with_focused_driver(|rt, app, _| {
-                        let ok = rt.web_ime(app, event);
-                        if ok { let _ = rt.frame(app, 0.0); }
-                        ok
-                    })
-                    .unwrap_or(false);
+                let mirror = &mut self.input.mirror;
+                let changed = self.in_canvas.manager.with_focused_driver(|rt, app, _| {
+                    let ok = rt.web_ime(app, event, mirror);
+                    if ok { let _ = rt.frame(app, 0.0); }
+                    ok
+                }).unwrap_or(false);
                 if !changed {
                     return Some(false);
                 }
@@ -755,9 +757,6 @@ impl Running {
         };
         let rune_focused = web_math::focus_policy::has_rune_focus(rt);
         let (reset, caret) = crate::input::host_events::ime_sync_state(rt);
-        if reset {
-            input::cancel_ime(&self.input.handle);
-        }
         let shifted = caret.map(|[x, y, w, h]| [x + content[0], y + content[1], w, h]);
         if self.input.caret != shifted {
             self.input.caret = shifted;
@@ -766,9 +765,9 @@ impl Running {
             }
         }
         self.input.sync_rune_focus_state(rune_focused);
-        if rt.web_context(&mut self.input.mirror) || reset {
-            self.input.sync_mirror();
-        }
+        let step = rt.web_context_step(&mut self.input.mirror, reset);
+        if step.cancel_ime { input::cancel_ime(&self.input.handle); }
+        if step.sync_mirror { self.input.sync_mirror(); }
         let copy_rev = rt.web_copy_stamp();
         let slot_id = self.in_canvas.manager.focused_slot();
         let next_stamp = match (slot_id, copy_rev) {

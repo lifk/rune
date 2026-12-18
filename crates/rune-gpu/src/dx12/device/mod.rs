@@ -11,13 +11,14 @@ use std::ptr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Direct3D::{
+use rune_win32::Win32::Foundation::{HWND, LUID};
+
+use crate::win_com::d3d12::*;
+use crate::win_com::dxgi::*;
+use crate::win_com::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
+    DxWrapper,
 };
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::core::Interface;
 
 pub(crate) use loader::{Dx12Counters, Dx12Live};
 use loader::{decode_adapter_name, query_allow_tearing, query_driver_version};
@@ -55,12 +56,13 @@ impl Dx12Instance {
         Self::new_inner(flags, types::Dx12UseFrameLatencyWaitableObject::Wait)
     }
 
-    /// Creates a DX12 instance honoring `options` (applying environment overrides to the
-    /// frame-latency waitable-object policy).
+    /// Creates a DX12 instance honoring `options` (applying environment overrides to instance
+    /// flags and the frame-latency waitable-object policy).
     pub fn new_with_options(
         flags: types::InstanceFlags,
         options: &types::Dx12BackendOptions,
     ) -> Result<Self, Dx12Error> {
+        let flags = flags.with_env();
         let waitable_mode = options.latency_waitable_object.clone().with_env();
         Self::new_inner(flags, waitable_mode)
     }
@@ -70,7 +72,9 @@ impl Dx12Instance {
         waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
     ) -> Result<Self, Dx12Error> {
         let lib = D3d12Lib::load()?;
-        let validation = flags.contains(types::InstanceFlags::VALIDATION);
+        let validation = flags.intersects(
+            types::InstanceFlags::VALIDATION | types::InstanceFlags::GPU_BASED_VALIDATION,
+        );
         if validation {
             lib.enable_debug_layer();
         }
@@ -95,7 +99,7 @@ impl Dx12Instance {
     /// Returns whether this DXGI factory is still current (no display/adapter topology change).
     pub fn is_current(&self) -> bool {
         // SAFETY: `IsCurrent` is a read-only query on a live `IDXGIFactory4`.
-        unsafe { self.factory.IsCurrent() }.as_bool()
+        unsafe { self.factory.IsCurrent() }
     }
 
     /// Zero-device DXGI adapter enumeration: reads ONLY `IDXGIAdapter1::GetDesc1()` without ever
@@ -173,7 +177,7 @@ impl Dx12Instance {
     /// `hwnd` must be a valid Win32 window handle that outlives the returned [`Dx12Surface`].
     pub unsafe fn create_surface_for_hwnd(
         &self,
-        hwnd: windows::Win32::Foundation::HWND,
+        hwnd: HWND,
     ) -> Dx12Surface {
         Dx12Surface::for_hwnd(self.factory.clone(), self.allow_tearing, hwnd)
             .with_waitable_mode(self.waitable_mode.clone())
@@ -312,7 +316,7 @@ impl Dx12Adapter {
             )
         }
         .is_ok()
-            && arch.UMA.as_bool();
+            && arch.UMA != 0;
 
         let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: `opts` matches `D3D12_FEATURE_D3D12_OPTIONS`.
@@ -572,6 +576,12 @@ impl Dx12Device {
         &self,
         desc: &types::BufferDescriptor<types::Label<'_>>,
     ) -> Result<Dx12Buffer, Dx12Error> {
+        if desc.size > self.limits.max_buffer_size {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "buffer size {} exceeds max_buffer_size ({})",
+                desc.size, self.limits.max_buffer_size
+            )));
+        }
         Dx12Buffer::new(&self.raw, &self.allocator, &self.sync, desc)
     }
 
@@ -690,16 +700,15 @@ impl Dx12Device {
             }
         };
 
+        let deadline = wait_target
+            .and_then(|(_, timeout)| timeout.and_then(|d| rune_core::time::now().checked_add(d)));
         if let Some((target, timeout)) = wait_target {
             if target > 0 {
                 match self.sync.fence.wait(&self.raw, target, timeout) {
                     Ok(true) => {}
                     Ok(false) => return Err(types::PollError::Timeout),
                     Err(e) if e.is_device_lost() => {
-                        let failed = self.sync.fail_pending_maps_on_loss();
-                        for cb in failed {
-                            cb(Err(types::BufferAsyncError));
-                        }
+                        self.sync.fail_and_run_pending_maps_on_loss();
                         return Ok(types::PollStatus::Poll);
                     }
                     Err(_) => return Err(types::PollError::Timeout),
@@ -709,19 +718,16 @@ impl Dx12Device {
 
         let Some(completed) = self.sync.fence.reached(&self.raw) else {
             // Device removed: fail pending map callbacks cleanly and NEVER fire work-done callbacks.
-            let failed = self.sync.fail_pending_maps_on_loss();
-            for cb in failed {
-                cb(Err(types::BufferAsyncError));
-            }
+            self.sync.fail_and_run_pending_maps_on_loss();
             return Ok(types::PollStatus::Poll);
         };
 
-        let (work_cbs, map_cbs) = self.sync.reap_completed(completed);
-        for cb in map_cbs {
-            cb(Ok(()));
-        }
-        for cb in work_cbs {
-            cb();
+        self.sync.reap_and_run_callbacks(completed);
+        if let Some((target, _)) = wait_target
+            && target > 0
+            && !self.sync.wait_active_callbacks(target, deadline)
+        {
+            return Err(types::PollError::Timeout);
         }
         if completed >= last_submitted {
             Ok(types::PollStatus::QueueEmpty)
@@ -731,4 +737,23 @@ impl Dx12Device {
             Ok(types::PollStatus::Poll)
         }
     }
+
+    /// Fences the direct queue until all prior GPU work (including `Present1`) finishes, then
+    /// polls to reap completed submissions and invoke ready callbacks strictly outside locks.
+    pub(crate) fn wait_for_queue_idle(&self) -> Result<(), Dx12Error> {
+        if let Err(err) = self.sync.wait_for_queue_idle() {
+            if err.is_device_lost() {
+                self.sync.fail_and_run_pending_maps_on_loss();
+            } else {
+                let done = self.sync.fence.reached(&self.raw).unwrap_or_else(|| self.sync.fence.completed());
+                self.sync.reap_and_run_callbacks(done);
+            }
+            return Err(err);
+        }
+        self.poll(types::PollType::Poll).ok();
+        Ok(())
+    }
 }
+
+#[cfg(test)]
+mod tests;

@@ -288,7 +288,7 @@ fn gpu_filtered_backdrop_blur_matches_cpu_boot_on_opaque_and_alpha_modifying_mat
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
-    use rune_gpu::wgsl::{FieldBinding, parse_and_validate, struct_layout};
+    use rune_wgsl::{FieldBinding, parse_and_validate, struct_layout};
 
     assert_eq!(size_of::<BackdropCompositeUniform>(), 96);
     assert!(align_of::<BackdropCompositeUniform>() <= 16);
@@ -304,7 +304,7 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
     assert!(!luma_u.preserves_alpha());
 
     // Validate WGSL and assert exact struct sizes & std140/WGSL field offsets.
-    let source = rune_render::backdrop_blur::filter_composite_wgsl();
+    let source = rune_render_fx::backdrop_blur::filter_composite_wgsl();
     let module = parse_and_validate(&source)
         .unwrap_or_else(|e| panic!("filter_composite_wgsl validation failed: {e}"));
 
@@ -362,6 +362,7 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
 fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop() {
     use crate::render::OFFSCREEN_FORMAT;
     let Some(gpu) = Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
     let renderer_a = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let cache = crate::render::pipelines::cache::for_device(&gpu.device)
         .expect("headless GPU must register DevicePipelineCache");

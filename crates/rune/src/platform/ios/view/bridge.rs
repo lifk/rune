@@ -8,11 +8,8 @@ use std::path::PathBuf;
 #[cfg(feature = "accessibility")]
 use rune_a11y::NodeId;
 #[cfg(feature = "accessibility")]
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-#[cfg(feature = "accessibility")]
-use objc2::runtime::Bool;
+use rune_objc::{BOOL, from_objc_bool, msg_send};
+use rune_objc::{AnyObject, Retained};
 #[cfg(feature = "accessibility")]
 use crate::runtime::KeyboardTarget;
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
@@ -401,6 +398,67 @@ pub(in crate::platform::ios) unsafe fn query_can_perform(
         .is_some_and(|inner| inner.app.can_perform_edit_action(action))
 }
 
+pub(in crate::platform::ios) unsafe fn query_wants_system_paste_shortcut(
+    view: &Retained<AnyObject>,
+) -> bool {
+    // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+    let Some(cell_ref) = (unsafe { live_view_cell(view) }) else {
+        return false;
+    };
+    let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+        return false;
+    };
+    guard
+        .as_mut()
+        .is_some_and(|inner| inner.app.wants_system_paste_shortcut())
+}
+
+/// Dispatches a responder paste synchronously on the UIKit main thread (resolving any open
+/// text `PopupMenu` cleanly and dismissing `UIEditMenuInteraction`), waking the view when
+/// handled. Returns `true` when a paste request was queued and flushed.
+pub(in crate::platform::ios) unsafe fn dispatch_responder_paste(
+    view: &Retained<AnyObject>,
+) -> bool {
+    // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+    let Some(cell_ref) = (unsafe { live_view_cell(view) }) else {
+        return false;
+    };
+    let mut pending = super::selection::PendingSelectionUi::default();
+    let handled = {
+        let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+            return false;
+        };
+        guard.as_mut().is_some_and(|inner| {
+            let from_open_popup = inner.edit_menu.has_pending_popup();
+            if inner.edit_menu.is_visible() {
+                inner.edit_menu.phase = crate::platform::ios::edit_menu::EditMenuPhase::Hidden;
+                pending.menu_dismiss = true;
+            }
+            inner.app.perform_responder_paste(from_open_popup)
+        })
+    };
+    if handled {
+        crate::platform::ios::presses::mark_paste_dispatched();
+    }
+    if !pending.is_empty() {
+        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
+        unsafe {
+            super::selection::flush_ui(
+                &cell_ref.selection_host,
+                &**view,
+                &cell_ref.slot,
+                pending,
+                cell_ref.slot.is_alive(),
+            );
+        }
+    }
+    if handled {
+        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+    handled
+}
+
 pub(in crate::platform::ios) unsafe fn dispatch_edit_action(
     this: *mut AnyObject,
     action: EditAction,
@@ -409,6 +467,11 @@ pub(in crate::platform::ios) unsafe fn dispatch_edit_action(
     let Some(view) = (unsafe { retain_live_view(this) }) else {
         return;
     };
+    if action == EditAction::Paste {
+        // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+        let _ = unsafe { dispatch_responder_paste(&view) };
+        return;
+    }
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let cell = unsafe { cell_ptr(&*view) };
     if cell.is_null() {
@@ -487,6 +550,6 @@ pub(in crate::platform::ios) unsafe fn active_first_responder_text_input(
     };
     // SAFETY: both `inner` and `text_host` borrows have dropped; `responder` is a strongly
     // retained live `RuneTextInput` on the main thread.
-    let is_first: Bool = unsafe { msg_send![&*responder, isFirstResponder] };
-    is_first.as_bool().then_some(responder)
+    let is_first: BOOL = unsafe { msg_send![&*responder, isFirstResponder] };
+    from_objc_bool(is_first).then_some(responder)
 }

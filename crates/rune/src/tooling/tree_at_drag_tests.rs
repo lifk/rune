@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::args::{Args, TreeTime, parse_tree_at};
 use super::headless::Timeline;
@@ -199,7 +199,8 @@ fn set_tree_hook_injects_and_replaces_fields() {
     assert!(tree.get("host").is_none());
 
     set_tree_hook(|t| {
-        t["host"] = json!({ "focus": "pane-a", "seen_t": t["t"] });
+        let host = json!({ "focus": "pane-a", "seen_t": &t["t"] });
+        t["host"] = host;
     });
     apply_tree_hook(&mut tree);
     assert_eq!(tree["host"]["focus"], "pane-a");
@@ -317,7 +318,7 @@ fn headless_tree_at_drag_to_and_tree_hook_end_to_end() {
     headless(crate::App::new(spec), args);
 
     let read_tree = |p: PathBuf| -> Value {
-        serde_json::from_str(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).unwrap()
+        rune_json::parse_owned(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).unwrap()
     };
     let status_text = |tree: &Value| -> String {
         tree["elements"]

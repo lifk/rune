@@ -263,7 +263,7 @@ fn predict_windows_weights_and_bold(
         for (r, _) in resolved_families { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in resolved_scripts { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in routed.iter().chain(pua_routed.iter()) { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
-        cuts.sort_unstable();
+        rune_core::sort::sort_usize(&mut cuts);
         cuts.dedup();
         for win in cuts.windows(2) {
             let (a, b) = (win[0], win[1]);
@@ -337,7 +337,19 @@ impl TextSystem {
         align: Alignment,
         keep: Keep,
     ) -> Rc<BrokenParagraph> {
-        self.layout_input_mode(spec, scale, max_width, align, keep, false, true, true)
+        self.layout_input_with_prev(spec, scale, max_width, align, keep, None)
+    }
+
+    pub(crate) fn layout_input_with_prev(
+        &mut self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        keep: Keep,
+        prev_hint: Option<&BrokenParagraph>,
+    ) -> Rc<BrokenParagraph> {
+        self.layout_input_mode_with_prev(spec, scale, max_width, align, keep, false, true, true, prev_hint)
     }
 
     #[inline]
@@ -378,9 +390,10 @@ impl TextSystem {
             let k = hash::mix_element_features(k, spec.element_features);
             let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
             let k = hash::mix_line_height_mode(k, spec.line_height_mode);
+            let k = hash::mix_language(k, spec.language);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });
-        let sk = hash::mix_family_features_hash(sk, self.family_features_hash);
+        let sk = hash::mix_family_features_hash(sk, self.font_state.family_features_hash);
         let sk = if fit { sk ^ justify::KEY } else { sk };
         let k = hash::mix_line_layouts(
             hash::mix_code_block(
@@ -412,6 +425,24 @@ impl TextSystem {
         stamp_id: bool,
         allow_keyboard_route: bool,
     ) -> Rc<BrokenParagraph> {
+        self.layout_input_mode_with_prev(
+            spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id, allow_keyboard_route, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_input_mode_with_prev(
+        &mut self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        keep: Keep,
+        no_wrap_analysis: bool,
+        stamp_id: bool,
+        allow_keyboard_route: bool,
+        prev_hint: Option<&BrokenParagraph>,
+    ) -> Rc<BrokenParagraph> {
         let byte_order = spec.is_byte_order();
         let (text_indent, hanging_indent, pills, span_boxes, inline_boxes, no_wrap_ranges, base) = (
             spec.text_indent,
@@ -437,6 +468,10 @@ impl TextSystem {
         };
         let g = self.generation;
         if cache && let Some(l) = self.layouts.get_hit_rc(key, g) {
+            if spec.redacted {
+                l.redacted.set(true);
+            }
+            self.layouts.remove_culled_shape(shape_key);
             if self.shape_index.evict_debt() > 0 {
                 self.shape_index.entry(shape_key).or_insert(key);
             }
@@ -477,7 +512,7 @@ impl TextSystem {
         let l = self.layout_with_scratch(
             spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id,
             allow_keyboard_route, byte_order, base, has_indented_blocks, fit, pretty,
-            cache, no_inline_extras, shape_key, key, g, &mut scratch,
+            cache, no_inline_extras, shape_key, key, g, &mut scratch, prev_hint,
         );
         if keep != Keep::Secret {
             self.family_stacks.put_scratch(scratch);
@@ -510,13 +545,18 @@ impl TextSystem {
     ) -> Option<Rc<BrokenParagraph>> {
         enum Source {
             Intrinsic,
-            Moved(u32, bool, usize, bool),
-            Pooled(bool, usize),
+            Culled(usize),
+            Moved(u32, bool, usize, usize, bool),
+            Pooled(bool, usize, usize),
         }
         // 1. Check plain single-line width-widening reuse and existing Stage-1 `Arc<ShapedParagraph>` via `shape_index`.
+        let mut removed = None;
         let (shaped, mut l, source) = if let Some(&prev) = self.shape_index.get(&shape_key)
             && let Some(entry) = self.layouts.get_mut(&prev)
         {
+            if spec.redacted {
+                entry.value.redacted.set(true);
+            }
             if plain_single && entry.fits_single_line(max_width) {
                 let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
                 entry.touch(g);
@@ -527,6 +567,7 @@ impl TextSystem {
                 if was_used != g {
                     self.layouts.note_used_touch(g, cost, was_promoted);
                 }
+                self.layouts.remove_culled_shape(shape_key);
                 return Some(hit);
             }
             let shaped = Arc::clone(&entry.value.shaped);
@@ -542,6 +583,7 @@ impl TextSystem {
                     }
             });
             let promoted_prev = entry.is_promoted() || entry.used != g;
+            self.layouts.remove_culled_shape(shape_key);
             let source_key = if can_move {
                 Some(prev)
             } else if max_width.is_some() {
@@ -555,15 +597,30 @@ impl TextSystem {
             if let Some(sk_remove) = source_key
                 && let Some(old) = self.layouts.remove(&sk_remove)
             {
+                if spec.redacted {
+                    old.value.redacted.set(true);
+                }
+                removed = Some((sk_remove, crate::layout::id::of(&old.value)));
                 let pass = old.prepared_pass();
                 let promoted = old.is_promoted() || old.used != g;
-                let min_cost = old.cost as usize;
+                let (stage2_floor, owned_s1) = self.layouts.split_moved_stage1(&old, &shaped);
                 let repeat_probe = max_width.is_none() && old.used != g;
-                (shaped, old.value, Source::Moved(pass, promoted, min_cost, repeat_probe))
+                (shaped, old.value, Source::Moved(pass, promoted, stage2_floor, owned_s1, repeat_probe))
             } else {
-                let (recycled, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
-                (shaped, recycled, Source::Pooled(promoted_prev, cap))
+                let (recycled, cap, _) = if spec.redacted {
+                    (Rc::new(BrokenParagraph::default()), 0, false)
+                } else {
+                    self.layouts.take_recycled(spec.content.len(), false)
+                };
+                (shaped, recycled, Source::Pooled(promoted_prev, cap, 0))
             }
+        } else if let Some(shaped) = self.layouts.take_culled_shape(shape_key) {
+            let (recycled, cap, _) = if spec.redacted {
+                (Rc::new(BrokenParagraph::default()), 0, false)
+            } else {
+                self.layouts.take_recycled(spec.content.len(), false)
+            };
+            (shaped, recycled, Source::Culled(cap))
         } else {
             let probe_key = hash::break_key(shape_key, None, align, None, 0.0, crate::HangingIndent::None);
             let probe = self.layouts.take_intrinsic(probe_key)?;
@@ -575,50 +632,91 @@ impl TextSystem {
         let _break_time = crate::profile::TextScope::enter();
         let mut source = source;
         if Rc::get_mut(&mut l).is_none() {
-            let promoted = match source {
-                Source::Moved(_, p, _, _) | Source::Pooled(p, _) => p,
-                Source::Intrinsic => false,
+            let is_culled = matches!(source, Source::Culled(_));
+            let (promoted, owned_s1) = match source {
+                Source::Moved(_, p, _, s1, _) | Source::Pooled(p, _, s1) => (p, s1),
+                Source::Culled(_) => (true, 0),
+                Source::Intrinsic => (false, 0),
             };
-            let (mut fresh, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+            let (mut fresh, cap, _) = if spec.redacted {
+                (Rc::new(BrokenParagraph::default()), 0, false)
+            } else {
+                self.layouts.take_recycled(spec.content.len(), false)
+            };
             if Rc::get_mut(&mut fresh).is_none() {
                 fresh = Rc::new(BrokenParagraph::default());
             }
             l = fresh;
-            source = Source::Pooled(promoted, cap);
+            source = if is_culled {
+                Source::Culled(cap)
+            } else {
+                Source::Pooled(promoted, cap, owned_s1)
+            };
         }
         let target = Rc::get_mut(&mut l).expect("exclusive BrokenParagraph");
-        line_break::break_new(
-            &mut self.engine_scratch,
-            target,
-            shaped,
-            spec.content,
-            spec.blocks,
-            spec.code_block,
-            spec.text_indent,
-            spec.hanging_indent,
-            spec.line_layouts,
-            indented,
-            spec.style.size,
-            scale,
-            max_width,
-            spec.wrap_anywhere,
-            pretty,
-            no_wrap,
-            fit.then_some(-justify::BASE_EM * spec.style.size * scale),
-            align,
-        );
-        crate::layout::id::stamp(&l);
+        if spec.redacted {
+            target.redacted.set(true);
+        }
+        let eligible_for_rebreak = !fit
+            && !pretty
+            && !indented
+            && !has_indented_blocks
+            && spec.line_layouts.is_empty()
+            && no_wrap.is_empty()
+            && max_width.is_some_and(|w| w > 0.0);
+        let same_commit_rebreak = if eligible_for_rebreak {
+            self.try_rebreak_incremental_same_commit(
+                g, shape_key, spec, scale, max_width, align, &shaped, target,
+            )
+        } else {
+            None
+        };
+        if same_commit_rebreak.is_none() {
+            line_break::break_new(
+                &mut self.engine_scratch,
+                target,
+                shaped,
+                spec.content,
+                spec.blocks,
+                spec.code_block,
+                spec.text_indent,
+                spec.hanging_indent,
+                spec.line_layouts,
+                indented,
+                spec.style.size,
+                scale,
+                max_width,
+                spec.wrap_anywhere,
+                pretty,
+                no_wrap,
+                fit.then_some(-justify::BASE_EM * spec.style.size * scale),
+                align,
+            );
+        } else {
+            drop(shaped);
+        }
+        let new_id = crate::layout::id::stamp(&l);
+        if let Some((slot_idx, top2)) = same_commit_rebreak {
+            self.finish_same_commit_rebreak(slot_idx, key, new_id, top2);
+        } else if let Some((old_key, Some(old_id))) = removed {
+            self.rebind_moved_rebreak(old_key, old_id, key, new_id, eligible_for_rebreak);
+        }
         let adv = super::cache::single_line_advance(&l, spec.content, plain_single);
         let entry = match source {
             Source::Intrinsic => Entry::new(l.clone(), g, spec.content.len(), shape_key)
                 .with_single_line_adv(adv)
                 .with_unconstrained(max_width.is_none()),
-            Source::Moved(pass, promoted, min_cost, repeat_probe) => Entry::rebroken(
-                l.clone(), g, spec.content.len(), shape_key, adv, max_width, pass, promoted, min_cost, repeat_probe,
+            Source::Culled(cap) => Entry::rebroken(
+                l.clone(), g, spec.content.len(), shape_key, adv, max_width, 0, true, cap, false,
             ),
-            Source::Pooled(promoted, cap) => Entry::rebroken(
+            Source::Moved(pass, promoted, stage2_floor, owned_s1, repeat_probe) => Entry::rebroken(
+                l.clone(), g, spec.content.len(), shape_key, adv, max_width, pass, promoted, stage2_floor, repeat_probe,
+            )
+            .with_owned_stage1(stage2_floor, owned_s1),
+            Source::Pooled(promoted, cap, owned_s1) => Entry::rebroken(
                 l.clone(), g, spec.content.len(), shape_key, adv, max_width, 0, promoted, cap, max_width.is_none(),
-            ),
+            )
+            .with_owned_stage1(cap, owned_s1),
         };
         self.layouts.insert(key, entry);
         self.layouts.prime_l1(key, g, &l);
@@ -631,6 +729,7 @@ impl TextSystem {
 
 mod cold;
 pub(crate) mod compose;
+pub(crate) mod incremental;
 pub(crate) use cold::printable_ascii_fully_covered_rune;
 pub(crate) mod prepare;
 

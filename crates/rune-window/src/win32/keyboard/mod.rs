@@ -2,13 +2,16 @@
 
 pub(crate) mod layout;
 pub(crate) mod surrogate;
+#[cfg(test)]
+mod tests;
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::ptr;
+use std::sync::{Arc, Mutex};
 use rune_core::time::now;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardState, HKL, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
     MapVirtualKeyExW, VIRTUAL_KEY, VK_ABNT_C2, VK_ADD, VK_CAPITAL, VK_CLEAR, VK_CONTROL,
     VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT,
@@ -17,7 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_NUMPAD9, VK_PACKET, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
     VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     MSG, PM_NOREMOVE, PeekMessageW, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
     WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
@@ -62,6 +65,29 @@ impl KeyEventBuilder {
         ime_composing: bool,
         result: &mut ProcResult,
     ) -> Vec<MessageAsKeyEvent> {
+        self.process_message_with(
+            hwnd,
+            msg_kind,
+            wparam,
+            lparam,
+            ime_composing,
+            result,
+            LayoutCache::current_layout,
+            get_kbd_state,
+        )
+    }
+
+    fn process_message_with(
+        &self,
+        hwnd: HWND,
+        msg_kind: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        ime_composing: bool,
+        result: &mut ProcResult,
+        get_layout: impl Fn() -> Arc<Layout>,
+        read_kbd_state: impl Fn() -> [u8; 256],
+    ) -> Vec<MessageAsKeyEvent> {
         enum MatchResult {
             Nothing,
             TokenToRemove(PendingMessageToken),
@@ -75,14 +101,17 @@ impl KeyEventBuilder {
                 MatchResult::MessagesToDispatch(self.pending.complete_multi(events))
             }
             WM_KILLFOCUS => {
+                *self.event_info.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.building.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.surrogates.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.translated.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                let kbd_state = get_kbd_state();
+                let kbd_state = read_kbd_state();
                 let events = Self::synthesize_kbd_state(ElementState::Released, &kbd_state);
                 MatchResult::MessagesToDispatch(self.pending.complete_multi(events))
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let vkey = VIRTUAL_KEY(wparam.0 as u16);
+                *self.event_info.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let vkey = wparam as u16;
                 if vkey != VK_PACKET {
                     self.surrogates.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 }
@@ -92,18 +121,20 @@ impl KeyEventBuilder {
                     self.translated
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .note_key_down(lparam.0, at);
+                        .note_key_down(lparam, at);
                 }
-                *self.building.lock().unwrap_or_else(|e| e.into_inner()) = noted.then_some(lparam.0);
+                *self.building.lock().unwrap_or_else(|e| e.into_inner()) = noted.then_some(lparam);
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
 
-                let layout = LayoutCache::current_layout();
+                let layout = get_layout();
+                let kbd_state = read_kbd_state();
                 let event_info = PartialKeyEventInfo::from_message(
                     wparam,
                     lparam,
                     ElementState::Pressed,
                     &layout,
+                    &kbd_state,
                 );
                 let is_fake = next_kbd_msg(hwnd)
                     .is_some_and(|m| is_current_fake(&event_info, m, layout.has_alt_graph));
@@ -143,7 +174,7 @@ impl KeyEventBuilder {
                         .translated
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .bare_char_is_copy(wparam.0, lparam.0, at);
+                        .bare_char_is_copy(wparam, lparam, at);
                     if is_copy {
                         return self.pending.remove_pending(token);
                     }
@@ -151,11 +182,11 @@ impl KeyEventBuilder {
                         .surrogates
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .bare_char_text(wparam.0, ime_composing);
+                        .bare_char_text(wparam, ime_composing);
                     let Some(text) = text else {
                         return self.pending.remove_pending(token);
                     };
-                    let ev = standalone_char_event(text, (lparam.0 & 0xffff) > 1);
+                    let ev = standalone_char_event(text, (lparam & 0xffff) > 1);
                     return self.pending.complete_pending(
                         token,
                         MessageAsKeyEvent { event: ev, is_synthetic: false },
@@ -163,12 +194,12 @@ impl KeyEventBuilder {
                 }
 
                 let building_down = *self.building.lock().unwrap_or_else(|e| e.into_inner());
-                let stray = if msg_kind == WM_CHAR && building_down.is_some_and(|d| d != lparam.0) {
+                let stray = if msg_kind == WM_CHAR && building_down.is_some_and(|d| d != lparam) {
                     let at = now();
                     self.translated
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .claim_untyped_copy(lparam.0, at)
+                        .claim_untyped_copy(lparam, at)
                 } else {
                     false
                 };
@@ -179,7 +210,7 @@ impl KeyEventBuilder {
                         .surrogates
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .bare_char_text(wparam.0, ime_composing);
+                        .bare_char_text(wparam, ime_composing);
                     let Some(text) = text else {
                         return self.pending.remove_pending(token);
                     };
@@ -195,8 +226,8 @@ impl KeyEventBuilder {
                 let appended = {
                     let mut guard = self.event_info.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ev_info) = guard.as_mut() {
-                        if keyed_char_is_text(wparam.0, ev_info.vkey) {
-                            append_wparam_utf16(wparam.0, &mut ev_info.utf16parts);
+                        if keyed_char_is_text(wparam, ev_info.vkey) {
+                            append_wparam_utf16(wparam, &mut ev_info.utf16parts);
                             true
                         } else {
                             false
@@ -210,7 +241,7 @@ impl KeyEventBuilder {
                         self.translated
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .note_keyed_text(down, wparam.0);
+                            .note_keyed_text(down, wparam);
                     }
                 }
 
@@ -231,20 +262,15 @@ impl KeyEventBuilder {
                     if !paired && ev_info.vkey == VK_PACKET {
                         return self.pending.remove_pending(token);
                     }
-                    let layout = LayoutCache::current_layout();
-                    let kbd_state = get_kbd_state();
+                    let layout = get_layout();
+                    let kbd_state = read_kbd_state();
                     let mod_state = WindowsModifiers::active_modifiers(&kbd_state);
-                    let ctrl_on = if layout.has_alt_graph {
-                        let alt_on = mod_state.contains(WindowsModifiers::ALT);
-                        !alt_on && mod_state.contains(WindowsModifiers::CONTROL)
-                    } else {
-                        mod_state.contains(WindowsModifiers::CONTROL)
-                    };
+                    let ctrl_on = effective_ctrl(mod_state, layout.has_alt_graph);
                     if !ctrl_on || ev_info.vkey == VK_PACKET {
                         ev_info.text = PartialText::FromUtf16;
                     } else {
                         let mod_no_ctrl = mod_state.remove_only_ctrl();
-                        let num_lock_on = (kbd_state[usize::from(VK_NUMLOCK.0)] & 1) != 0;
+                        let num_lock_on = (kbd_state[usize::from(VK_NUMLOCK)] & 1) != 0;
                         let key = layout.get_key(
                             mod_no_ctrl,
                             num_lock_on,
@@ -276,12 +302,14 @@ impl KeyEventBuilder {
             WM_KEYUP | WM_SYSKEYUP => {
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
-                let layout = LayoutCache::current_layout();
+                let layout = get_layout();
+                let kbd_state = read_kbd_state();
                 let ev_info = PartialKeyEventInfo::from_message(
                     wparam,
                     lparam,
                     ElementState::Released,
                     &layout,
+                    &kbd_state,
                 );
                 let is_fake = next_kbd_msg(hwnd)
                     .is_some_and(|m| is_current_fake(&ev_info, m, layout.has_alt_graph));
@@ -306,11 +334,15 @@ impl KeyEventBuilder {
     }
 
     fn synthesize_kbd_state(state: ElementState, key_state: &[u8; 256]) -> Vec<MessageAsKeyEvent> {
+        const MODIFIER_VKS: [VIRTUAL_KEY; 8] = [
+            VK_LCONTROL, VK_LSHIFT, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RSHIFT, VK_RMENU, VK_RWIN,
+        ];
+
         let mut events = Vec::new();
         let layout = LayoutCache::current_layout();
         let hkl = hkl_from_u64(layout.hkl);
-        let caps_lock_on = (key_state[usize::from(VK_CAPITAL.0)] & 1) != 0;
-        let num_lock_on = (key_state[usize::from(VK_NUMLOCK.0)] & 1) != 0;
+        let caps_lock_on = (key_state[usize::from(VK_CAPITAL)] & 1) != 0;
+        let num_lock_on = (key_state[usize::from(VK_NUMLOCK)] & 1) != 0;
 
         let mut is_down = [false; 256];
         for (vk, slot) in is_down.iter_mut().enumerate() {
@@ -318,18 +350,19 @@ impl KeyEventBuilder {
         }
         // Generic modifier VKs duplicate sided left/right VKs.
         for generic in [VK_SHIFT, VK_CONTROL, VK_MENU] {
-            is_down[usize::from(generic.0)] = false;
+            is_down[usize::from(generic)] = false;
         }
 
-        for (vk, &down) in is_down.iter().enumerate() {
-            if !down {
-                continue;
+        let mut push_vk = |vkey: VIRTUAL_KEY, down: &mut [bool; 256]| {
+            let slot = &mut down[usize::from(vkey)];
+            if !*slot {
+                return;
             }
-            let vkey = VIRTUAL_KEY(vk as u16);
+            *slot = false;
             // SAFETY: queries Win32 extended scancode for the active layout.
-            let scancode = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC_EX, Some(hkl)) };
+            let scancode = unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) };
             if scancode == 0 {
-                continue;
+                return;
             }
             let physical_key = from_win32_scancode(scancode);
             let mods = if caps_lock_on { WindowsModifiers::CAPS_LOCK } else { WindowsModifiers::empty() };
@@ -350,9 +383,39 @@ impl KeyEventBuilder {
                 },
                 is_synthetic: true,
             });
+        };
+
+        push_vk(VK_CAPITAL, &mut is_down);
+        match state {
+            ElementState::Pressed => {
+                for vk in 0u16..256 {
+                    if !MODIFIER_VKS.contains(&vk) {
+                        push_vk(vk, &mut is_down);
+                    }
+                }
+                for vk in MODIFIER_VKS {
+                    push_vk(vk, &mut is_down);
+                }
+            }
+            ElementState::Released => {
+                for vk in MODIFIER_VKS {
+                    push_vk(vk, &mut is_down);
+                }
+                for vk in 0u16..256 {
+                    push_vk(vk, &mut is_down);
+                }
+            }
         }
         events
     }
+}
+
+/// Returns whether `CONTROL` acts as a real Control modifier rather than Windows' synthetic
+/// `Ctrl+Alt` `AltGr` pair.
+#[inline]
+fn effective_ctrl(mods: WindowsModifiers, has_alt_graph: bool) -> bool {
+    mods.contains(WindowsModifiers::CONTROL)
+        && !(has_alt_graph && mods.contains(WindowsModifiers::ALT))
 }
 
 enum PartialLogicalKey {
@@ -384,16 +447,12 @@ impl PartialKeyEventInfo {
         lparam: LPARAM,
         state: ElementState,
         layout: &Layout,
+        kbd_state: &[u8; 256],
     ) -> Self {
         let hkl = hkl_from_u64(layout.hkl);
-        let lp = destructure_key_lparam(lparam.0);
-        let vkey = VIRTUAL_KEY(wparam.0 as u16);
-        let scancode = if lp.scancode == 0 {
-            // SAFETY: valid VK, map type, and HKL handle.
-            unsafe { MapVirtualKeyExW(u32::from(vkey.0), MAPVK_VK_TO_VSC_EX, Some(hkl)) as u16 }
-        } else {
-            new_ex_scancode(lp.scancode, lp.extended)
-        };
+        let lp = destructure_key_lparam(lparam);
+        let vkey = wparam as u16;
+        let scancode = resolve_scancode(vkey, &lp, hkl);
         let physical_key = if vkey == VK_PACKET {
             PhysicalKey::Unidentified(NativeKeyCode::Unidentified)
         } else {
@@ -401,12 +460,12 @@ impl PartialKeyEventInfo {
         };
         let location = get_location(scancode, hkl);
 
-        let kbd_state = get_kbd_state();
-        let mods = WindowsModifiers::active_modifiers(&kbd_state);
+        let mods = WindowsModifiers::active_modifiers(kbd_state);
         let mods_without_ctrl = mods.remove_only_ctrl();
-        let num_lock_on = (kbd_state[usize::from(VK_NUMLOCK.0)] & 1) != 0;
+        let num_lock_on = (kbd_state[usize::from(VK_NUMLOCK)] & 1) != 0;
 
-        let code_as_key = if mods.contains(WindowsModifiers::CONTROL) {
+        let ctrl_on = effective_ctrl(mods, layout.has_alt_graph);
+        let code_as_key = if ctrl_on {
             match physical_key {
                 PhysicalKey::Code(KeyCode::NumLock) => Some(Key::Named(NamedKey::NumLock)),
                 PhysicalKey::Code(KeyCode::Pause) => Some(Key::Named(NamedKey::Pause)),
@@ -422,9 +481,7 @@ impl PartialKeyEventInfo {
 
         let logical_key = if let Some(key) = code_as_key.clone() {
             PartialLogicalKey::This(key)
-        } else if is_pressed
-            && (vkey == VK_PACKET || (key_is_char && !mods.contains(WindowsModifiers::CONTROL)))
-        {
+        } else if is_pressed && (vkey == VK_PACKET || (key_is_char && !ctrl_on)) {
             PartialLogicalKey::TextOr(prelim)
         } else {
             PartialLogicalKey::This(prelim)
@@ -481,7 +538,7 @@ impl PartialKeyEventInfo {
                         Key::Character(s.clone())
                     }
                 }
-                None => Key::Unidentified(NativeKey::Windows(self.vkey.0)),
+                None => Key::Unidentified(NativeKey::Windows(self.vkey)),
             },
             PartialLogicalKey::This(key) => key,
         };
@@ -544,10 +601,36 @@ fn new_ex_scancode(scancode: u8, extended: bool) -> u16 {
     u16::from(scancode) | if extended { 0xe000 } else { 0 }
 }
 
+/// Resolves the extended Win32 scancode for `vkey` from `lp`, re-deriving from `vkey` on `hkl`
+/// when `lp.scancode` is zero or when an ASCII alphanumeric virtual key (`0`–`9`, `A`–`Z`) arrives
+/// with a conflicting scancode (e.g. synthetic `Ctrl+C`/`Ctrl+V` carrying Ctrl's `0x1D`).
+/// Non-alphanumeric keys (modifiers, numpad navigation, `VK_CANCEL`, `VK_PAUSE`, `VK_NUMLOCK`,
+/// `VK_SNAPSHOT`, `VK_PACKET`, `VK_PROCESSKEY`, and `VK_OEM_*`) keep their raw scancode.
+fn resolve_scancode(vkey: u16, lp: &KeyLParam, hkl: HKL) -> u16 {
+    if lp.scancode == 0 {
+        // SAFETY: valid VK, map type, and HKL handle.
+        return unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) as u16 };
+    }
+    let raw = new_ex_scancode(lp.scancode, lp.extended);
+    if matches!(vkey, 0x30..=0x39 | 0x41..=0x5A) {
+        // SAFETY: valid extended scancode, map type, and HKL handle.
+        let raw_vk = unsafe { MapVirtualKeyExW(u32::from(raw), MAPVK_VSC_TO_VK_EX, hkl) as u16 };
+        if raw_vk != vkey {
+            // SAFETY: valid VK, map type, and HKL handle.
+            let mapped =
+                unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) as u16 };
+            if mapped != 0 {
+                return mapped;
+            }
+        }
+    }
+    raw
+}
+
 fn get_kbd_state() -> [u8; 256] {
     let mut state = [0u8; 256];
     // SAFETY: `state` is a 256-byte writable array.
-    crate::win32::ignore(unsafe { GetKeyboardState(&mut state) });
+    crate::win32::ignore(unsafe { GetKeyboardState(state.as_mut_ptr()) });
     state
 }
 
@@ -557,7 +640,7 @@ fn get_async_kbd_state() -> [u8; 256] {
         // SAFETY: `GetAsyncKeyState` / `GetKeyState` accept any virtual key 0..256.
         let async_state = unsafe { GetAsyncKeyState(vk as i32) as u16 };
         *slot = if (async_state & 0x8000) != 0 { 0x80 } else { 0 };
-        let vkey = VIRTUAL_KEY(vk as u16);
+        let vkey = vk as u16;
         if matches!(vkey, VK_CAPITAL | VK_NUMLOCK | VK_SCROLL) {
             // SAFETY: `GetKeyState` reads the toggle bit for lock virtual keys.
             let toggled = unsafe { (GetKeyState(vk as i32) & 1) != 0 };
@@ -571,7 +654,7 @@ fn is_current_fake(curr: &PartialKeyEventInfo, next_msg: MSG, has_alt_graph: boo
     let curr_is_ctrl =
         matches!(curr.logical_key, PartialLogicalKey::This(Key::Named(NamedKey::Control)));
     if has_alt_graph && curr_is_ctrl {
-        let lp = destructure_key_lparam(next_msg.lParam.0);
+        let lp = destructure_key_lparam(next_msg.lParam);
         return new_ex_scancode(lp.scancode, lp.extended) == 0xe038;
     }
     false
@@ -579,16 +662,16 @@ fn is_current_fake(curr: &PartialKeyEventInfo, next_msg: MSG, has_alt_graph: boo
 
 fn next_kbd_msg(hwnd: HWND) -> Option<MSG> {
     let mut msg = MSG::default();
-    let target = (!hwnd.0.is_null()).then_some(hwnd);
+    let target = if !hwnd.is_null() { hwnd } else { ptr::null_mut() };
     // SAFETY: `PeekMessageW` writes `msg` if it returns `TRUE`.
     let ok = unsafe { PeekMessageW(&mut msg, target, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) };
-    ok.as_bool().then_some(msg)
+    (ok != 0).then_some(msg)
 }
 
 fn get_location(scancode: u16, hkl: HKL) -> KeyLocation {
     let extended = (scancode & 0xe000) == 0xe000;
     // SAFETY: valid scancode, map type, and HKL handle.
-    let vkey = VIRTUAL_KEY(unsafe { MapVirtualKeyExW(u32::from(scancode), MAPVK_VSC_TO_VK_EX, Some(hkl)) } as u16);
+    let vkey = unsafe { MapVirtualKeyExW(u32::from(scancode), MAPVK_VSC_TO_VK_EX, hkl) } as u16;
     match vkey {
         VK_LSHIFT | VK_LCONTROL | VK_LMENU | VK_LWIN => KeyLocation::Left,
         VK_RSHIFT | VK_RCONTROL | VK_RMENU | VK_RWIN => KeyLocation::Right,

@@ -36,6 +36,7 @@ fn pixel_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 #[test]
 fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::layers::register_layer_effects();
     let size = (96u32, 64u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
@@ -65,7 +66,7 @@ fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
     // Frame 1: upload red image and populate cached layer.
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
-    assert!(renderer.layers.has_pending_cache_renders(), "frame 1 populates El::cache");
+    assert!(renderer.layers_fx().has_pending_cache_renders(), "frame 1 populates El::cache");
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, clear);
     readback.copy_from(&mut enc, &tex);
@@ -77,7 +78,7 @@ fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
     // Frame 2: unchanged image -> cached layer is a hit (no re-render).
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
-    assert!(!renderer.layers.has_pending_cache_renders(), "unchanged frame must hit El::cache");
+    assert!(!renderer.layers_fx().has_pending_cache_renders(), "unchanged frame must hit El::cache");
 
     // Frame 3: in-place same-size update red -> green -> upload_images MUST invalidate the cached layer!
     px.set(16, 16, solid_rgba(16, 16, [0, 255, 0, 255]));
@@ -85,7 +86,7 @@ fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
     assert!(
-        renderer.layers.has_pending_cache_renders(),
+        renderer.layers_fx().has_pending_cache_renders(),
         "in-place image upload must invalidate enclosing El::cache so stale pixels are never shown"
     );
     let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -100,6 +101,7 @@ fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
 #[test]
 fn in_place_pixels_update_respects_backdrop_blur_halo_and_takes_partial_when_disjoint() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (240u32, 120u32);
     let clear = [0.05, 0.05, 0.05, 1.0];
     let near_px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));

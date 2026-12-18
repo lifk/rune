@@ -179,7 +179,7 @@ impl Default for Loader {
 
 /// Clamps a progress fraction into `0.0..=1.0`, normalizing `NaN` to `0.0`.
 fn unit_progress(v: f32) -> f32 {
-    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+    if v.is_nan() || v == 0.0 { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
 /// A progress indicator's value for assistive technology: the fraction done, read as a percentage
@@ -264,6 +264,7 @@ impl Progress {
     }
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
+        let value = self.value.map(unit_progress);
         let mut root = col().role("progressbar").w_full().gap(4.0);
         if self.label.is_some() || self.show_value {
             let mut header = row().key("header").gap(8.0).center_y();
@@ -273,7 +274,7 @@ impl Progress {
             }
             header = header.child(spacer());
             if self.show_value {
-                let shown = match (&self.value_text, self.value) {
+                let shown = match (&self.value_text, value) {
                     (Some(vt), _) => Some(vt.clone()),
                     (None, Some(v)) => Some(format!("{}%", (v * 100.0).round())),
                     (None, None) => None,
@@ -286,7 +287,7 @@ impl Progress {
             }
             root = root.child(header.a11y_hidden());
         }
-        root = report(root, self.value, self.value_text);
+        root = report(root, value, self.value_text);
         let m = k.progress_metrics();
         let height = self.height.unwrap_or(m.height);
         let track_fill = self.track_color.unwrap_or(c.surface_base);
@@ -312,8 +313,8 @@ impl Progress {
             track.clip_soft(0.0)
         };
         let fill = el().key("fill").h_full().radius(fill_radius).fill(indicator_fill);
-        track = track.child(match self.value {
-            Some(v) => fill.w_frac(v.clamp(0.0, 1.0)),
+        track = track.child(match value {
+            Some(v) => fill.w_frac(v),
             // A quarter-width segment crosses the whole track, then wraps from the left.
             None => fill.w_frac(0.25).looping(rune_motion::LoopSpec::slide(1.4, [-1.0, 0.0], [4.0, 0.0]).essential(self.essential)),
         });
@@ -654,7 +655,7 @@ mod progress_tests {
     use super::{Progress, ProgressCircle};
     use crate::Kit;
 
-    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if v["key"] == key {
             return Some(v);
         }
@@ -721,19 +722,19 @@ mod progress_tests {
         assert_eq!(text_at(&rt, "def/header/value").as_deref(), Some("50%"));
         let def = find_a11y(&tree, "def").expect("def node");
         assert_eq!(def["value"], "50%");
-        assert_eq!(def["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+        assert_eq!(def["range"], rune::rune_json::json!([0.5, 0.0, 1.0, null]));
 
         // Custom value_text overrides both visible show_value text and a11y value.
         assert_eq!(text_at(&rt, "tr/header/value").as_deref(), Some("%50"));
         let tr = find_a11y(&tree, "tr").expect("tr node");
         assert_eq!(tr["value"], "%50");
-        assert_eq!(tr["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+        assert_eq!(tr["range"], rune::rune_json::json!([0.5, 0.0, 1.0, null]));
 
         // Without show_value(), value_text updates a11y without inserting a visible value label.
         assert_eq!(text_at(&rt, "a11y-only/header/value"), None);
         let a11y_only = find_a11y(&tree, "a11y-only").expect("a11y-only node");
         assert_eq!(a11y_only["value"], "%50");
-        assert_eq!(a11y_only["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+        assert_eq!(a11y_only["range"], rune::rune_json::json!([0.5, 0.0, 1.0, null]));
 
         // Indeterminate Progress supports custom value_text without emitting numeric range.
         assert_eq!(text_at(&rt, "indet-text/header/value").as_deref(), Some("3 / 5"));
@@ -750,11 +751,11 @@ mod progress_tests {
         // ProgressCircle defaults to "{}%" and accepts custom value_text matching Slider.
         let ring_def = find_a11y(&tree, "ring-def").expect("ring-def node");
         assert_eq!(ring_def["value"], "25%");
-        assert_eq!(ring_def["range"], serde_json::json!([0.25, 0.0, 1.0, null]));
+        assert_eq!(ring_def["range"], rune::rune_json::json!([0.25, 0.0, 1.0, null]));
 
         let ring_tr = find_a11y(&tree, "ring-tr").expect("ring-tr node");
         assert_eq!(ring_tr["value"], "%50");
-        assert_eq!(ring_tr["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+        assert_eq!(ring_tr["range"], rune::rune_json::json!([0.5, 0.0, 1.0, null]));
     }
 }
 

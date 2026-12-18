@@ -28,7 +28,7 @@ fn same_frame_cross_block_drag_zero_lag_skips_gutters_and_resolves_gaps() {
                 tx.text_at_in("doc", wx, wy, true, |s: &mut Editor, hit, _| {
                     s.hits.push(hit);
                 });
-                tx.text_at_in_erased("doc", wx, wy, true, |mut access, hit, _| {
+                tx.text_at_in_erased("doc", wx, wy, true, |access, hit, _| {
                     if let Some(s) = access.cast::<Editor>() {
                         s.erased_hits.push(hit);
                     }
@@ -156,14 +156,16 @@ fn clipped_scrollport_excludes_scrolled_out_fields_from_nearest() {
     }
 
     fn view(s: &ScrollDoc, _: &mut Cx<ScrollDoc>) -> El {
-        col()
-            .key("vp")
-            .size(200.0, 60.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(text_input(&s.rows[0], style()).key("r0").size(180.0, 40.0))
-            .child(text_input(&s.rows[1], style()).key("r1").size(180.0, 40.0))
-            .child(text_input(&s.rows[2], style()).key("r2").size(180.0, 40.0))
-            .child(text_input(&s.rows[3], style()).key("r3").size(180.0, 40.0))
+        col().size(200.0, 200.0).child(
+            col()
+                .key("vp")
+                .size(200.0, 60.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(text_input(&s.rows[0], style()).key("r0").size(180.0, 40.0))
+                .child(text_input(&s.rows[1], style()).key("r1").size(180.0, 40.0))
+                .child(text_input(&s.rows[2], style()).key("r2").size(180.0, 40.0))
+                .child(text_input(&s.rows[3], style()).key("r3").size(180.0, 40.0)),
+        )
     }
 
     let mut rt = Runtime::new(

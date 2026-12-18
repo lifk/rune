@@ -521,8 +521,10 @@ fn ios_keyboard_target_app_and_touch_press_into_field_preserve_live_only_isolati
     rt.frame(1.0 / 60.0);
     assert_eq!((rt.stats.commits - commits0, rt.live_only_events() - skips0), (0, 3));
 
+    rt.state.log.clear();
     rt.core_mut().queue_keyboard_closed(target);
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, [r#"Commit("ね")"#, "Disabled"]);
     assert_eq!((rt.stats.commits - commits0, rt.live_only_events() - skips0), (0, 4));
 
     // 2. Touch press into a `text_input` mid-app-composition finishes `App::on_ime` via
@@ -628,4 +630,191 @@ fn ios_keyboard_target_app_and_touch_press_into_field_preserve_live_only_isolati
     assert_eq!(drag_rt.stats.commits, commits_before_drag + 1, "text drag drop must commit");
     assert_eq!(drag_rt.live_only_events(), skips_before_drag);
     assert!(drag_rt.wake_deadline().is_some(), "wake_after from finish_ime_before_edit merges");
+}
+
+#[test]
+fn ios_keyboard_closed_on_idle_app_target_delivers_disabled_and_commits_state() {
+    let mut rt = app_ime_rt(AppImeState {
+        live_only: false,
+        bump_view: true,
+        nudge_caret: false,
+        ..AppImeState::default()
+    });
+    rt.check_live_only(false);
+    let target = rt.core().keyboard_target().expect("app keyboard target");
+    assert!(matches!(target, KeyboardTarget::App { .. }), "{target:?}");
+    assert!(!rt.core().edit.app_ime_composing());
+    let commits0 = rt.stats.commits;
+    let skips0 = rt.live_only_events();
+
+    rt.core_mut().queue_keyboard_closed(target.clone());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, ["Disabled"]);
+    assert_eq!(rt.state.view_count, 1);
+    assert_eq!(rt.stats.commits, commits0 + 1, "idle App KeyboardClosed must commit state");
+    assert_eq!(rt.live_only_events(), skips0);
+
+    // Mixed `live_only` across mid-composition `Commit` (live_only + animated) and `Disabled`
+    // (non-live) folds to a commit and strips `Commit`'s motion before merging.
+    rt.state.live_only = true;
+    rt.state.ask_animated = true;
+    rt.state.bump_view = false;
+    rt.state.disabled_override = Some((true, false, false));
+    rt.core_mut().queue_keyboard_edit(
+        target.clone(),
+        KeyboardEdit::Ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new())),
+    );
+    rt.frame(1.0 / 60.0);
+    rt.state.log.clear();
+    let mut frame_tx = Tx::default();
+    let res = {
+        let (core, mut app) = rt.split_mut();
+        core.run_action(&mut app, Action::KeyboardClosed(target), None, None, &mut frame_tx)
+    };
+    assert!(res.ran, "non-live Disabled after live_only Commit commits");
+    assert!(!frame_tx.asked_motion, "live_only Commit motion must be stripped before merge");
+    assert_eq!(rt.state.log, [r#"Commit("か")"#, "Disabled"]);
+    assert!(!rt.core().edit.app_ime_composing());
+}
+
+#[test]
+fn app_ime_folds_retained_only_across_clear_preedit_and_keyboard_closed() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        region: crate::RetainedRegion,
+        root_views: Rc<Cell<usize>>,
+        log: Vec<&'static str>,
+        count: u32,
+        clear_retained: bool,
+        commit_retained: bool,
+        disabled_retained: bool,
+        disabled_take: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.set(s.root_views.get() + 1);
+        col()
+            .size(200.0, 100.0)
+            .child(el().key("caret").absolute(10.0, 10.0).size(2.0, 18.0).ime_cursor())
+            .child(
+                s.region
+                    .view("r", |s: &State, _| {
+                        text(format!("c={}", s.count)).size(100.0, 20.0)
+                    })
+                    .size(100.0, 20.0),
+            )
+    }
+    fn on_ime(s: &mut State, ev: &Ime, tx: &mut Tx) -> bool {
+        s.count += 1;
+        match ev {
+            Ime::Preedit(t, ..) if t.is_empty() => {
+                s.log.push("clear");
+                if s.clear_retained {
+                    tx.retained_only(s.region.token());
+                }
+                true
+            }
+            Ime::Preedit(..) => {
+                s.log.push("preedit");
+                tx.retained_only(s.region.token());
+                true
+            }
+            Ime::Commit(_) => {
+                s.log.push("commit");
+                if s.commit_retained {
+                    tx.retained_only(s.region.token());
+                }
+                true
+            }
+            Ime::Disabled => {
+                s.log.push("disabled");
+                if s.disabled_retained {
+                    tx.retained_only(s.region.token());
+                }
+                s.disabled_take
+            }
+            _ => true,
+        }
+    }
+
+    let root_views = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        State {
+            region: crate::RetainedRegion::new(),
+            root_views: Rc::clone(&root_views),
+            log: Vec::new(),
+            count: 0,
+            clear_retained: false,
+            commit_retained: false,
+            disabled_retained: false,
+            disabled_take: true,
+        },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.hooks.on_ime = Some(on_ime);
+    rt.frame(0.0);
+
+    // 1. Single retained-only Preedit splices without rebuilding root view.
+    let views0 = root_views.get();
+    let splices0 = rt.retained_stats().splices;
+    rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), views0, "retained_only Preedit must skip root view()");
+    assert_eq!(rt.retained_stats().splices, splices0 + 1);
+    rt.ime(Ime::Disabled);
+    rt.frame(1.0 / 60.0);
+
+    let cases = [
+        (true, true, true, true),
+        (true, false, true, false),
+        (false, true, true, false),
+        (true, false, false, true),
+        (false, true, false, false),
+    ];
+
+    // 2. Mid-composition `Ime::Disabled` (`ClearPreedit` + `Disabled`).
+    for (clear_ret, dis_ret, dis_take, want_ret) in cases {
+        rt.state.clear_retained = clear_ret;
+        rt.state.disabled_retained = dis_ret;
+        rt.state.disabled_take = dis_take;
+        rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
+        rt.frame(1.0 / 60.0);
+        rt.state.log.clear();
+        let mut frame_tx = Tx::default();
+        let res = {
+            let (core, mut app) = rt.split_mut();
+            core.run_action(&mut app, Action::Ime(Ime::Disabled), None, None, &mut frame_tx)
+        };
+        assert_eq!(rt.state.log, ["clear", "disabled"]);
+        assert_eq!(
+            res.retained_only, want_ret,
+            "Ime::Disabled ({clear_ret}, {dis_ret}, {dis_take})"
+        );
+        assert_eq!(res.ran, !want_ret);
+    }
+
+    // 3. Mid-composition `Action::KeyboardClosed` (`Commit` + `Disabled`).
+    for (commit_ret, dis_ret, dis_take, want_ret) in cases {
+        rt.state.commit_retained = commit_ret;
+        rt.state.disabled_retained = dis_ret;
+        rt.state.disabled_take = dis_take;
+        rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
+        rt.frame(1.0 / 60.0);
+        let target = rt.core().keyboard_target().expect("app keyboard target");
+        rt.state.log.clear();
+        let mut frame_tx = Tx::default();
+        let res = {
+            let (core, mut app) = rt.split_mut();
+            core.run_action(&mut app, Action::KeyboardClosed(target), None, None, &mut frame_tx)
+        };
+        assert_eq!(rt.state.log, ["commit", "disabled"]);
+        assert_eq!(
+            res.retained_only, want_ret,
+            "KeyboardClosed ({commit_ret}, {dis_ret}, {dis_take})"
+        );
+        assert_eq!(res.ran, !want_ret);
+    }
 }

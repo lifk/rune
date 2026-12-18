@@ -1,7 +1,7 @@
 //! Readers of `accessibility_json()` and the AccessKit tree, and a key press, shared by the
 //! accessibility tests.
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::edit::{Key, KeyEvent, Mods};
 use crate::Runtime;
@@ -23,7 +23,7 @@ pub(super) fn actions(v: &Value) -> Vec<&str> {
 }
 
 /// The AccessKit node keyed `key`, with its id.
-pub(super) fn ak_node<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> (rune_a11y::NodeId, &'a rune_a11y::Node) {
+pub(crate) fn ak_node<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> (rune_a11y::NodeId, &'a rune_a11y::Node) {
     tree.nodes
         .iter()
         .find(|(_, n)| n.author_id() == Some(key))

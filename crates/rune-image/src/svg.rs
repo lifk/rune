@@ -23,9 +23,9 @@ use rune_svg::DecodedRaster;
 ))]
 pub(crate) mod header;
 mod options;
-pub(crate) mod sanitize;
 
 pub use options::SvgRasterOptions;
+pub use rune_core::svg_sanitize as sanitize;
 
 use crate::{Decoded, ImageError, ImageLimits, header as raster_header};
 
@@ -193,6 +193,7 @@ fn compiled_svg_cached(
         return Ok(hit);
     }
     let compiled = Arc::new(rune_svg::compile_svg(bytes, opts).map_err(map_err)?);
+    rune_core::render_used::mark_image();
     if let Ok(mut cache) = COMPILED_SVG_CACHE.lock() {
         cache.insert(key, Arc::clone(&compiled));
     }

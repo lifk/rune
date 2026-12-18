@@ -8,7 +8,7 @@ use core::ops::{Range, RangeBounds};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::win_com::d3d12::*;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
@@ -17,11 +17,14 @@ use crate::types::{
     TextureTransition, TextureUses,
 };
 
+use super::super::Dx12Error;
+use super::super::command::validate::{
+    extract_pass_timestamps, stage_pass_begin, validate_resource_state,
+};
 use super::super::command::{
     Dx12CommandBuffer, Dx12CommandEncoder, Dx12ComputePassDescriptor, Dx12QuerySet,
     Dx12RenderPassColorAttachment, Dx12RenderPassDepthStencilAttachment, Dx12RenderPassDescriptor,
 };
-use super::super::pipeline::Dx12PipelineLayout;
 pub use super::descriptors::*;
 use super::resources::{
     BindGroup, Buffer, BufferSlice, ComputePipeline, QuerySet, RenderPipeline, Texture,
@@ -63,42 +66,16 @@ impl Hash for CommandEncoder {
     fn hash<H: Hasher>(&self, state: &mut H) { self.id.hash(state); }
 }
 
-fn map_buffer_uses(uses: BufferUses) -> D3D12_RESOURCE_STATES {
-    if uses.contains(BufferUses::COPY_DST) {
-        D3D12_RESOURCE_STATE_COPY_DEST
-    } else if uses.contains(BufferUses::STORAGE_READ_WRITE) {
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-    } else if uses.contains(BufferUses::COPY_SRC) {
-        D3D12_RESOURCE_STATE_COPY_SOURCE
-    } else if uses.contains(BufferUses::INDIRECT) {
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-    } else if uses.contains(BufferUses::INDEX) {
-        D3D12_RESOURCE_STATE_INDEX_BUFFER
-    } else if uses.intersects(BufferUses::VERTEX | BufferUses::UNIFORM) {
-        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-    } else {
-        D3D12_RESOURCE_STATE_COMMON
+pub(crate) fn map_buffer_uses(uses: BufferUses) -> Result<D3D12_RESOURCE_STATES, Dx12Error> {
+    let mut state = super::super::map_buffer_state(uses);
+    if uses.contains(BufferUses::QUERY_RESOLVE) {
+        state |= D3D12_RESOURCE_STATE_COPY_DEST;
     }
+    validate_resource_state(state)
 }
 
-fn map_texture_uses(uses: TextureUses) -> D3D12_RESOURCE_STATES {
-    if uses.contains(TextureUses::COLOR_TARGET) {
-        D3D12_RESOURCE_STATE_RENDER_TARGET
-    } else if uses.contains(TextureUses::DEPTH_STENCIL_WRITE) {
-        D3D12_RESOURCE_STATE_DEPTH_WRITE
-    } else if uses.contains(TextureUses::DEPTH_STENCIL_READ) {
-        D3D12_RESOURCE_STATE_DEPTH_READ
-    } else if uses.contains(TextureUses::COPY_DST) {
-        D3D12_RESOURCE_STATE_COPY_DEST
-    } else if uses.contains(TextureUses::COPY_SRC) {
-        D3D12_RESOURCE_STATE_COPY_SOURCE
-    } else if uses.intersects(TextureUses::STORAGE_WRITE_ONLY | TextureUses::STORAGE_READ_WRITE) {
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-    } else if uses.contains(TextureUses::RESOURCE) {
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-    } else {
-        D3D12_RESOURCE_STATE_COMMON
-    }
+pub(crate) fn map_texture_uses(uses: TextureUses) -> Result<D3D12_RESOURCE_STATES, Dx12Error> {
+    validate_resource_state(super::super::map_texture_state(uses))
 }
 
 impl CommandEncoder {
@@ -153,8 +130,8 @@ impl CommandEncoder {
         let (Some(src), Some(dst)) = (&source.buffer.raw, &destination.texture.raw) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
-            if let Err(err) = enc.copy_buffer_to_texture(
-                src, source.layout, dst, destination.mip_level, destination.origin, copy_size,
+            if let Err(err) = enc.copy_buffer_to_texture_aspect(
+                src, source.layout, dst, destination.mip_level, destination.origin, destination.aspect, copy_size,
             ) {
                 report_dx12_error(hub, &err);
             }
@@ -170,8 +147,8 @@ impl CommandEncoder {
         let (Some(src), Some(dst)) = (&source.texture.raw, &destination.buffer.raw) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
-            if let Err(err) = enc.copy_texture_to_buffer(
-                src, source.mip_level, source.origin, dst, destination.layout, copy_size,
+            if let Err(err) = enc.copy_texture_to_buffer_aspect(
+                src, source.mip_level, source.origin, source.aspect, dst, destination.layout, copy_size,
             ) {
                 report_dx12_error(hub, &err);
             }
@@ -187,8 +164,9 @@ impl CommandEncoder {
         let (Some(src), Some(dst)) = (&source.texture.raw, &destination.texture.raw) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
-            if let Err(err) = enc.copy_texture_to_texture(
-                src, source.mip_level, source.origin, dst, destination.mip_level, destination.origin, copy_size,
+            if let Err(err) = enc.copy_texture_to_texture_aspect(
+                src, source.mip_level, source.origin, source.aspect,
+                dst, destination.mip_level, destination.origin, destination.aspect, copy_size,
             ) {
                 report_dx12_error(hub, &err);
             }
@@ -241,6 +219,39 @@ impl CommandEncoder {
         });
     }
 
+    pub(crate) fn stage_map_or_fail<F>(
+        &self,
+        callback: F,
+        stage: impl FnOnce(&mut Dx12CommandEncoder, F),
+    ) where
+        F: FnOnce(Result<(), BufferAsyncError>),
+    {
+        let mut callback = Some(callback);
+        self.with_enc(|enc| {
+            if let Some(cb) = callback.take() {
+                stage(enc, cb);
+            }
+        });
+        if let Some(cb) = callback {
+            cb(Err(BufferAsyncError));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        hub: Arc<ErrorHub>,
+        active_pass: bool,
+    ) -> (Self, Arc<Mutex<Option<Dx12CommandEncoder>>>) {
+        let enc = Arc::new(Mutex::new(None));
+        let active_pass = Arc::new(AtomicBool::new(active_pass));
+        (Self { id: 0, enc: Arc::clone(&enc), active_pass, hub }, enc)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalid_buffer_for_test(hub: Arc<ErrorHub>) -> Buffer {
+        Buffer::invalid(hub, 64, crate::types::BufferUsages::MAP_READ)
+    }
+
     pub fn map_buffer_on_submit<S: RangeBounds<BufferAddress>>(
         &mut self,
         buffer: &Buffer,
@@ -253,7 +264,7 @@ impl CommandEncoder {
             return;
         };
         let range = resolve_bounds(bounds, buf.size());
-        self.with_enc(|enc| enc.map_buffer_on_submit(buf, mode, range, callback));
+        self.stage_map_or_fail(callback, |enc, cb| enc.map_buffer_on_submit(buf, mode, range, cb));
     }
 
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
@@ -271,26 +282,41 @@ impl CommandEncoder {
     ) {
         let bufs: Vec<_> = buffer_transitions.collect();
         let texs: Vec<_> = texture_transitions.collect();
+        let hub = &self.hub;
         self.with_enc(|enc| {
-            for bt in bufs {
-                if let Some(raw) = &bt.buffer.raw {
-                    enc.queue_buffer_transition(raw, map_buffer_uses(bt.state));
-                }
-            }
-            for tt in texs {
-                if let Some(raw) = &tt.texture.raw {
-                    let target = map_texture_uses(tt.state);
-                    match tt.selector {
-                        Some(sel) => {
-                            for layer in sel.layers {
-                                for mip in sel.mips.clone() {
-                                    let sub = raw.calc_subresource(mip, layer);
+            let Ok(buf_targets) = bufs.iter()
+                .filter_map(|bt| bt.buffer.raw.as_ref().map(|r| map_buffer_uses(bt.state).map(|s| (r, s))))
+                .collect::<Result<Vec<_>, _>>()
+                .inspect_err(|err| report_dx12_error(hub, err))
+            else { return };
+            let Ok(tex_targets) = texs.iter()
+                .filter_map(|tt| tt.texture.raw.as_ref().map(|r| map_texture_uses(tt.state).map(|s| (r, &tt.selector, s))))
+                .collect::<Result<Vec<_>, _>>()
+                .inspect_err(|err| report_dx12_error(hub, err))
+            else { return };
+            for (raw, target) in buf_targets { enc.queue_buffer_transition(raw, target); }
+            for (raw, selector, target) in tex_targets {
+                match selector {
+                    Some(sel) => {
+                        let layers = sel.layers.start.min(raw.array_layer_count)
+                            ..sel.layers.end.min(raw.array_layer_count);
+                        let mips = sel.mips.start.min(raw.mip_level_count)
+                            ..sel.mips.end.min(raw.mip_level_count);
+                        let planes = if raw.plane_slice == 0 {
+                            0..raw.plane_count()
+                        } else {
+                            raw.plane_slice..raw.plane_slice.saturating_add(1)
+                        };
+                        for layer in layers {
+                            for mip in mips.clone() {
+                                for plane in planes.clone() {
+                                    let sub = raw.calc_subresource_plane(mip, layer, plane);
                                     enc.queue_texture_subresource(raw, sub, target);
                                 }
                             }
                         }
-                        None => enc.queue_texture_transition(raw, target),
                     }
+                    None => enc.queue_texture_transition(raw, target),
                 }
             }
         });
@@ -317,14 +343,7 @@ impl CommandEncoder {
             self.active_pass.store(false, Ordering::Release);
             return RenderPass::invalid(Arc::clone(&self.enc), hub);
         };
-        if let Some(ts) = &desc.timestamp_writes {
-            if let (Some(qs), Some(idx)) = (&ts.query_set.raw, ts.beginning_of_pass_write_index) {
-                if let Err(err) = enc.write_timestamp(qs, idx) {
-                    report_dx12_error(&hub, &err);
-                }
-            }
-        }
-        let mut color_atts = Vec::with_capacity(desc.color_attachments.len());
+        let mut color_atts = Vec::with_capacity(desc.color_attachments.len().min(8));
         for slot in desc.color_attachments {
             match slot {
                 Some(att) => {
@@ -365,16 +384,23 @@ impl CommandEncoder {
             },
             None => None,
         };
-        let end_ts = desc
-            .timestamp_writes
-            .as_ref()
-            .and_then(|ts| ts.query_set.raw.clone().zip(ts.end_of_pass_write_index));
         let raw_desc = Dx12RenderPassDescriptor {
             label: desc.label,
             color_attachments: &color_atts,
             depth_stencil_attachment: ds_att,
         };
-        match enc.begin_render_pass(&raw_desc) {
+        let ts_spec = desc.timestamp_writes.as_ref().and_then(|ts| {
+            ts.query_set.raw.as_ref().map(|qs| (qs, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index))
+        });
+        let (begin_ts, end_ts) = match extract_pass_timestamps(ts_spec) {
+            Ok(v) => v,
+            Err(err) => {
+                self.active_pass.store(false, Ordering::Release);
+                report_dx12_error(&hub, &err);
+                return RenderPass::invalid(Arc::clone(&self.enc), hub);
+            }
+        };
+        match enc.begin_render_pass_with_timestamp(&raw_desc, begin_ts) {
             Ok(mut pass) => {
                 let resolves = core::mem::take(&mut pass.resolves);
                 core::mem::forget(pass);
@@ -383,8 +409,6 @@ impl CommandEncoder {
                     active_pass: Some(Arc::clone(&self.active_pass)),
                     hub,
                     active: true,
-                    layout: None,
-                    vertex_strides: Vec::new(),
                     resolves,
                     end_ts,
                     _marker: PhantomData,
@@ -416,32 +440,32 @@ impl CommandEncoder {
             self.active_pass.store(false, Ordering::Release);
             return ComputePass::invalid(Arc::clone(&self.enc), hub);
         };
-        if let Some(ts) = &desc.timestamp_writes {
-            if let (Some(qs), Some(idx)) = (&ts.query_set.raw, ts.beginning_of_pass_write_index) {
-                if let Err(err) = enc.write_timestamp(qs, idx) {
-                    report_dx12_error(&hub, &err);
-                }
+        let ts_spec = desc.timestamp_writes.as_ref().and_then(|ts| {
+            ts.query_set.raw.as_ref().map(|qs| (qs, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index))
+        });
+        let (begin_ts, end_ts) = match extract_pass_timestamps(ts_spec) {
+            Ok(v) => v,
+            Err(err) => {
+                self.active_pass.store(false, Ordering::Release);
+                report_dx12_error(&hub, &err);
+                return ComputePass::invalid(Arc::clone(&self.enc), hub);
             }
-        }
-        let end_ts = desc
-            .timestamp_writes
-            .as_ref()
-            .and_then(|ts| ts.query_set.raw.clone().zip(ts.end_of_pass_write_index));
-        match enc.begin_compute_pass(&Dx12ComputePassDescriptor { label: desc.label }) {
-            Ok(pass) => {
-                core::mem::forget(pass);
-                ComputePass {
-                    enc: Arc::clone(&self.enc),
-                    active_pass: Some(Arc::clone(&self.active_pass)),
-                    hub,
-                    active: true,
-                    layout: None,
-                    uav_resources: Vec::new(),
-                    had_dispatch: false,
-                    end_ts,
-                    _marker: PhantomData,
-                }
-            }
+        };
+        match stage_pass_begin(
+            enc,
+            |e| e.begin_compute_pass(&Dx12ComputePassDescriptor { label: desc.label }).map(core::mem::forget),
+            |e| begin_ts.map_or(Ok(()), |(qs, idx)| e.write_timestamp(qs, idx)),
+        ) {
+            Ok(()) => ComputePass {
+                enc: Arc::clone(&self.enc),
+                active_pass: Some(Arc::clone(&self.active_pass)),
+                hub,
+                active: true,
+                uav_resources: Vec::new(),
+                had_dispatch: false,
+                end_ts,
+                _marker: PhantomData,
+            },
             Err(err) => {
                 self.active_pass.store(false, Ordering::Release);
                 report_dx12_error(&hub, &err);
@@ -477,8 +501,6 @@ pub struct RenderPass<'a> {
     active_pass: Option<Arc<AtomicBool>>,
     hub: Arc<ErrorHub>,
     active: bool,
-    layout: Option<Arc<Dx12PipelineLayout>>,
-    vertex_strides: Vec<u32>,
     resolves: Vec<super::super::command::pass::ResolveEntry>,
     end_ts: Option<(Dx12QuerySet, u32)>,
     _marker: PhantomData<&'a mut CommandEncoder>,
@@ -491,8 +513,6 @@ impl RenderPass<'_> {
             active_pass: None,
             hub,
             active: false,
-            layout: None,
-            vertex_strides: Vec::new(),
             resolves: Vec::new(),
             end_ts: None,
             _marker: PhantomData,
@@ -508,8 +528,6 @@ impl RenderPass<'_> {
             active_pass: self.active_pass.take(),
             hub: Arc::clone(&self.hub),
             active,
-            layout: self.layout.take(),
-            vertex_strides: core::mem::take(&mut self.vertex_strides),
             resolves: core::mem::take(&mut self.resolves),
             end_ts: self.end_ts.take(),
             _marker: PhantomData,
@@ -522,21 +540,17 @@ impl RenderPass<'_> {
         }
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_mut() else { return };
-        let mut temp = super::super::command::Dx12RenderPass {
-            encoder: enc,
-            layout: self.layout.take(),
-            vertex_strides: core::mem::take(&mut self.vertex_strides),
-            resolves: Vec::new(),
-        };
+        let mut temp = super::super::command::Dx12RenderPass { encoder: enc, resolves: Vec::new() };
         f(&mut temp);
-        self.layout = temp.layout.take();
-        self.vertex_strides = core::mem::take(&mut temp.vertex_strides);
+        // Do not run `Dx12RenderPass::drop`; pass state persists on `enc` until `RenderPass::drop`.
         core::mem::forget(temp);
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
-        let Some(pl) = pipeline.raw() else { return };
-        self.with_raw_pass(|p| p.set_pipeline(pl));
+        match pipeline.raw() {
+            Some(pl) => self.with_raw_pass(|p| p.set_pipeline(pl)),
+            None => self.with_raw_pass(|p| p.clear_pipeline()),
+        }
     }
 
     pub fn set_bind_group<'b>(
@@ -545,13 +559,20 @@ impl RenderPass<'_> {
         bind_group: impl Into<Option<&'b BindGroup>>,
         offsets: &[DynamicOffset],
     ) {
-        let Some(bg) = bind_group.into().and_then(|b| b.raw.as_ref()) else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_bind_group(index, bg, offsets) {
-                report_dx12_error(&hub, &err);
-            }
-        });
+        match bind_group.into() {
+            None => self.with_raw_pass(|p| {
+                if let Err(err) = p.clear_bind_group(index, offsets) { report_dx12_error(&hub, &err); }
+            }),
+            Some(bg) => match &bg.raw {
+                Some(raw) => self.with_raw_pass(|p| {
+                    if let Err(err) = p.set_bind_group(index, raw, offsets) { report_dx12_error(&hub, &err); }
+                }),
+                None => self.with_raw_pass(|p| {
+                    if let Err(err) = p.poison_bind_group(index) { report_dx12_error(&hub, &err); }
+                }),
+            },
+        }
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
@@ -621,13 +642,10 @@ impl Drop for RenderPass<'_> {
         // Run MSAA resolves via `Dx12RenderPass::drop`, then emit pass-end timestamp (P1-9).
         let resolves = core::mem::take(&mut self.resolves);
         if !resolves.is_empty() {
-            let temp = super::super::command::Dx12RenderPass {
-                encoder: enc,
-                layout: None,
-                vertex_strides: Vec::new(),
-                resolves,
-            };
+            let temp = super::super::command::Dx12RenderPass { encoder: enc, resolves };
             drop(temp);
+        } else {
+            enc.graphics_state.reset();
         }
         if let Some((qs, idx)) = self.end_ts.take() {
             if let Err(err) = enc.write_timestamp(&qs, idx) {
@@ -645,7 +663,6 @@ pub struct ComputePass<'a> {
     active_pass: Option<Arc<AtomicBool>>,
     hub: Arc<ErrorHub>,
     active: bool,
-    layout: Option<Arc<Dx12PipelineLayout>>,
     uav_resources: Vec<ID3D12Resource>,
     had_dispatch: bool,
     end_ts: Option<(Dx12QuerySet, u32)>,
@@ -659,7 +676,6 @@ impl ComputePass<'_> {
             active_pass: None,
             hub,
             active: false,
-            layout: None,
             uav_resources: Vec::new(),
             had_dispatch: false,
             end_ts: None,
@@ -676,7 +692,6 @@ impl ComputePass<'_> {
             active_pass: self.active_pass.take(),
             hub: Arc::clone(&self.hub),
             active,
-            layout: self.layout.take(),
             uav_resources: core::mem::take(&mut self.uav_resources),
             had_dispatch: self.had_dispatch,
             end_ts: self.end_ts.take(),
@@ -692,20 +707,21 @@ impl ComputePass<'_> {
         let Some(enc) = guard.as_mut() else { return };
         let mut temp = super::super::command::Dx12ComputePass {
             encoder: enc,
-            layout: self.layout.take(),
             uav_resources: core::mem::take(&mut self.uav_resources),
             had_dispatch: self.had_dispatch,
         };
         f(&mut temp);
-        self.layout = temp.layout.take();
         self.uav_resources = core::mem::take(&mut temp.uav_resources);
         self.had_dispatch = temp.had_dispatch;
+        // Do not run `Dx12ComputePass::drop`; pass state persists on `enc` until `ComputePass::drop`.
         core::mem::forget(temp);
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
-        let Some(pl) = &pipeline.raw else { return };
-        self.with_raw_pass(|p| p.set_pipeline(pl));
+        match &pipeline.raw {
+            Some(pl) => self.with_raw_pass(|p| p.set_pipeline(pl)),
+            None => self.with_raw_pass(|p| p.clear_pipeline()),
+        }
     }
 
     pub fn set_bind_group<'b>(
@@ -714,13 +730,20 @@ impl ComputePass<'_> {
         bind_group: impl Into<Option<&'b BindGroup>>,
         offsets: &[DynamicOffset],
     ) {
-        let Some(bg) = bind_group.into().and_then(|b| b.raw.as_ref()) else { return };
         let hub = Arc::clone(&self.hub);
-        self.with_raw_pass(|p| {
-            if let Err(err) = p.set_bind_group(index, bg, offsets) {
-                report_dx12_error(&hub, &err);
-            }
-        });
+        match bind_group.into() {
+            None => self.with_raw_pass(|p| {
+                if let Err(err) = p.clear_bind_group(index, offsets) { report_dx12_error(&hub, &err); }
+            }),
+            Some(bg) => match &bg.raw {
+                Some(raw) => self.with_raw_pass(|p| {
+                    if let Err(err) = p.set_bind_group(index, raw, offsets) { report_dx12_error(&hub, &err); }
+                }),
+                None => self.with_raw_pass(|p| {
+                    if let Err(err) = p.poison_bind_group(index) { report_dx12_error(&hub, &err); }
+                }),
+            },
+        }
     }
 
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
@@ -751,6 +774,7 @@ impl Drop for ComputePass<'_> {
         self.active = false;
         let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_mut() else { return };
+        enc.compute_state.reset();
         if let Some((qs, idx)) = self.end_ts.take() {
             if let Err(err) = enc.write_timestamp(&qs, idx) {
                 report_dx12_error(&self.hub, &err);

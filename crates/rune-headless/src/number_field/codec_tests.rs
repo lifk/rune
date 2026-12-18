@@ -10,14 +10,14 @@ use super::{
     Uint64Codec, apply_codec_input_change, commit_codec, step_codec_by, step_codec_scrub,
 };
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -533,7 +533,7 @@ fn runtime_codec_typing_escape_stepping_scrub_precedence_and_a11y() {
     assert_eq!(big_node["value"], "9007199254740993");
     assert_eq!(
         big_node["range"],
-        serde_json::json!([
+        rune::rune_json::json!([
             9_007_199_254_740_993_i64 as f64,
             9_007_199_254_740_992_i64 as f64,
             9_007_199_254_740_995_i64 as f64,
@@ -547,7 +547,7 @@ fn runtime_codec_typing_escape_stepping_scrub_precedence_and_a11y() {
     // Fraction node carries exact "3/8" alongside [0.375, 0.0, 2.0, 0.125] numeric projection.
     let frac_node = find_a11y(&tree, "frac-in").expect("frac-in a11y");
     assert_eq!(frac_node["value"], "3/8");
-    assert_eq!(frac_node["range"], serde_json::json!([0.375, 0.0, 2.0, 0.125]));
+    assert_eq!(frac_node["range"], rune::rune_json::json!([0.375, 0.0, 2.0, 0.125]));
 
     // Unprojected codec omits `range` while preserving exact text and !is_empty().
     assert!(!rt.state.unproj.is_empty());
@@ -815,4 +815,37 @@ fn fixed_decimal_codec_supports_locale_decimal_separator_and_f64_projections() {
     assert_eq!(arabic.format_scaled(125), "1\u{066B}25");
     assert_eq!(arabic.parse_scaled("1\u{066B}25"), Some(125));
     assert_eq!(arabic.to_f64("1\u{066B}25"), Some(1.25));
+}
+
+#[test]
+fn codec_scrub_active_ignores_non_finite_moves_without_poisoning_last_x() {
+    let codec = Int64Codec::new().range(0..=10);
+    let mut scrub = CodecScrubState::Idle;
+    let make_ctx = || CodecScrubContext {
+        codec: &codec,
+        rate: DEFAULT_SCRUB_RATE,
+        committed_text: Some("5"),
+        current_value: Some(5.0),
+        current_text: "5",
+    };
+    assert!(step_codec_scrub(&mut scrub, ScrubEvent::Down { point: [20.0, 10.0] }, make_ctx()).is_empty());
+    let started: Vec<_> = step_codec_scrub(
+        &mut scrub,
+        ScrubEvent::Move { point: [28.0, 10.0], shift: false, alt: false },
+        make_ctx(),
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(started, vec![CodecScrubEffect::Began(Some("5".into())), CodecScrubEffect::Changed(Some("7".into()))]);
+    for bad_x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(step_codec_scrub(&mut scrub, ScrubEvent::Move { point: [bad_x, 10.0], shift: false, alt: false }, make_ctx()).is_empty());
+    }
+    let next: Vec<_> = step_codec_scrub(
+        &mut scrub,
+        ScrubEvent::Move { point: [32.0, 10.0], shift: false, alt: false },
+        make_ctx(),
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(next, vec![CodecScrubEffect::Changed(Some("8".into()))]);
 }

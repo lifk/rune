@@ -62,7 +62,7 @@ pub(crate) fn validate_body(label: &str, body: &str) -> Result<(), IconPackError
 }
 
 /// Zero-DOM streaming RFC 8259 JSON scanner that deserializes icon packs directly into compact
-/// validated structs without allocating an intermediate `serde_json::Value` tree.
+/// validated structs without allocating an intermediate `rune_json::Value` tree.
 pub(crate) struct JsonScanner<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -365,7 +365,7 @@ impl<'a> JsonScanner<'a> {
     }
 
     /// Streams a `{"view": <number>, "body": "<svg>"}` object directly, validating `view` and
-    /// `body` without building any intermediate `serde_json::Value` map.
+    /// `body` without building any intermediate `rune_json::Value` object.
     pub(crate) fn parse_icon_spec(&mut self, label: &str) -> Result<(f32, Cow<'a, str>), IconPackError> {
         let mut view: Option<f32> = None;
         let mut body: Option<Cow<'a, str>> = None;
@@ -588,7 +588,7 @@ fn is_shape_tag(tag: &str) -> bool {
     matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "use")
 }
 
-/// Validates SVG 2 path data grammar matching `rune_core::shape::parse_svg_path`.
+/// Validates SVG 2 path data grammar matching `rune_shape::parse_svg_path`.
 fn validate_svg_path(d: &str) -> bool {
     let mut p = PathLexer { s: d.as_bytes(), raw: d, i: 0 };
     let mut cmd = 0u8;

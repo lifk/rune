@@ -47,9 +47,11 @@ pub const REDUCED_FADE: Curve = Curve::Tween { duration: REDUCED_FADE_DURATION, 
 
 impl PropClass {
     /// Settle thresholds, set below the 1/64 px snap quantum so the final snap is invisible
-    /// (research 06 §2.3). `pixel_scale` is device pixels per point.
+    /// (research 06 §2.3). `pixel_scale` is device pixels per point (clamped to `[1.0, 1e6]`,
+    /// with `NaN` treated as `1.0`).
     pub fn eps(self, pixel_scale: f32) -> Eps {
-        let px = 1.0 / (128.0 * pixel_scale.max(1.0));
+        let scale = if pixel_scale.is_nan() { 1.0 } else { pixel_scale.clamp(1.0, 1e6) };
+        let px = 1.0 / (128.0 * scale);
         let pos = match self {
             PropClass::Spatial | PropClass::Shape | PropClass::Gesture | PropClass::Blur => px,
             PropClass::Scale | PropClass::Rotation | PropClass::Presence => 1e-5,
@@ -64,7 +66,7 @@ impl PropClass {
     /// colour and presence take a short fade (capped at `REDUCED_FADE`, never lengthened); the
     /// user's own gestures are untouched.
     pub fn reduce(self, curve: Curve) -> Curve {
-        if curve.is_instant() {
+        if is_reduced_instant(curve) {
             return Curve::Instant;
         }
         if matches!(curve, Curve::Decay(_)) {
@@ -96,7 +98,7 @@ impl PropClass {
     /// to [`Self::reduce`] (spatial, scale, rotation, shape, and blur still snap to
     /// [`Curve::Instant`]).
     pub fn reduce_preserving_easing(self, curve: Curve) -> Curve {
-        if curve.is_instant() {
+        if is_reduced_instant(curve) {
             return Curve::Instant;
         }
         match (self, curve) {
@@ -107,6 +109,16 @@ impl PropClass {
             }
             _ => self.reduce(curve),
         }
+    }
+}
+
+/// Whether `curve` stays instant under Reduce Motion. Positive-infinity tween and Hermite
+/// durations stay non-instant here so [`PropClass::reduce`] caps them at [`REDUCED_FADE`].
+#[inline]
+fn is_reduced_instant(curve: Curve) -> bool {
+    match curve {
+        Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } if duration == f32::INFINITY => false,
+        _ => curve.is_instant(),
     }
 }
 

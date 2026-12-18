@@ -8,6 +8,7 @@ use super::{
     backdrop_color_matrix, backdrop_env_enabled, backdrop_filter_plan, backdrop_mask_digest,
     build_fade_mask_pixels, compute_backdrop_mask, slots_match_draws, visual_effect_config,
 };
+use crate::system_material::MaterialModeExt as _;
 use crate::{Cx, El, Env, Runtime, el};
 use rune_motion::NodeId;
 
@@ -227,17 +228,17 @@ fn bounded_mask_cache_enforces_entry_and_byte_caps_with_fifo_eviction() {
 
 #[test]
 fn slots_match_draws_tracks_ve_config_and_fade_and_ignores_them_on_glass() {
-    let base_draw = MaterialDraw {
-        id: NodeId(11),
-        material: SystemMaterial::Popover,
-        rect: [20.0, 40.0, 200.0, 100.0],
-        radius: 24.0,
-        continuous: true,
-        opacity: 1.0,
-        params: MaterialParams::new()
+    let base_draw = MaterialDraw::new(
+        NodeId(11),
+        SystemMaterial::Popover,
+        [20.0, 40.0, 200.0, 100.0],
+        24.0,
+        true,
+        1.0,
+        MaterialParams::new()
             .macos_material(MacVisualEffectMaterial::HudWindow)
             .fade_x(1.0, 0.0),
-    };
+    );
     let slot = MaterialSlotState {
         material: SystemMaterial::Popover,
         owner: Some(NodeId(11)),
@@ -252,16 +253,14 @@ fn slots_match_draws_tracks_ve_config_and_fade_and_ignores_them_on_glass() {
     assert!(slots_match_draws(&[slot], &[base_draw], 2.0, resolve_synced));
 
     // Changing macos_material invalidates static settle match.
-    let diff_mat = MaterialDraw {
-        params: base_draw.params.macos_material(MacVisualEffectMaterial::FullScreenUi),
-        ..base_draw
-    };
+    let mut diff_mat = base_draw;
+    diff_mat.params = base_draw.params.macos_material(MacVisualEffectMaterial::FullScreenUi);
     assert!(!slots_match_draws(&[slot], &[diff_mat], 2.0, resolve_synced));
 
     // Changing or clearing fade invalidates static settle match.
-    let diff_fade = MaterialDraw { params: base_draw.params.fade_x(0.5, 0.0), ..base_draw };
+    let diff_fade = { let mut d = base_draw; d.params = base_draw.params.fade_x(0.5, 0.0); d };
     assert!(!slots_match_draws(&[slot], &[diff_fade], 2.0, resolve_synced));
-    let cleared_fade = MaterialDraw { params: base_draw.params.fade_x(1.0, 1.0), ..base_draw };
+    let cleared_fade = { let mut d = base_draw; d.params = base_draw.params.fade_x(1.0, 1.0); d };
     assert!(!slots_match_draws(&[slot], &[cleared_fade], 2.0, resolve_synced));
 
     // On resolved Glass (NSGlassEffectView), macos_material and fade are ignored so slots stay matched.
@@ -275,20 +274,18 @@ fn slots_match_draws_tracks_ve_config_and_fade_and_ignores_them_on_glass() {
         backdrop: None,
         backdrop_cutout_digest: 0,
     };
-    let glass_draw = MaterialDraw {
-        material: SystemMaterial::Glass,
-        params: MaterialParams::new()
-            .macos_material(MacVisualEffectMaterial::HudWindow)
-            .fade_x(1.0, 0.0)
-            .fade_y(0.5, 0.5),
-        ..base_draw
-    };
+    let mut glass_draw = base_draw;
+    glass_draw.material = SystemMaterial::Glass;
+    glass_draw.params = MaterialParams::new()
+        .macos_material(MacVisualEffectMaterial::HudWindow)
+        .fade_x(1.0, 0.0)
+        .fade_y(0.5, 0.5);
     assert!(slots_match_draws(&[glass_slot], &[glass_draw], 2.0, resolve_synced));
 
     // In Legacy mode, Glass resolves to Popover so ve_config and fade ARE tracked.
     let resolve_legacy = |m, _| Mode::Legacy.resolve_with(m, true, true);
-    assert!(slots_match_draws(&[slot], &[MaterialDraw { material: SystemMaterial::Glass, ..base_draw }], 2.0, resolve_legacy));
-    assert!(!slots_match_draws(&[slot], &[MaterialDraw { material: SystemMaterial::Glass, ..diff_mat }], 2.0, resolve_legacy));
+    assert!(slots_match_draws(&[slot], &[{ let mut d = base_draw; d.material = SystemMaterial::Glass; d }], 2.0, resolve_legacy));
+    assert!(!slots_match_draws(&[slot], &[{ let mut d = diff_mat; d.material = SystemMaterial::Glass; d }], 2.0, resolve_legacy));
 }
 
 #[test]
@@ -563,15 +560,15 @@ fn backdrop_union_overlap_masks_and_slot_param_resync_detection() {
     // slots_match_draws detects every Backdrop param knob change AND overlap/order changes.
     let base_params = MaterialParams::new()
         .blur(20.0).saturation(1.4).brightness(0.9).lift(0.05).highlights(0.9).shadows(0.1);
-    let base_draw = MaterialDraw {
-        id: NodeId(30),
-        material: SystemMaterial::Backdrop,
-        rect: [20.0, 40.0, 400.0, 200.0],
-        radius: 24.0,
-        continuous: true,
-        opacity: 1.0,
-        params: base_params,
-    };
+    let base_draw = MaterialDraw::new(
+        NodeId(30),
+        SystemMaterial::Backdrop,
+        [20.0, 40.0, 400.0, 200.0],
+        24.0,
+        true,
+        1.0,
+        base_params,
+    );
     let slot = MaterialSlotState {
         material: SystemMaterial::Backdrop,
         owner: Some(NodeId(30)),
@@ -588,18 +585,18 @@ fn backdrop_union_overlap_masks_and_slot_param_resync_detection() {
         base_params.blur(12.0), base_params.saturation(0.8), base_params.brightness(1.1),
         base_params.lift(-0.05), base_params.highlights(0.75), base_params.shadows(0.25),
     ] {
-        assert!(!slots_match_draws(&[slot], &[MaterialDraw { params: tweaked, ..base_draw }], 2.0, resolve_on));
+        assert!(!slots_match_draws(&[slot], &[{ let mut d = base_draw; d.params = tweaked; d }], 2.0, resolve_on));
     }
 
-    let upper_draw = MaterialDraw {
-        id: NodeId(31),
-        material: SystemMaterial::Backdrop,
-        rect: [100.0, 90.0, 160.0, 80.0],
-        radius: 16.0,
-        continuous: false,
-        opacity: 1.0,
-        params: MaterialParams::new(),
-    };
+    let upper_draw = MaterialDraw::new(
+        NodeId(31),
+        SystemMaterial::Backdrop,
+        [100.0, 90.0, 160.0, 80.0],
+        16.0,
+        false,
+        1.0,
+        MaterialParams::new(),
+    );
     let upper_slot = MaterialSlotState {
         material: SystemMaterial::Backdrop,
         owner: Some(NodeId(31)),
@@ -625,15 +622,16 @@ fn backdrop_union_overlap_masks_and_slot_param_resync_detection() {
 mod macos_live {
     use super::*;
     use crate::system_material::CONTENT_LAYER_Z_POSITION;
+    #[cfg(not(feature = "macos-backdrop"))]
+    use crate::system_material::macos::MacosMaterialModeExt as _;
     use crate::system_material::macos::{MaskCache, Materials};
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_app_kit::{NSImageResizingMode, NSVisualEffectMaterial};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use rune_objc::app_kit::{NSImageResizingMode, NSVisualEffectMaterial};
+    #[cfg(feature = "macos-backdrop")]
+    use rune_objc::{BOOL, from_objc_bool};
+    use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, NO, Retained, YES, lookup_class, msg_send};
 
     fn make_offwindow_view_and_layer() -> (Retained<AnyObject>, Retained<AnyObject>) {
-        let ns_view = AnyClass::get(c"NSView").expect("AppKit NSView");
+        let ns_view = lookup_class(c"NSView").expect("AppKit NSView");
         // SAFETY: creates an off-window NSView in memory without creating an NSWindow.
         let view: Retained<AnyObject> = unsafe {
             let alloc: *mut AnyObject = msg_send![ns_view, alloc];
@@ -644,34 +642,27 @@ mod macos_live {
                     size: CGSize { width: 240.0, height: 140.0 },
                 }
             ];
-            let view = Retained::from_raw(raw).expect("NSView init");
-            let _: () = msg_send![&*view, setWantsLayer: true];
+            let view = Retained::from_retained(raw).expect("NSView init");
+            let (): () = msg_send![&view, setWantsLayer: YES];
             view
         };
-        let ca_layer = AnyClass::get(c"CALayer").expect("QuartzCore CALayer");
+        let ca_layer = lookup_class(c"CALayer").expect("QuartzCore CALayer");
         // SAFETY: creates a plain CALayer and attaches it to `view`'s backing layer.
         let cpu_layer: Retained<AnyObject> = unsafe {
-            let layer: Retained<AnyObject> = msg_send![ca_layer, new];
-            let root: *mut AnyObject = msg_send![&*view, layer];
+            let raw: *mut AnyObject = msg_send![ca_layer, new];
+            let layer = Retained::from_retained(raw).expect("CALayer new");
+            let root: *mut AnyObject = msg_send![&view, layer];
             let root = root.as_ref().expect("content view layer");
-            let _: () = msg_send![&*layer, setOpaque: Bool::NO];
-            let _: () = msg_send![&*layer, setZPosition: CONTENT_LAYER_Z_POSITION];
-            let _: () = msg_send![root, addSublayer: &*layer];
+            let (): () = msg_send![&layer, setOpaque: NO];
+            let (): () = msg_send![&layer, setZPosition: CONTENT_LAYER_Z_POSITION];
+            let (): () = msg_send![root, addSublayer: layer.as_ptr()];
             layer
         };
         (view, cpu_layer)
     }
 
     fn draw(material: SystemMaterial, params: MaterialParams) -> MaterialDraw {
-        MaterialDraw {
-            id: NodeId(42),
-            material,
-            rect: [20.0, 20.0, 200.0, 100.0],
-            radius: 24.0,
-            continuous: true,
-            opacity: 1.0,
-            params,
-        }
+        MaterialDraw::new(NodeId(42), material, [20.0, 20.0, 200.0, 100.0], 24.0, true, 1.0, params)
     }
 
     #[test]
@@ -703,16 +694,16 @@ mod macos_live {
         let ix2 = cache.get(kx).expect("cached x mask image");
         assert!(cache.has_color_space());
         assert!(std::ptr::eq(&*ix1, &*ix2), "repeat key returns cached NSImage");
-        assert_eq!(ix1.resizingMode(), NSImageResizingMode(0));
-        assert!(ix1.capInsets().left > 0.0 && ix1.capInsets().top == 0.0);
+        assert_eq!(ix1.resizing_mode(), NSImageResizingMode(0));
+        assert!(ix1.cap_insets().left > 0.0 && ix1.cap_insets().top == 0.0);
 
         let iy = cache.get(ky).expect("y mask image");
-        assert_eq!(iy.resizingMode(), NSImageResizingMode(0));
-        assert!(iy.capInsets().top > 0.0 && iy.capInsets().left == 0.0);
+        assert_eq!(iy.resizing_mode(), NSImageResizingMode(0));
+        assert!(iy.cap_insets().top > 0.0 && iy.cap_insets().left == 0.0);
 
         let i2d = cache.get(k2d).expect("2d mask image");
-        assert_eq!(i2d.resizingMode(), NSImageResizingMode(0));
-        assert!(i2d.capInsets().left > 0.0);
+        assert_eq!(i2d.resizing_mode(), NSImageResizingMode(0));
+        assert!(i2d.cap_insets().left > 0.0);
         assert_eq!(cache.len(), 3);
         assert_eq!(cache.total_bytes(), 4096 + 4096 + 65536);
 
@@ -731,7 +722,7 @@ mod macos_live {
     }
 
     fn macos_visual_effect_updates_material_and_mask_in_place_preserving_corners_body(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Legacy);
@@ -834,7 +825,7 @@ mod macos_live {
     }
 
     fn macos_glass_slot_ignores_visual_effect_material_and_fade_safely_body(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
@@ -878,7 +869,7 @@ mod macos_live {
         crate::testing::on_main();
     }
 
-    fn macos_backdrop_material_live_and_fallback_body(_mtm: objc2::MainThreadMarker) {
+    fn macos_backdrop_material_live_and_fallback_body(_mtm: crate::testing::MainThreadMarker) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
         assert!(materials.update_cpu_for_view(true, true, &view, &layer));
@@ -904,24 +895,14 @@ mod macos_live {
                 .lift(0.05)
                 .highlights(0.85)
                 .shadows(0.10);
-            let lower = MaterialDraw {
-                id: NodeId(70),
-                material: SystemMaterial::Backdrop,
-                rect: [20.0, 20.0, 200.0, 100.0],
-                radius: 20.0,
-                continuous: true,
-                opacity: 1.0,
-                params: lower_params,
-            };
-            let upper = MaterialDraw {
-                id: NodeId(71),
-                material: SystemMaterial::Backdrop,
-                rect: [60.0, 40.0, 100.0, 60.0],
-                radius: 16.0,
-                continuous: false,
-                opacity: 1.0,
-                params: MaterialParams::new().blur(12.0),
-            };
+            let lower = MaterialDraw::new(
+                NodeId(70), SystemMaterial::Backdrop, [20.0, 20.0, 200.0, 100.0], 20.0, true, 1.0,
+                lower_params,
+            );
+            let upper = MaterialDraw::new(
+                NodeId(71), SystemMaterial::Backdrop, [60.0, 40.0, 100.0, 60.0], 16.0, false, 1.0,
+                MaterialParams::new().blur(12.0),
+            );
             materials.present(&[lower, upper], 2.0, || ());
             if materials.slot_material(0) == Some(SystemMaterial::Backdrop) {
                 assert_eq!(materials.slot_material(1), Some(SystemMaterial::Backdrop));
@@ -934,9 +915,10 @@ mod macos_live {
                     let l0 = l0.as_ref().expect("lower CABackdropLayer");
                     let l1: *mut AnyObject = msg_send![v1, layer];
                     let l1 = l1.as_ref().expect("upper CABackdropLayer");
-                    let backdrop_cls = AnyClass::get(c"CABackdropLayer").expect("CABackdropLayer");
-                    let is_backdrop: Bool = msg_send![l0, isKindOfClass: backdrop_cls];
-                    assert!(is_backdrop.as_bool(), "Backdrop slot must host CABackdropLayer");
+                    let backdrop_cls = lookup_class(c"CABackdropLayer").expect("CABackdropLayer");
+                    let is_backdrop: BOOL =
+                        msg_send![l0, isKindOfClass: std::ptr::from_ref(backdrop_cls)];
+                    assert!(from_objc_bool(is_backdrop), "Backdrop slot must host CABackdropLayer");
                     let filters: *mut AnyObject = msg_send![l0, filters];
                     let filter_count: usize =
                         msg_send![filters.as_ref().expect("CAFilter array"), count];
@@ -948,13 +930,13 @@ mod macos_live {
                 }
 
                 // Param-only mutation invalidates static match and updates filters in place.
-                let lower_retuned = MaterialDraw { params: lower_params.blur(8.0), ..lower };
+                let lower_retuned = { let mut d = lower; d.params = lower_params.blur(8.0); d };
                 assert!(!materials.matches_for_test(&[lower_retuned, upper], 2.0));
                 materials.present(&[lower_retuned, upper], 2.0, || ());
                 assert_eq!(materials.slot_view(0).unwrap() as *const AnyObject as usize, v0_ptr);
 
                 // Moving upper backdrop away clears the lower backdrop's cutout mask.
-                let upper_disjoint = MaterialDraw { rect: [260.0, 40.0, 100.0, 60.0], ..upper };
+                let upper_disjoint = { let mut d = upper; d.rect = [260.0, 40.0, 100.0, 60.0]; d };
                 assert!(!materials.matches_for_test(&[lower_retuned, upper_disjoint], 2.0));
                 materials.present(&[lower_retuned, upper_disjoint], 2.0, || ());
                 let v0_after = materials.slot_view(0).expect("lower backdrop view");

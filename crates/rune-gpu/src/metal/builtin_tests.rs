@@ -37,7 +37,7 @@ fn core_and_effects_metallibs_are_valid_and_macos_core_stays_lean() {
         core_macos.len(),
         100 * 1024,
     );
-    // iOS keeps uber (classic + windfoil) alongside the 7 flat-frame core shaders, while still
+    // iOS keeps uber (classic + windfoil) alongside the 8 flat-frame core shaders, while still
     // excluding effects, rune-fx, rune-light, and rune-media.
     assert!(
         core_ios.len() < 220 * 1024 && core_ios_sim.len() < 220 * 1024,
@@ -66,13 +66,13 @@ fn core_and_effects_tables_are_sorted_unique_and_strictly_disjoint() {
 
     assert_eq!(
         macos_sources.len(),
-        7,
-        "expected 7 flat-frame core macOS shaders (no effects/fx/light/media/uber)"
+        8,
+        "expected 8 flat-frame core macOS shaders (no effects/fx/light/media/uber)"
     );
     assert_eq!(
         ios_sources.len(),
-        9,
-        "expected 9 core iOS shaders (7 flat-frame core + 2 uber)"
+        10,
+        "expected 10 core iOS shaders (8 flat-frame core + 2 uber)"
     );
     assert_eq!(
         effects_sources.len(),
@@ -170,6 +170,22 @@ fn core_lookup_excludes_effects_and_register_effects_metallib_resolves_lazily() 
         builtin::core_lookup_key(core_key).expect("core key must resolve in core table");
     assert_eq!(core_slot, 0);
     assert!(std::ptr::eq(core_bytes, builtin::library_bytes()));
+    assert!(std::ptr::eq(
+        builtin::library_bytes(),
+        builtin::library_bytes()
+    ));
+    assert!(std::ptr::eq(
+        builtin::effects_library_bytes(),
+        builtin::effects_library_bytes(),
+    ));
+    assert!(std::ptr::eq(
+        builtin::effects_source_hashes(),
+        builtin::effects_source_hashes(),
+    ));
+    assert!(std::ptr::eq(
+        builtin::effects_functions(),
+        builtin::effects_functions(),
+    ));
     assert_eq!(core_entry.0, core_key);
     assert!(
         builtin::core_lookup_key(effects_key).is_none(),
@@ -191,6 +207,15 @@ fn core_lookup_excludes_effects_and_register_effects_metallib_resolves_lazily() 
         1,
         "register_effects_metallib must register effects_table exactly once"
     );
+    assert_eq!(
+        builtin::registered_occurrences(
+            builtin::effects_library_bytes(),
+            builtin::effects_source_hashes(),
+            builtin::effects_functions(),
+        ),
+        1,
+        "register_effects_metallib must register canonical static effects slices"
+    );
 
     assert!(
         builtin::known(&mipmap_hash),
@@ -204,6 +229,7 @@ fn core_lookup_excludes_effects_and_register_effects_metallib_resolves_lazily() 
     );
     assert_eq!(slot, slot_first);
     assert!(std::ptr::eq(bytes, bytes_first));
+    assert!(std::ptr::eq(bytes, builtin::effects_library_bytes()));
     assert_eq!(entry.0, entry_first.0);
     assert_eq!(bytes.len(), builtin::effects_library_bytes().len());
     assert!(bytes.starts_with(b"MTLB"));
@@ -259,4 +285,39 @@ fn register_builtin_library_is_idempotent_and_resolves_registered_entries() {
     );
     assert!(std::ptr::eq(bytes, DUMMY_METALLIB));
     assert_eq!(entry.1, "m0000::fs_dummy");
+}
+
+#[test]
+fn transparent_clear_shader_hits_precompiled_metallib_key() {
+    use super::shader::{EntryPointResources, Ir, Point, ShaderStage};
+    // Exact WGSL from crates/rune-render-core/src/damaged/retained/blit.rs (CLEAR_WGSL)
+    // and ShaderRuntimeChecks::checked() must produce keys present in MACOS_FUNCTIONS.
+    let checks_dbg = format!("{:?}", crate::types::ShaderRuntimeChecks::checked());
+    assert!(
+        checks_dbg.contains("ray_query_initialization_tracking: true")
+            && checks_dbg.contains("task_shader_dispatch_tracking: true")
+            && checks_dbg.contains("mesh_shader_primitive_indices_clamp: true"),
+        "ShaderRuntimeChecks Debug format drifted and would invalidate precompiled .metallib keys: {checks_dbg}"
+    );
+    let clear_wgsl = r#"
+@vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4(points[index], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+"#;
+    let hash = source_hash(clear_wgsl);
+    assert!(
+        builtin::known(&hash),
+        "clear.wgsl hash {} must be in builtin MACOS_SOURCES",
+        hash.to_hex()
+    );
+    let ir = Ir::for_key_test(clear_wgsl, crate::types::ShaderRuntimeChecks::checked());
+    let empty = EntryPointResources::default();
+    let vs_key = builtin::key(&ir, &Point { kind: ShaderStage::Vertex, entry: Some("vs"), constants: &[] }, &empty, false);
+    let fs_key = builtin::key(&ir, &Point { kind: ShaderStage::Fragment, entry: Some("fs"), constants: &[] }, &empty, false);
+    assert!(builtin::has_function_key(&vs_key), "missing precompiled clear vs key {vs_key}");
+    assert!(builtin::has_function_key(&fs_key), "missing precompiled clear fs key {fs_key}");
 }

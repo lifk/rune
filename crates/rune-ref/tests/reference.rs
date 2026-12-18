@@ -1,4 +1,3 @@
-use proptest::prelude::*;
 use rune_ref::{Frame, NO_CLIP, Scene, generate};
 
 fn render(s: &Scene) -> Frame {
@@ -8,12 +7,22 @@ fn render(s: &Scene) -> Frame {
     f
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 128,
-        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct("tests/reference.proptest-regressions"))),
-        ..ProptestConfig::default() })]
-    #[test]
-    fn metamorphic(records in prop::collection::vec(any::<[u8;32]>(), 0..8)) {
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[test]
+fn metamorphic() {
+    for seed in 0u64..128 {
+        let mut state = seed ^ 0x7265_665f_6d65_7461;
+        let len = next_u64(&mut state) as usize % 8;
+        let records: Vec<[u8; 32]> = (0..len)
+            .map(|_| std::array::from_fn(|_| next_u64(&mut state) as u8))
+            .collect();
         let scene = generate::scene(&records);
         let original = render(&scene);
         let mut shifted = scene.clone();
@@ -23,7 +32,7 @@ proptest! {
         for y in 0..scene.height as usize {
             let a = &original.rgba[y * scene.width as usize * 4..(y+1) * scene.width as usize * 4];
             let start = ((y + 6) * shifted.width as usize + 4) * 4;
-            prop_assert_eq!(a, &actual.rgba[start..start+a.len()]);
+            assert_eq!(a, &actual.rgba[start..start+a.len()], "seed {seed}");
         }
         // Transparent primitives preserve both bytes and provenance.
         let mut transparent = scene.clone();
@@ -33,15 +42,15 @@ proptest! {
             transparent.primitives.push(p);
         }
         let actual = render(&transparent);
-        prop_assert_eq!(&original.rgba, &actual.rgba);
-        prop_assert_eq!(&original.owners, &actual.owners);
+        assert_eq!(&original.rgba, &actual.rgba, "seed {seed}");
+        assert_eq!(&original.owners, &actual.owners, "seed {seed}");
 
         // Full viewport clip equals no clip at all pixel centers, including edges.
         let mut full = scene.clone();
         for p in &mut full.primitives { p.clip = NO_CLIP; p.fade = [0.0;4]; }
         let unclipped = render(&full);
         for p in &mut full.primitives { p.clip = [0.0,0.0,64.0,64.0]; }
-        prop_assert_eq!(unclipped.rgba, render(&full).rgba);
+        assert_eq!(unclipped.rgba, render(&full).rgba, "seed {seed}");
 
         // Two independently generated groups separated by hard clips cannot interact.
         let mut disjoint = scene.clone();
@@ -54,7 +63,7 @@ proptest! {
         }
         let a = render(&disjoint);
         disjoint.primitives.rotate_left(left_count);
-        prop_assert_eq!(a.rgba, render(&disjoint).rgba);
+        assert_eq!(a.rgba, render(&disjoint).rgba, "seed {seed}");
     }
 }
 
@@ -76,8 +85,23 @@ fn provenance_and_diff_name_the_source() {
 
 #[test]
 fn canonical_hashes() {
-    let expected: Vec<(u64, String)> =
-        serde_json::from_str(include_str!("../goldens.json")).unwrap();
+    let doc = rune_json::parse(include_str!("../goldens.json")).unwrap();
+    let expected: Vec<(u64, String)> = doc
+        .root()
+        .iter_array()
+        .expect("goldens.json must be an array")
+        .map(|entry| {
+            let mut pair = entry.iter_array().expect("golden entry must be an array");
+            let seed = pair.next().and_then(|n| n.as_u64()).expect("golden seed");
+            let hash = pair
+                .next()
+                .and_then(|n| n.as_str())
+                .expect("golden hash")
+                .to_owned();
+            assert!(pair.next().is_none(), "unexpected trailing golden field");
+            (seed, hash)
+        })
+        .collect();
     assert!(!expected.is_empty(), "canonical hashes must be recorded");
     for (seed, hash) in expected {
         assert_eq!(
@@ -718,4 +742,137 @@ fn rendering_without_provenance_matches_hash_and_leaves_owners_none() {
     let owner = with.blame(&scene, 18, 12).unwrap();
     assert_eq!(owner.node, 9);
     assert_eq!(owner.source, "turned-child");
+}
+
+#[test]
+fn transformed_layer_and_glyph_bilinear_sampling_do_not_overflow_i32() {
+    for scale_x in [1e-10_f32, -1e-10_f32] {
+        let mut scene = generate::scene(&[]);
+        scene.width = 16;
+        scene.height = 16;
+        scene.clear = [0.0, 0.0, 0.0, 1.0];
+        let mut open = layer(8.0, 0.0);
+        open.rect = [0.0; 4];
+        open.params[3] = 3.0; // affine
+        open.border = [scale_x, 0.0, 0.0, 1.0];
+        let mut child = plain_prim(0.0);
+        child.rect = [0.0, 0.0, 4.0, 4.0];
+        child.fill = [1.0, 0.0, 0.0, 1.0];
+        scene.primitives = vec![open, child, layer(9.0, 0.0)];
+
+        let frame = render(&scene);
+        assert!(
+            frame.rgba.chunks_exact(4).all(|px| px == [0, 0, 0, 255]),
+            "scale_x={scale_x} sampled outside layer bounds"
+        );
+        assert!(
+            frame.owners.as_ref().unwrap().iter().all(Option::is_none),
+            "scale_x={scale_x} recorded an out-of-bounds owner"
+        );
+    }
+
+    for uv in [[3e9_f32, 3e9, 4.0, 4.0], [3e9, 3e9, 0.0, 0.0]] {
+        let mut scene = generate::scene(&[]);
+        scene.width = 8;
+        scene.height = 8;
+        scene.clear = [0.0, 0.0, 0.0, 1.0];
+        let mut glyph = plain_prim(2.0);
+        glyph.rect = [0.0, 0.0, 4.0, 4.0];
+        glyph.fill = [1.0, 1.0, 1.0, 1.0];
+        glyph.params = [0.0, 2.0, 0.0, 1.0];
+        glyph.uv = uv;
+        scene.primitives = vec![glyph];
+
+        let mut frame = Frame::new(8, 8, true);
+        frame.render(&scene);
+        assert!(frame.rgba.chunks_exact(4).all(|px| px == [0, 0, 0, 255]));
+        assert!(frame.owners.as_ref().unwrap().iter().all(Option::is_none));
+    }
+}
+
+#[test]
+fn free_layer_target_dimensions_are_bounded_in_validate_and_render() {
+    let affine_scene = |w: f32, h: f32, alpha: f32, clip: [f32; 4]| {
+        let mut scene = generate::scene(&[]);
+        scene.width = 64;
+        scene.height = 64;
+        scene.clear = [0.0, 0.0, 0.0, 1.0];
+        let mut open = layer(8.0, 0.0);
+        open.rect = [0.0, 0.0, w, h];
+        open.fill = [0.0, 0.0, 0.0, alpha];
+        open.params[3] = 3.0; // affine
+        open.border = [1e-4, 0.0, 0.0, 1e-4];
+        open.clip = clip;
+        scene.primitives = vec![open, layer(9.0, 0.0)];
+        scene
+    };
+
+    assert!(affine_scene(8192.0, 8192.0, 1.0, NO_CLIP).validate().is_ok());
+    assert!(affine_scene(8193.0, 16.0, 1.0, NO_CLIP).validate().is_err());
+    assert!(affine_scene(16.0, 8193.0, 1.0, NO_CLIP).validate().is_err());
+
+    // Invisible layers (zero alpha or empty clip) and inline scissor layers stay accepted.
+    assert!(affine_scene(10_000.0, 10_000.0, 0.0, NO_CLIP).validate().is_ok());
+    assert!(affine_scene(10_000.0, 10_000.0, 1.0, [0.0; 4]).validate().is_ok());
+
+    let mut inline = generate::scene(&[]);
+    let mut inline_open = layer(8.0, 0.0);
+    inline_open.rect = [0.0, 0.0, 10_000.0, 10_000.0];
+    inline.primitives = vec![inline_open, layer(9.0, 0.0)];
+    assert!(inline.validate().is_ok());
+
+    // 65536 * 65536 wraps u32 to 0; validate rejects it and direct render skips it safely.
+    let wrapping = affine_scene(65_536.0, 65_536.0, 1.0, NO_CLIP);
+    assert!(wrapping.validate().is_err());
+    let mut frame = Frame::new(64, 64, true);
+    frame.render(&wrapping);
+    assert!(frame.rgba.chunks_exact(4).all(|px| px == [0, 0, 0, 255]));
+    assert!(frame.owners.as_ref().unwrap().iter().all(Option::is_none));
+}
+
+#[test]
+fn empty_scissor_inline_layer_skips_oversized_affine_child_in_validate() {
+    let oversized_affine = || {
+        let mut open = layer(8.0, 0.0);
+        open.rect = [0.0, 0.0, 10_000.0, 10_000.0];
+        open.params[3] = 3.0; // affine
+        open.border = [1e-4, 0.0, 0.0, 1e-4];
+        vec![open, layer(9.0, 0.0)]
+    };
+    let wrap_inline = |clip: [f32; 4], inner: Vec<rune_ref::Primitive>| {
+        let mut open = layer(8.0, 0.0);
+        open.clip = clip;
+        let mut out = vec![open];
+        out.extend(inner);
+        out.push(layer(9.0, 0.0));
+        out
+    };
+    let make_scene = |primitives| {
+        let mut scene = generate::scene(&[]);
+        scene.width = 64;
+        scene.height = 64;
+        scene.clear = [0.0, 0.0, 0.0, 1.0];
+        scene.primitives = primitives;
+        scene
+    };
+
+    // Off-viewport inline clip, explicit empty clip, and disjoint nested inline clips all
+    // yield an empty effective scissor and are skipped by Frame::render, so validate accepts them.
+    let off_viewport = make_scene(wrap_inline([100.0, 100.0, 120.0, 120.0], oversized_affine()));
+    assert!(off_viewport.validate().is_ok());
+    let frame = render(&off_viewport);
+    assert!(frame.rgba.chunks_exact(4).all(|px| px == [0, 0, 0, 255]));
+
+    assert!(make_scene(wrap_inline([10.0, 10.0, 10.0, 10.0], oversized_affine())).validate().is_ok());
+    assert!(
+        make_scene(wrap_inline(
+            [0.0, 0.0, 10.0, 10.0],
+            wrap_inline([20.0, 20.0, 30.0, 30.0], oversized_affine()),
+        ))
+        .validate()
+        .is_ok()
+    );
+
+    // Non-empty effective scissor still validates and rejects the oversized affine child.
+    assert!(make_scene(wrap_inline([0.0, 0.0, 32.0, 32.0], oversized_affine())).validate().is_err());
 }

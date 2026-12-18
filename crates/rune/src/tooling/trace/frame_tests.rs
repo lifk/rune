@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use serde_json::Value;
+use rune_json::{Value, json};
 
-use crate::tooling::Trace;
+use crate::tooling::{FrameTiming, Trace};
 use crate::{Cx, Env, Runtime};
 
 struct TempFile(PathBuf);
@@ -47,7 +47,7 @@ fn trace_separates_virtual_video_decode_ms_from_cpu_ms_without_leaking() {
     let frames: Vec<Value> = text
         .lines()
         .skip(1)
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| rune_json::parse_owned(line).unwrap())
         .collect();
     assert_eq!(frames.len(), 4);
 
@@ -104,7 +104,7 @@ fn zero_delta_settle_pass_preserves_and_accumulates_video_decode_ms() {
     let frames: Vec<Value> = text
         .lines()
         .skip(1)
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| rune_json::parse_owned(line).unwrap())
         .collect();
     assert_eq!(frames.len(), 2);
     assert!((frames[0]["quality"]["decode_ms"].as_f64().unwrap() - 10.0).abs() < 1e-9);
@@ -173,10 +173,47 @@ fn headless_video_trace_records_decode_ms_and_scales_drawn_size() {
     let frames: Vec<Value> = text
         .lines()
         .skip(1)
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| rune_json::parse_owned(line).unwrap())
         .collect();
     assert_eq!(frames.len(), 3);
     assert!(frames[0]["quality"]["decode_ms"].as_f64().is_some_and(|d| d > 0.0));
     assert!(frames[1]["quality"].get("decode_ms").is_none());
     assert!(frames[2]["quality"]["decode_ms"].as_f64().is_some_and(|d| d > 0.0));
+}
+
+#[test]
+fn trace_omits_non_finite_target_ms_and_guards_crop_scale() {
+    let view = |_: &(), _: &mut Cx<()>| crate::el().key("stage").size(160.0, 90.0);
+    let mut rt = Runtime::new((), view, (160.0, 90.0), Env { scale: 1.0, system_dark: true });
+    rt.frame(0.0);
+    for (i, (scale, expected)) in [
+        (0.0_f32, json!([40.0, 20.0])),
+        (-2.0, json!([40.0, 20.0])),
+        (f32::NAN, json!([40.0, 20.0])),
+        (f32::INFINITY, json!([40.0, 20.0])),
+        (2.0, json!([20.0, 10.0])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tmp = TempFile(std::env::temp_dir().join(format!(
+            "rune-trace-non-finite-{i}-{}.jsonl",
+            std::process::id()
+        )));
+        {
+            let mut trace = Trace::open(&tmp.0, rt.viewport, 60.0, 1.0);
+            trace.crop(Some([40, 20, 80, 40]), scale);
+            for target_ms in [Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY), Some(16.5)] {
+                trace.frame_timed(&mut rt, 0.0, 1.0, FrameTiming { target_ms, ..Default::default() });
+            }
+        }
+        let text = std::fs::read_to_string(&tmp.0).unwrap();
+        let lines: Vec<Value> = text.lines().map(|line| rune_json::parse_owned(line).unwrap()).collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0]["cropOriginPt"], expected, "scale={scale}");
+        assert!(lines[1].get("target_ms").is_none());
+        assert!(lines[2].get("target_ms").is_none());
+        assert!(lines[3].get("target_ms").is_none());
+        assert_eq!(lines[4]["target_ms"].as_f64(), Some(16.5));
+    }
 }

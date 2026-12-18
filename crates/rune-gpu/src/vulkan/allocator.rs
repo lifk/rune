@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use super::{VulkanError, lock_unpoison};
 
@@ -55,15 +55,19 @@ pub fn compute_non_coherent_range(
     len: u64,
     atom: u64,
 ) -> (u64, u64) {
+    if backing_size == 0 {
+        return (0, 0);
+    }
     let atom = atom.max(1);
-    let abs_start = alloc_offset.saturating_add(rel_offset).min(backing_size);
+    let raw_start = alloc_offset.saturating_add(rel_offset);
+    let abs_start = raw_start.min(backing_size - 1);
     let aligned_start = (abs_start / atom) * atom;
-    let abs_end = abs_start.saturating_add(len).min(backing_size);
+    let abs_end = raw_start.saturating_add(len).min(backing_size);
     let aligned_end = abs_end.div_ceil(atom).saturating_mul(atom);
-    if aligned_end >= backing_size {
+    if aligned_end >= backing_size || aligned_end <= aligned_start {
         (aligned_start, vk::WHOLE_SIZE)
     } else {
-        (aligned_start, aligned_end.saturating_sub(aligned_start).max(atom))
+        (aligned_start, aligned_end - aligned_start)
     }
 }
 
@@ -95,6 +99,7 @@ pub struct TlsfPool {
     capacity: u64,
     used_bytes: u64,
     live_count: u32,
+    next_generation: u64,
     fl_bitmap: u32,
     sl_bitmaps: [u16; TLSF_FL_COUNT],
     heads: [[Option<u32>; TLSF_SL_COUNT]; TLSF_FL_COUNT],
@@ -106,6 +111,7 @@ pub struct TlsfPool {
 struct TlsfBlock {
     offset: u64,
     size: u64,
+    generation: u64,
     free: bool,
     prev_phys: Option<u32>,
     next_phys: Option<u32>,
@@ -116,6 +122,7 @@ struct TlsfBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsfAlloc {
     pub block_index: u32,
+    pub(crate) generation: u64,
     pub offset: u64,
     pub size: u64,
 }
@@ -127,6 +134,7 @@ impl TlsfPool {
             capacity,
             used_bytes: 0,
             live_count: 0,
+            next_generation: 1,
             fl_bitmap: 0,
             sl_bitmaps: [0; TLSF_FL_COUNT],
             heads: [[None; TLSF_SL_COUNT]; TLSF_FL_COUNT],
@@ -137,6 +145,7 @@ impl TlsfPool {
             let idx = pool.alloc_slot(TlsfBlock {
                 offset: 0,
                 size: capacity,
+                generation: 0,
                 free: true,
                 prev_phys: None,
                 next_phys: None,
@@ -153,7 +162,7 @@ impl TlsfPool {
     #[must_use] pub const fn is_empty(&self) -> bool { self.live_count == 0 }
 
     pub fn allocate(&mut self, size: u64, align: u64) -> Option<TlsfAlloc> {
-        let align = align.max(TLSF_MIN_BLOCK).next_power_of_two();
+        let align = align.max(TLSF_MIN_BLOCK).checked_next_power_of_two()?;
         let req_size = align_up(size.max(TLSF_MIN_BLOCK), TLSF_MIN_BLOCK)?;
         let search_size = if align > TLSF_MIN_BLOCK {
             req_size.checked_add(align - TLSF_MIN_BLOCK)?
@@ -162,18 +171,19 @@ impl TlsfPool {
         };
 
         let block_idx = self.find_suitable_block(search_size)?;
-        self.remove_free(block_idx);
-
         let orig_offset = self.blocks[block_idx as usize].offset;
         let orig_size = self.blocks[block_idx as usize].size;
         let aligned_offset = align_up(orig_offset, align)?;
-        let prefix = aligned_offset - orig_offset;
+        let prefix = aligned_offset.checked_sub(orig_offset)?;
+        orig_size.checked_sub(prefix)?.checked_sub(req_size)?;
+        self.remove_free(block_idx);
 
         let target_idx = if prefix >= TLSF_MIN_BLOCK {
             let next_phys = self.blocks[block_idx as usize].next_phys;
             let body_idx = self.alloc_slot(TlsfBlock {
                 offset: aligned_offset,
                 size: orig_size - prefix,
+                generation: 0,
                 free: false,
                 prev_phys: Some(block_idx),
                 next_phys,
@@ -195,12 +205,13 @@ impl TlsfPool {
 
         let body_size = self.blocks[target_idx as usize].size;
         let body_offset = self.blocks[target_idx as usize].offset;
-        let remainder = body_size - req_size;
+        let remainder = body_size.checked_sub(req_size)?;
         if remainder >= TLSF_MIN_BLOCK {
             let next_phys = self.blocks[target_idx as usize].next_phys;
             let rem_idx = self.alloc_slot(TlsfBlock {
                 offset: body_offset + req_size,
                 size: remainder,
+                generation: 0,
                 free: true,
                 prev_phys: Some(target_idx),
                 next_phys,
@@ -216,15 +227,25 @@ impl TlsfPool {
         }
 
         let final_size = self.blocks[target_idx as usize].size;
+        let generation = self.next_generation;
+        self.next_generation = generation.wrapping_add(1).max(1);
+        self.blocks[target_idx as usize].generation = generation;
         self.used_bytes += final_size;
         self.live_count += 1;
-        Some(TlsfAlloc { block_index: target_idx, offset: body_offset, size: final_size })
+        Some(TlsfAlloc { block_index: target_idx, generation, offset: body_offset, size: final_size })
     }
 
+    /// Frees a previously allocated block, ignoring out-of-bounds, stale, or mismatched handles.
     pub fn free(&mut self, alloc: TlsfAlloc) {
         let mut idx = alloc.block_index;
-        debug_assert!(!self.blocks[idx as usize].free, "double free in TlsfPool");
-        self.used_bytes = self.used_bytes.saturating_sub(self.blocks[idx as usize].size);
+        let Some(b) = self.blocks.get_mut(idx as usize) else { return; };
+        if b.free || b.generation != alloc.generation || b.offset != alloc.offset || b.size != alloc.size {
+            return;
+        }
+        let size = b.size;
+        b.free = true;
+        b.generation = 0;
+        self.used_bytes = self.used_bytes.saturating_sub(size);
         self.live_count = self.live_count.saturating_sub(1);
 
         if let Some(ni) = self.blocks[idx as usize].next_phys.filter(|&n| self.blocks[n as usize].free) {
@@ -262,11 +283,13 @@ impl TlsfPool {
     #[inline]
     fn mapping_insert(size: u64) -> (usize, usize) {
         let clamped = size.max(TLSF_MIN_BLOCK);
-        let fl_raw = (63 - clamped.leading_zeros()).saturating_sub(TLSF_FL_SHIFT);
-        let fl = (fl_raw as usize).min(TLSF_FL_COUNT - 1);
-        let shift = (fl as u32 + TLSF_FL_SHIFT).saturating_sub(TLSF_SL_BITS);
+        let fl_raw = (63 - clamped.leading_zeros()).saturating_sub(TLSF_FL_SHIFT) as usize;
+        if fl_raw >= TLSF_FL_COUNT {
+            return (TLSF_FL_COUNT - 1, TLSF_SL_COUNT - 1);
+        }
+        let shift = (fl_raw as u32 + TLSF_FL_SHIFT).saturating_sub(TLSF_SL_BITS);
         let sl = ((clamped >> shift) as usize) & (TLSF_SL_COUNT - 1);
-        (fl, sl)
+        (fl_raw, sl)
     }
 
     #[inline]
@@ -278,21 +301,37 @@ impl TlsfPool {
     }
 
     fn find_suitable_block(&self, size: u64) -> Option<u32> {
+        const TOP_FL: usize = TLSF_FL_COUNT - 1;
+        const TOP_SL: usize = TLSF_SL_COUNT - 1;
         let (mut fl, sl) = Self::mapping_search(size);
         let sl_map = self.sl_bitmaps[fl] & (!0u16 << sl);
-        if sl_map != 0 { return self.heads[fl][sl_map.trailing_zeros() as usize]; }
+        if sl_map != 0 {
+            let chosen_sl = sl_map.trailing_zeros() as usize;
+            return if fl == TOP_FL && chosen_sl == TOP_SL {
+                self.find_in_bucket(TOP_FL, TOP_SL, size)
+            } else {
+                self.heads[fl][chosen_sl]
+            };
+        }
         let fl_map = self.fl_bitmap & (!0u32).checked_shl((fl + 1) as u32).unwrap_or(0);
         if fl_map == 0 {
             let (efl, esl) = Self::mapping_insert(size);
-            let mut cur = self.heads[efl][esl];
-            while let Some(idx) = cur {
-                if self.blocks[idx as usize].size >= size { return Some(idx); }
-                cur = self.blocks[idx as usize].next_free;
-            }
-            return None;
+            return self.find_in_bucket(efl, esl, size);
         }
         fl = fl_map.trailing_zeros() as usize;
         self.heads[fl][self.sl_bitmaps[fl].trailing_zeros() as usize]
+    }
+
+    fn find_in_bucket(&self, fl: usize, sl: usize, min_size: u64) -> Option<u32> {
+        let mut cur = self.heads[fl][sl];
+        while let Some(idx) = cur {
+            let block = &self.blocks[idx as usize];
+            if block.size >= min_size {
+                return Some(idx);
+            }
+            cur = block.next_free;
+        }
+        None
     }
 
     fn insert_free(&mut self, idx: u32) {
@@ -341,7 +380,7 @@ unsafe impl Send for Slab {}
 
 /// RAII rollback guard for a freshly allocated raw `VkDeviceMemory` + global slot.
 struct RawMemoryGuard<'a> {
-    raw: &'a ash::Device,
+    raw: &'a vk::Device,
     live_counter: &'a AtomicU32,
     memory: vk::DeviceMemory,
     was_mapped: bool,
@@ -363,7 +402,7 @@ impl Drop for RawMemoryGuard<'_> {
                 unsafe { self.raw.unmap_memory(self.memory) };
             }
             // SAFETY: `memory` is unbound and freed on rollback.
-            unsafe { self.raw.free_memory(self.memory, None) };
+            unsafe { self.raw.free_memory(self.memory) };
             release_slot(self.live_counter);
         }
     }
@@ -375,13 +414,13 @@ struct FreedMemory {
 }
 
 impl FreedMemory {
-    fn destroy(self, raw: &ash::Device, live_counter: &AtomicU32) {
+    fn destroy(self, raw: &vk::Device, live_counter: &AtomicU32) {
         if self.was_mapped {
             // SAFETY: `memory` has zero live suballocations referencing its mapped pointer.
             unsafe { raw.unmap_memory(self.memory) };
         }
         // SAFETY: `memory` is unbound and freed strictly outside allocator locks.
-        unsafe { raw.free_memory(self.memory, None) };
+        unsafe { raw.free_memory(self.memory) };
         release_slot(live_counter);
     }
 }
@@ -461,7 +500,7 @@ impl VulkanAllocator {
     }
 
     pub fn find_memory_type(&self, type_bits: u32, class: MemoryClass) -> Option<(u32, bool)> {
-        let types = &self.mem_props.memory_types[..self.mem_props.memory_type_count as usize];
+        let types = self.mem_props.memory_types_as_slice();
         let pick = |req: vk::MemoryPropertyFlags, pref: vk::MemoryPropertyFlags| {
             let mut fallback = None;
             for (idx, ty) in types.iter().enumerate() {
@@ -484,8 +523,10 @@ impl VulkanAllocator {
         }
     }
 
-    pub fn allocate(
-        &self, raw: &ash::Device, reqs: vk::MemoryRequirements, class: MemoryClass, kind: AllocationKind,
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` that owns this allocator and outlives the allocation.
+    pub(crate) unsafe fn allocate(
+        &self, raw: &vk::Device, reqs: vk::MemoryRequirements, class: MemoryClass, kind: AllocationKind,
     ) -> Result<VulkanAllocation, VulkanError> {
         let (memory_type_index, is_coherent) = self
             .find_memory_type(reqs.memory_type_bits, class)
@@ -575,7 +616,7 @@ impl VulkanAllocator {
 
     #[allow(clippy::too_many_arguments)]
     fn alloc_dedicated(
-        &self, raw: &ash::Device, size: u64, memory_type_index: u32, is_coherent: bool,
+        &self, raw: &vk::Device, size: u64, memory_type_index: u32, is_coherent: bool,
         wants_map: bool, dedicated_kind: Option<AllocationKind>, reserved_host_slot: bool, reserved_image_slot: bool,
     ) -> Result<VulkanAllocation, VulkanError> {
         let (guard, mapped_ptr) = self.alloc_raw_guarded(raw, size, memory_type_index, wants_map, dedicated_kind)?;
@@ -593,23 +634,26 @@ impl VulkanAllocator {
     }
 
     fn alloc_raw_guarded<'a>(
-        &'a self, raw: &'a ash::Device, size: u64, memory_type_index: u32, wants_map: bool, dedicated_kind: Option<AllocationKind>,
+        &'a self, raw: &'a vk::Device, size: u64, memory_type_index: u32, wants_map: bool, dedicated_kind: Option<AllocationKind>,
     ) -> Result<(RawMemoryGuard<'a>, Option<NonNull<u8>>), VulkanError> {
         if !try_reserve_slot(&self.live_vk_allocations, self.max_memory_allocations) {
             return Err(VulkanError::OutOfMemory);
         }
         let mut dedicated_info = dedicated_kind.map(|k| match k {
-            AllocationKind::Buffer(buf) => vk::MemoryDedicatedAllocateInfo::default().buffer(buf),
-            AllocationKind::Image(img) => vk::MemoryDedicatedAllocateInfo::default().image(img),
+            AllocationKind::Buffer(buf) => vk::MemoryDedicatedAllocateInfo { buffer: buf, ..Default::default() },
+            AllocationKind::Image(img) => vk::MemoryDedicatedAllocateInfo { image: img, ..Default::default() },
         });
-        let mut alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(size)
-            .memory_type_index(memory_type_index);
+        let mut alloc_info = vk::MemoryAllocateInfo {
+            allocation_size: size,
+            memory_type_index,
+            ..Default::default()
+        };
         if let Some(ref mut d) = dedicated_info {
-            alloc_info = alloc_info.push_next(d);
+            // SAFETY: both structs have Vulkan headers and stay live across `vkAllocateMemory`.
+            unsafe { vk::push_next(&mut alloc_info, d) };
         }
         // SAFETY: `alloc_info` uses a validated memory type index and positive size.
-        let memory = match unsafe { raw.allocate_memory(&alloc_info, None) } {
+        let memory = match unsafe { raw.allocate_memory(&alloc_info) } {
             Ok(m) => m,
             Err(err) => {
                 release_slot(&self.live_vk_allocations);
@@ -629,7 +673,9 @@ impl VulkanAllocator {
         Ok((guard, mapped_ptr))
     }
 
-    pub fn free(&self, raw: &ash::Device, allocation: VulkanAllocation) {
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` that created `allocation`, and `allocation` must be idle.
+    pub(crate) unsafe fn free(&self, raw: &vk::Device, allocation: VulkanAllocation) {
         let freed: Option<FreedMemory> = match allocation.backing {
             BackingKind::Dedicated { reserved_host_slot, reserved_image_slot } => {
                 if reserved_host_slot { release_slot(&self.dedicated_host_buffers); }
@@ -655,19 +701,23 @@ impl VulkanAllocator {
         }
     }
 
-    pub fn flush_range(&self, raw: &ash::Device, alloc: &VulkanAllocation, rel_offset: u64, len: u64) -> Result<(), VulkanError> {
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` owning `alloc`, and `alloc` must remain mapped.
+    pub(crate) unsafe fn flush_range(&self, raw: &vk::Device, alloc: &VulkanAllocation, rel_offset: u64, len: u64) -> Result<(), VulkanError> {
         if alloc.is_coherent || len == 0 { return Ok(()); }
         let (offset, size) = compute_non_coherent_range(alloc.offset, alloc.backing_size, rel_offset, len, self.non_coherent_atom_size);
-        let range = vk::MappedMemoryRange::default().memory(alloc.memory).offset(offset).size(size);
+        let range = vk::MappedMemoryRange { memory: alloc.memory, offset, size, ..Default::default() };
         // SAFETY: `alloc.memory` is persistently mapped and `(offset, size)` is atom-aligned and clamped.
         unsafe { raw.flush_mapped_memory_ranges(&[range]) }
             .map_err(|e| VulkanError::from_vk("vkFlushMappedMemoryRanges", e))
     }
 
-    pub fn invalidate_range(&self, raw: &ash::Device, alloc: &VulkanAllocation, rel_offset: u64, len: u64) -> Result<(), VulkanError> {
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` owning `alloc`, and `alloc` must remain mapped.
+    pub(crate) unsafe fn invalidate_range(&self, raw: &vk::Device, alloc: &VulkanAllocation, rel_offset: u64, len: u64) -> Result<(), VulkanError> {
         if alloc.is_coherent || len == 0 { return Ok(()); }
         let (offset, size) = compute_non_coherent_range(alloc.offset, alloc.backing_size, rel_offset, len, self.non_coherent_atom_size);
-        let range = vk::MappedMemoryRange::default().memory(alloc.memory).offset(offset).size(size);
+        let range = vk::MappedMemoryRange { memory: alloc.memory, offset, size, ..Default::default() };
         // SAFETY: `alloc.memory` is persistently mapped and `(offset, size)` is atom-aligned and clamped.
         unsafe { raw.invalidate_mapped_memory_ranges(&[range]) }
             .map_err(|e| VulkanError::from_vk("vkInvalidateMappedMemoryRanges", e))
@@ -695,7 +745,7 @@ impl VulkanAllocator {
         }
     }
 
-    pub(crate) fn destroy_all(&self, raw: &ash::Device) {
+    pub(crate) fn destroy_all(&self, raw: &vk::Device) {
         let to_free: Vec<FreedMemory> = {
             let mut state = lock_unpoison(&self.state);
             state.pools.drain().flat_map(|(_, slabs)| slabs).map(|s| FreedMemory {
@@ -711,7 +761,9 @@ impl VulkanAllocator {
 
 #[inline]
 pub(crate) fn align_up(value: u64, align: u64) -> Option<u64> {
-    debug_assert!(align.is_power_of_two());
+    if !align.is_power_of_two() {
+        return None;
+    }
     value.checked_add(align - 1).map(|v| v & !(align - 1))
 }
 
@@ -736,3 +788,7 @@ pub(crate) fn release_slot(counter: &AtomicU32) {
     }
     debug_assert!(false, "allocation slot counter underflow");
 }
+
+#[cfg(test)]
+#[path = "allocator_tests.rs"]
+mod tests;

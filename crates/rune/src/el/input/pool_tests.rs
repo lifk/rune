@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::el::InputSpec;
 use crate::tooling::test_alloc::{ReleaseCheck, allocs, peak_delta, watch_release};
 use crate::{Cx, El, Env, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit, TextStyle, col, el, memo, text, text_input};
@@ -581,17 +583,20 @@ fn full_volatile_wipe_and_zero_lease_on_grow_shrink_secure_unmount_trim_rest_and
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| s.insert("b"));
     rt.frame(2.0 / 60.0);
+    rt.update(|s, _| s.insert("c"));
+    rt.frame(3.0 / 60.0);
+    // Select-All commits first (parking `pooled_ptr`), then Delete pops and shrinks it to `cap == 0`.
     let (pooled_ptr, pooled_cap) = {
         let t = editor_node_text(&rt, "editor");
         (t.as_ptr(), t.capacity())
     };
-    rt.update(|s, _| s.insert("c"));
-    rt.frame(3.0 / 60.0);
-    // `pooled_ptr` is now parked in the pool; Select-All + Delete pops it and shrinks to `cap == 0`.
     rt.key(KeyEvent { key: Key::Command('a'), mods: Mods::CMD });
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.range(), (0, rt.state.text.len()));
+    assert_ne!(editor_node_text(&rt, "editor").as_ptr(), pooled_ptr);
     rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
     let (_, shrink_check) = watch_release(pooled_ptr, pooled_cap, || {
-        rt.frame(4.0 / 60.0);
+        rt.frame(5.0 / 60.0);
     });
     assert!(rt.state.text.is_empty(), "Select-All + Delete must clear model text");
     assert_eq!(shrink_check, ReleaseCheck::Zeroed, "Select-All + Delete must wipe old 1 MiB buffer");
@@ -724,7 +729,9 @@ fn retained_sibling_view(s: &RetainedSiblingState, _: &mut Cx<RetainedSiblingSta
             el().key("sibling-host")
                 .size(200.0, 40.0)
                 .retained(&s.sibling_region, |s: &RetainedSiblingState, _| {
-                    text(format!("tick {}", s.tick)).key("tick")
+                    // Non-text sibling whose width changes every tick forces a real dirty subtree
+                    // splice/layout without contributing its own `lay_out_text` call.
+                    el().key("tick").size(16.0 + s.tick as f32, 16.0)
                 }),
         )
         .child(
@@ -736,10 +743,19 @@ fn retained_sibling_view(s: &RetainedSiblingState, _: &mut Cx<RetainedSiblingSta
         )
 }
 
+fn editor_layout_addr<S>(rt: &Runtime<S>, key: &str) -> usize {
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+        .and_then(|n| n.text_layout()).expect("editor layout present").address()
+}
+
 fn drain_text_fill<S: 'static>(rt: &mut Runtime<S>) {
     while (rt.core().anim_sources() & crate::runtime::AnimSource::TEXT_FILL) != 0 {
         rt.frame(1.0 / 60.0);
     }
+    // Force one post-drain paint pass so both `PaintKeep` twin instance buffers are warmed
+    // before `peak_delta` measures steady-state sibling commits (without triggering a commit).
+    if let Some(fast) = rt.core_mut().paint.fast_mut() { fast.clear_idle_stamp(); }
+    rt.frame(1.0 / 60.0);
 }
 
 #[test]
@@ -772,10 +788,18 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     assert_eq!(InputSpec::pool_stats(), (0, 0));
 
     drain_text_fill(&mut rt_memo);
+    let memo_layout = editor_layout_addr(&rt_memo, "big-memo-doc");
     InputSpec::reset_pool_stats();
     for step in 1..=3 {
         rt_memo.update(|s, _| s.tick += 1);
+        let _ = crate::runtime::commit::relayout::take_lay_out_text_calls();
         let (_, peak) = peak_delta(|| rt_memo.frame(1.0 / 60.0));
+        assert_eq!(
+            crate::runtime::commit::relayout::take_lay_out_text_calls(),
+            0,
+            "memo step {step}: unchanged memo editor must skip lay_out_text",
+        );
+        assert_eq!(editor_layout_addr(&rt_memo, "big-memo-doc"), memo_layout);
         assert!(
             peak < 64 * 1024,
             "memo step {step}: settled unchanged memo sibling commit must not CoW-clone 1 MiB InputSpec (peak={peak})",
@@ -813,6 +837,7 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
     drain_text_fill(&mut rt_ret);
+    let ret_layout = editor_layout_addr(&rt_ret, "retained-editor");
     InputSpec::reset_pool_stats();
     for step in 1u64..=3 {
         rt_ret.update_retained(|s, tx| {
@@ -820,7 +845,14 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
             tx.instant();
             s.sibling_region.invalidate();
         });
+        let _ = crate::runtime::commit::relayout::take_lay_out_text_calls();
         let (_, peak) = peak_delta(|| rt_ret.frame(1.0 / 60.0));
+        assert_eq!(
+            crate::runtime::commit::relayout::take_lay_out_text_calls(),
+            0,
+            "retained step {step}: unchanged retained editor must skip lay_out_text",
+        );
+        assert_eq!(editor_layout_addr(&rt_ret, "retained-editor"), ret_layout);
         assert!(
             peak < 64 * 1024,
             "retained step {step}: settled sibling RetainedRegion splice must not CoW-clone 1 MiB InputSpec (peak={peak})",

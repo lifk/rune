@@ -18,10 +18,17 @@ pub(super) const MAX_FLATTENED_TAIL_ITEMS: usize = 64;
 /// row's cells past its header's.
 pub(in crate::markdown) const MAX_TABLE_COLUMNS: usize = 128;
 
+/// Maximum retained cells (header + non-trailing-empty body cells) stored in a single parsed GFM
+/// table. Matches `cache::table_tail::MAX_TABLE_TAIL_CELLS` so incremental tail parsing never
+/// diverges from a full-document parse.
+pub(in crate::markdown) const MAX_TABLE_PARSED_CELLS: usize = 1 << 18;
+
 /// Maximum nested flex containers on targets without `rune-taffy` stack continuation (`wasm32`,
 /// `ios` 1 MiB main thread, `android` 2 MiB `NativeActivity` thread, etc.). `770` preserves all
-/// `255` nested lists (`765`), `1` quote + `255` lists (`767`), and `10` quotes + `250` lists
-/// (`770`), while capping pure `<blockquote>` nesting at `385` (`770` flex containers).
+/// `255` nested lists (`765`, or `767` with the `+2` `g{}`/`c{}` streaming chunk wrappers on a
+/// top-level list), `1` quote + `255` lists (`767`), and `10` quotes + `250` lists (`770`; quoted
+/// and nested lists are not chunked), while capping pure `<blockquote>` nesting at `385` (`770`
+/// flex containers).
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 const MAX_UNGUARDED_LAYOUT_DEPTH: usize = 770;
 
@@ -61,6 +68,7 @@ pub(super) struct TableContainer {
     pub(super) head: Vec<SpanMap>,
     pub(super) rows: Vec<Vec<SpanMap>>,
     pub(super) cell_maps: Vec<SpanMap>,
+    pub(super) parsed_cells: usize,
 }
 
 pub(super) enum Container {
@@ -184,9 +192,11 @@ impl Builder {
         {
             let cur: usize = self.stack[1..]
                 .iter()
-                .map(|(c, _, _)| match c {
+                .enumerate()
+                .map(|(idx, (c, _, _))| match c {
                     Container::Quote => 2,
-                    Container::List { .. } => 1,
+                    // A top-level streaming list (> 32 items) adds `g{}` + `c{}` chunk wrappers.
+                    Container::List { .. } => if idx == 0 { 3 } else { 1 },
                     Container::Item(_) => 2,
                     Container::Table(_) => 2,
                     Container::Root => 0,
@@ -327,9 +337,11 @@ impl Builder {
             }
             self.image_starts.clear();
             if let InlineKind::Cell = kind {
-                // Empty cells still hold their column, up to MAX_TABLE_COLUMNS.
+                // Empty cells still hold their column, up to MAX_TABLE_COLUMNS and
+                // MAX_TABLE_PARSED_CELLS; trailing empty cells are trimmed when the row closes.
                 if let Some((Container::Table(tc), _, _)) = self.stack.last_mut()
                     && tc.cells.len() < MAX_TABLE_COLUMNS
+                    && tc.parsed_cells.saturating_add(tc.cells.len()) < MAX_TABLE_PARSED_CELLS
                 {
                     tc.cells.push(inl);
                     tc.cell_maps.push(map);
@@ -369,8 +381,9 @@ impl Builder {
             }
             Container::Quote => self.push(Block::Quote(blocks), BlockMap::Quote(maps)),
             Container::Table(tc) => {
-                let TableContainer { table: mut t, cells, head, mut rows, cell_maps } = *tc;
+                let TableContainer { table: mut t, mut cells, head, mut rows, mut cell_maps, .. } = *tc;
                 if !cells.is_empty() {
+                    trim_trailing_empty_cells(&mut cells, &mut cell_maps);
                     t.rows.push(cells);
                     rows.push(cell_maps);
                 }
@@ -398,7 +411,7 @@ impl Builder {
                 let source = if src.len() == out.len() {
                     src.start + (overlap.start - out.start)..src.start + (overlap.end - out.start)
                 } else { src };
-                alt_map.push(source, overlap.start - start..overlap.end - start);
+                alt_map.push_raw(source, overlap.start - start..overlap.end - start);
             }
         }
         let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
@@ -421,10 +434,53 @@ impl Builder {
     pub(super) fn table(&mut self) -> Option<OpenTable<'_>> {
         match self.stack.last_mut() {
             Some((Container::Table(tc), _, _)) => {
-                let TableContainer { table, cells, head, rows, cell_maps } = &mut **tc;
+                let TableContainer { table, cells, head, rows, cell_maps, .. } = &mut **tc;
                 Some((table, cells, head, rows, cell_maps))
             }
             _ => None,
+        }
+    }
+
+    pub(super) fn table_cell_budget_exhausted(&self) -> bool {
+        matches!(
+            self.stack.last(),
+            Some((Container::Table(tc), _, _))
+                if tc.parsed_cells.saturating_add(tc.cells.len()) >= MAX_TABLE_PARSED_CELLS
+        )
+    }
+
+    pub(super) fn finish_table_head(&mut self) {
+        self.flush_inline();
+        if let Some((Container::Table(tc), _, _)) = self.stack.last_mut() {
+            tc.table.head = std::mem::take(&mut tc.cells);
+            tc.head = std::mem::take(&mut tc.cell_maps);
+            tc.parsed_cells = tc.parsed_cells.saturating_add(tc.table.head.len());
+        }
+    }
+
+    pub(super) fn finish_table_row(&mut self) {
+        self.flush_inline();
+        if let Some((Container::Table(tc), _, _)) = self.stack.last_mut() {
+            trim_trailing_empty_cells(&mut tc.cells, &mut tc.cell_maps);
+            tc.parsed_cells = tc.parsed_cells.saturating_add(tc.cells.len());
+            tc.table.rows.push(std::mem::take(&mut tc.cells));
+            tc.rows.push(std::mem::take(&mut tc.cell_maps));
+        }
+    }
+}
+
+fn trim_trailing_empty_cells(cells: &mut Vec<Inline>, maps: &mut Vec<SpanMap>) {
+    while let (Some(inl), Some(map)) = (cells.last(), maps.last()) {
+        if inl.text.is_empty()
+            && inl.spans.is_empty()
+            && inl.links.is_empty()
+            && map.0.is_empty()
+            && map.1.is_empty()
+        {
+            cells.pop();
+            maps.pop();
+        } else {
+            break;
         }
     }
 }

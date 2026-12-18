@@ -8,7 +8,10 @@ use super::{Command, ThreadedPresenter};
 use crate::feedback::{MAX_RELEASED_FENCES, PresenterFeedback};
 use crate::frame::{FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame};
 use crate::machine::PresentState;
-use crate::query::{HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust};
+use crate::query::{HitOutcome, HitQuery};
+#[cfg(any(feature = "retained-layers", test))]
+use crate::query::{HitRejectReason, HitTimestampTrust};
+#[cfg(any(feature = "retained-layers", test))]
 use crate::registry::TargetRegistry;
 use crate::types::{FrameId, ResourceFence};
 
@@ -46,6 +49,7 @@ impl ThreadedPresenter {
         guard.history.hit_test(query, &guard.targets)
     }
 
+    #[cfg(any(feature = "retained-layers", test))]
     pub(crate) fn select_frame_for_query(
         &self,
         query: &HitQuery,
@@ -71,6 +75,13 @@ impl ThreadedPresenter {
         guard.history.latest().cloned()
     }
 
+    /// Zero-copy `Arc` handle to the retained published frame matching `frame_id`, if still in the
+    /// bounded history ring.
+    pub fn frame(&self, frame_id: FrameId) -> Option<Arc<PresentedFrame>> {
+        let guard = lock_unpoisoned(&self.published.state);
+        guard.history.get(frame_id).cloned()
+    }
+
     pub fn frame_status(&self, frame_id: FrameId) -> Option<FrameStatus> {
         let guard = lock_unpoisoned(&self.published.state);
         guard.history.status_of(frame_id)
@@ -85,6 +96,11 @@ impl ThreadedPresenter {
     pub fn recent_frames(&self) -> Vec<PresentedFrame> {
         let guard = lock_unpoisoned(&self.published.state);
         guard.history.materialize_all()
+    }
+
+    pub fn history_evictions(&self) -> u64 {
+        let guard = lock_unpoisoned(&self.published.state);
+        guard.history.evictions()
     }
 
     pub fn stats(&self) -> PresentCadenceStats {

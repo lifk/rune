@@ -6,8 +6,8 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
+use crate::win_com::d3d12::*;
+use crate::win_com::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, DualHandle, SamplerIndexBuffer};
 use crate::dx12::upload::{Dx12Buffer, Dx12Sampler, Dx12TextureView};
@@ -19,6 +19,7 @@ use crate::types;
 pub struct Dx12BindGroupLayout {
     pub label: Option<String>,
     pub entries: Vec<types::BindGroupLayoutEntry>,
+    pub(crate) sig: Arc<[types::BindGroupLayoutEntry]>,
 }
 
 impl Dx12BindGroupLayout {
@@ -26,6 +27,7 @@ impl Dx12BindGroupLayout {
         Self {
             label: label.map(str::to_owned),
             entries: entries.to_vec(),
+            sig: Arc::from(entries),
         }
     }
 }
@@ -66,11 +68,21 @@ pub struct Dx12BindGroupDescriptor<'a> {
 }
 
 /// Dynamic buffer entry stored in exact `layout.entries` declaration order so `set_bind_group`
-/// consumes `dynamic_offsets` matching `wgpu-hal`'s interleaved uniform/storage ABI.
-#[derive(Clone, Copy, Debug)]
+/// consumes `dynamic_offsets` matching `wgpu-hal`'s interleaved uniform/storage ABI and validates
+/// alignment and buffer bounds before emitting root CBVs or offset constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DynamicBufferEntry {
-    Uniform(u64),
-    Storage,
+    Uniform {
+        base_va: u64,
+        base_offset: u64,
+        bound_size: u64,
+        buffer_size: u64,
+    },
+    Storage {
+        base_offset: u64,
+        bound_size: u64,
+        buffer_size: u64,
+    },
 }
 
 /// RAII guard ensuring temporary CPU-only staging descriptors are freed on every return path.
@@ -125,10 +137,105 @@ impl Drop for Dx12BindGroupInner {
 #[derive(Clone)]
 pub struct Dx12BindGroup {
     pub(crate) view_table: Option<DualHandle>,
+    pub(crate) layout_sig: Arc<[types::BindGroupLayoutEntry]>,
     pub(crate) dynamic_buffers: Arc<[DynamicBufferEntry]>,
     pub(crate) buffers_to_bind: Arc<[(Dx12Buffer, D3D12_RESOURCE_STATES)]>,
     pub(crate) views_to_bind: Arc<[(Dx12TextureView, D3D12_RESOURCE_STATES)]>,
     _inner: Arc<Dx12BindGroupInner>,
+}
+
+const MAX_CBV_SIZE: u64 = 65_536;
+
+fn validate_uniform_binding(bb: &Dx12BufferBinding<'_>, raw_size: u64) -> Result<u32, Dx12Error> {
+    if !bb.buffer.usage.contains(types::BufferUsages::UNIFORM) {
+        return Err(Dx12Error::InvalidArgument(
+            "uniform buffer binding requires BufferUsages::UNIFORM".into(),
+        ));
+    }
+    if bb.buffer.heap_type == D3D12_HEAP_TYPE_READBACK {
+        return Err(Dx12Error::InvalidArgument(
+            "uniform buffer binding cannot use a readback-heap buffer".into(),
+        ));
+    }
+    let align = u64::from(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+    if bb.offset % align != 0 {
+        return Err(Dx12Error::InvalidArgument(
+            "uniform buffer binding offset must be 256-byte aligned".into(),
+        ));
+    }
+    if raw_size > MAX_CBV_SIZE {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "uniform buffer binding size {raw_size} exceeds maximum {MAX_CBV_SIZE}"
+        )));
+    }
+    let aligned = ((raw_size + (align - 1)) & !(align - 1)).max(align) as u32;
+    if bb
+        .offset
+        .checked_add(u64::from(aligned))
+        .is_none_or(|padded_end| padded_end > bb.buffer.aligned_size)
+    {
+        return Err(Dx12Error::InvalidArgument(
+            "aligned uniform buffer binding range exceeds backing buffer size".into(),
+        ));
+    }
+    Ok(aligned)
+}
+
+pub(super) fn storage_num_elements(
+    offset: u64,
+    raw_size: u64,
+    buffer_size: u64,
+    aligned_size: u64,
+    dyn_off: bool,
+) -> Result<u32, Dx12Error> {
+    let view_bytes = if dyn_off { buffer_size.saturating_sub(offset) } else { raw_size };
+    if view_bytes < 4 {
+        return Err(Dx12Error::InvalidArgument(
+            "storage buffer view must be at least 4 bytes".into(),
+        ));
+    }
+    let elements = if dyn_off && view_bytes % 4 != 0 {
+        let max_elements = aligned_size.saturating_sub(offset) / 4;
+        view_bytes.div_ceil(4).min(max_elements)
+    } else {
+        view_bytes / 4
+    };
+    if elements == 0 {
+        return Err(Dx12Error::InvalidArgument(
+            "storage buffer view must contain at least one 32-bit element".into(),
+        ));
+    }
+    u32::try_from(elements).map_err(|_| {
+        Dx12Error::InvalidArgument("storage buffer view element count exceeds u32::MAX".into())
+    })
+}
+
+fn validate_storage_binding(
+    bb: &Dx12BufferBinding<'_>,
+    raw_size: u64,
+    read_only: bool,
+    dyn_off: bool,
+) -> Result<u32, Dx12Error> {
+    if !bb.buffer.usage.contains(types::BufferUsages::STORAGE) {
+        return Err(Dx12Error::InvalidArgument(
+            "storage buffer binding requires BufferUsages::STORAGE".into(),
+        ));
+    }
+    if !read_only && bb.buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
+        return Err(Dx12Error::InvalidArgument(
+            "read-write storage buffer binding requires a default-heap buffer".into(),
+        ));
+    } else if bb.buffer.heap_type == D3D12_HEAP_TYPE_READBACK {
+        return Err(Dx12Error::InvalidArgument(
+            "read-only storage buffer binding cannot use a readback-heap buffer".into(),
+        ));
+    }
+    if bb.offset % 4 != 0 || raw_size % 4 != 0 {
+        return Err(Dx12Error::InvalidArgument(
+            "storage buffer binding offset and size must be 4-byte aligned".into(),
+        ));
+    }
+    storage_num_elements(bb.offset, raw_size, bb.buffer.size(), bb.buffer.aligned_size, dyn_off)
 }
 
 fn push_buffer_descriptor(
@@ -146,6 +253,9 @@ fn push_buffer_descriptor(
         return Err(Dx12Error::InvalidArgument("buffer binding offset exceeds buffer size".into()));
     }
     let raw_size = bb.size.unwrap_or_else(|| bb.buffer.size().saturating_sub(bb.offset));
+    if raw_size == 0 {
+        return Err(Dx12Error::InvalidArgument("buffer binding size must be non-zero".into()));
+    }
     let end = bb
         .offset
         .checked_add(raw_size)
@@ -155,12 +265,18 @@ fn push_buffer_descriptor(
     }
     match (ty, has_dynamic_offset) {
         (types::BufferBindingType::Uniform, true) => {
-            dynamic_buffers.push(DynamicBufferEntry::Uniform(bb.buffer.gpu_va + bb.offset));
+            let _aligned = validate_uniform_binding(bb, raw_size)?;
+            dynamic_buffers.push(DynamicBufferEntry::Uniform {
+                base_va: bb.buffer.gpu_va + bb.offset,
+                base_offset: bb.offset,
+                bound_size: raw_size,
+                buffer_size: bb.buffer.size(),
+            });
             buffers_to_bind.push((bb.buffer.clone(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
         }
         (types::BufferBindingType::Uniform, false) => {
+            let aligned = validate_uniform_binding(bb, raw_size)?;
             let raw = temp.alloc(device)?;
-            let aligned = ((raw_size + 255) & !255).max(256) as u32;
             let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: bb.buffer.gpu_va + bb.offset,
                 SizeInBytes: aligned,
@@ -171,8 +287,13 @@ fn push_buffer_descriptor(
             buffers_to_bind.push((bb.buffer.clone(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
         }
         (types::BufferBindingType::Storage { read_only: true }, dyn_off) => {
+            let num_elements = validate_storage_binding(bb, raw_size, true, dyn_off)?;
             if dyn_off {
-                dynamic_buffers.push(DynamicBufferEntry::Storage);
+                dynamic_buffers.push(DynamicBufferEntry::Storage {
+                    base_offset: bb.offset,
+                    bound_size: raw_size,
+                    buffer_size: bb.buffer.size(),
+                });
             }
             let raw = temp.alloc(device)?;
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -182,7 +303,7 @@ fn push_buffer_descriptor(
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: bb.offset / 4,
-                        NumElements: (raw_size / 4).max(1) as u32,
+                        NumElements: num_elements,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -198,8 +319,13 @@ fn push_buffer_descriptor(
             ));
         }
         (types::BufferBindingType::Storage { read_only: false }, dyn_off) => {
+            let num_elements = validate_storage_binding(bb, raw_size, false, dyn_off)?;
             if dyn_off {
-                dynamic_buffers.push(DynamicBufferEntry::Storage);
+                dynamic_buffers.push(DynamicBufferEntry::Storage {
+                    base_offset: bb.offset,
+                    bound_size: raw_size,
+                    buffer_size: bb.buffer.size(),
+                });
             }
             let raw = temp.alloc(device)?;
             let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -208,7 +334,7 @@ fn push_buffer_descriptor(
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: bb.offset / 4,
-                        NumElements: (raw_size / 4).max(1) as u32,
+                        NumElements: num_elements,
                         StructureByteStride: 0,
                         CounterOffsetInBytes: 0,
                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
@@ -226,11 +352,39 @@ fn push_buffer_descriptor(
 }
 
 impl Dx12BindGroup {
+    #[inline]
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self._inner).addr()
+    }
+
     pub(crate) fn new(
         device: &ID3D12Device,
         heaps: &Arc<DescriptorHeaps>,
         desc: &Dx12BindGroupDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
+        if desc.entries.len() != desc.layout.entries.len() {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "bind group entry count {} != layout entry count {}",
+                desc.entries.len(),
+                desc.layout.entries.len()
+            )));
+        }
+        for (i, entry) in desc.layout.entries.iter().enumerate() {
+            if desc.layout.entries[i + 1..].iter().any(|other| other.binding == entry.binding) {
+                return Err(Dx12Error::InvalidArgument(format!(
+                    "duplicate binding {} in bind group layout",
+                    entry.binding
+                )));
+            }
+        }
+        for (i, entry) in desc.entries.iter().enumerate() {
+            if desc.entries[i + 1..].iter().any(|other| other.binding == entry.binding) {
+                return Err(Dx12Error::InvalidArgument(format!(
+                    "duplicate binding {} in bind group entries",
+                    entry.binding
+                )));
+            }
+        }
         let mut cpu_handles = Vec::new();
         let mut temp = TempCpuHandles::new(heaps);
         let mut sampler_indices = Vec::new();
@@ -439,6 +593,7 @@ impl Dx12BindGroup {
 
         Ok(Self {
             view_table,
+            layout_sig: Arc::clone(&desc.layout.sig),
             dynamic_buffers: dynamic_buffers.into(),
             buffers_to_bind: buffers_to_bind.into(),
             views_to_bind: views_to_bind.into(),

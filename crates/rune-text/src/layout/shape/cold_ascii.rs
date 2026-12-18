@@ -267,13 +267,13 @@ impl TextSystem {
             Attributes as RuneAttrs, FontStyle as RuneFontStyle, FontWeight as RuneFontWeight,
             FontWidth as RuneFontWidth,
         };
-        let stack = super::compose::resolve_family_stack(&self.fonts, &self.family_aliases, families);
+        let stack = super::compose::resolve_family_stack(&self.font_state.fonts, &self.font_state.family_aliases, families);
         let attrs = RuneAttrs::new(
             RuneFontWidth::NORMAL,
             if italic { RuneFontStyle::Italic } else { RuneFontStyle::Normal },
             RuneFontWeight::new(weight),
         );
-        let matched = self.fonts.first_matching_face(stack.as_slice(), attrs)?;
+        let matched = self.font_state.fonts.first_matching_face(stack.as_slice(), attrs)?;
         let cm = matched.face.charmap_index().charmap(matched.face.blob().data())?;
         if !printable_ascii_fully_covered_rune(matched.face.blob().id(), matched.face.index(), &cm) {
             return None;
@@ -296,8 +296,8 @@ impl TextSystem {
             shaped_epoch: self.shaped_epoch,
             shared_epoch: self.family_stacks.shared_epoch,
             collection_families: self.family_stacks.collection_families,
-            font_files_len: self.font_files.len(),
-            family_features_hash: self.family_features_hash,
+            font_files_len: self.font_state.font_files.len(),
+            family_features_hash: self.font_state.family_features_hash,
             family: style.family,
             weight_bits: style.weight.to_bits(),
             italic: style.italic,
@@ -315,7 +315,7 @@ impl TextSystem {
                 PlainAsciiPlan::Ready(plan) => Some(plan),
             };
         }
-        if (cfg!(target_os = "windows") && !self.font_files.is_empty())
+        if (cfg!(target_os = "windows") && !self.font_state.font_files.is_empty())
             || self
                 .primary_trak(style.family, style.weight, style.italic)
                 .is_some()
@@ -378,12 +378,12 @@ impl TextSystem {
         };
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         let (sans_stack, _) = self.resolve_base_family_stacks(style.family, false);
-        let sans: Rc<[FontFamilyName<'static>]> = match sans_stack {
-            FamilyStack::Shared(rc) => rc,
-            FamilyStack::Owned(v) => Rc::from(v),
+        let (sans, primary_len): (Rc<[FontFamilyName<'static>]>, usize) = match sans_stack {
+            FamilyStack::Shared(rc, n) => (rc, n),
+            FamilyStack::Owned(v, n) => (Rc::from(v), n),
         };
         let resolved_families =
-            super::compose::resolve_family_stack(&self.fonts, &self.family_aliases, &sans);
+            super::compose::resolve_family_stack_split(&self.font_state.fonts, &self.font_state.family_aliases, &sans, primary_len);
         let hint = self.resolve_plain_ascii_font_hint(&sans, style.weight, style.italic);
         let ready = Rc::new(PlainAsciiReadyPlan {
             hint,
@@ -437,6 +437,7 @@ impl TextSystem {
         keep: Keep,
         no_wrap_analysis: bool,
         stamp_id: bool,
+        allow_keyboard_route: bool,
         byte_order: bool,
         base: BaseDirection,
         cache: bool,
@@ -457,12 +458,17 @@ impl TextSystem {
         if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
             self.engine_scratch.note_oversized_shape();
         }
-        let (mut layout_rc, recycled_cap, from_ephemeral) = if keep == Keep::Secret {
+        let is_secret = keep == Keep::Secret || spec.redacted;
+        let (mut layout_rc, recycled_cap, from_ephemeral) = if is_secret {
             (Rc::new(BrokenParagraph::default()), 0, false)
         } else {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
+        let recycled_shaped = (!is_secret)
+            .then(|| self.layouts.take_recycled_shaped(text.len()))
+            .flatten();
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
+        layout.redacted.set(is_secret);
         let default_vars = super::compose::resolve_engine_variations(style, style.size, &plan.base_axes);
         let mut default_span = crate::engine::SpanInput::plain(plan.resolved_families.clone(), style.size * scale);
         default_span.weight = crate::fonts::locale::FontWeight::new(style.weight);
@@ -483,16 +489,17 @@ impl TextSystem {
             crate::engine::VerticalAlign::BASELINE
         };
         default_span.letter_spacing = style.tracking * scale;
-        default_span.locale = self.language;
+        default_span.locale = spec.language.or(self.font_state.language);
         default_span.features = &plan.resolved_features;
         default_span.variations = default_vars.as_slice();
         default_span.overflow_wrap = spec.wrap_anywhere;
 
         self.engine_scratch.shaper.ascii_font_hint = plan.hint;
+        self.engine_scratch.shaper.clear_last_certified_ascii_table();
         let shaped = crate::fonts::web_fallback::with_platform_family_scope(
             text, sans, &[], mono_style, &[], &[],
             || {
-                self.engine_scratch.shape_paragraph(
+                self.engine_scratch.shape_paragraph_with_recycled(
                     text,
                     &default_span,
                     &[],
@@ -502,11 +509,13 @@ impl TextSystem {
                     AnalysisMode { byte_order_ltr: byte_order, no_wrap: no_wrap_analysis },
                     LINE_BREAK_CONFIG,
                     true,
-                    &self.fonts,
+                    &self.font_state.fonts,
+                    recycled_shaped,
                 )
             },
         );
         self.engine_scratch.shaper.ascii_font_hint = None;
+        let certified_ascii = self.engine_scratch.shaper.take_last_certified_ascii_table();
         let params = EngineBreakParams {
             max_width,
             alignment: align,
@@ -530,24 +539,31 @@ impl TextSystem {
         let may_have_on_demand = {
             #[cfg(test)]
             {
-                self.local_on_demand.is_some()
-                    || (!self.isolated && crate::fonts::on_demand::has_idle())
+                self.font_state.local_on_demand.is_some()
+                    || (!self.font_state.isolated && crate::fonts::on_demand::has_idle())
             }
             #[cfg(not(test))]
             {
-                !self.isolated && crate::fonts::on_demand::has_idle()
+                !self.font_state.isolated && crate::fonts::on_demand::has_idle()
             }
         };
         if may_have_on_demand {
             self.request_on_demand_fonts(&layout_rc, text, style, &[], sans, &[], &[], &[], &[]);
         }
-        if self.has_embedded_inter {
+        if self.font_state.has_embedded_inter {
             self.check_embedded_inter_demand(&layout_rc, text, style, &[], &[]);
         }
-        if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout_rc) {
-            self.has_unresolved_fallback = true;
+        if !self.font_state.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout_rc) {
+            self.font_state.has_unresolved_fallback = true;
         }
-        Some(self.finish_cold_layout(
+        let owned_span = (keep != Keep::Secret
+            && !spec.redacted
+            && stamp_id
+            && text.len() >= super::super::incremental::MIN_INCR_TEXT_BYTES
+            && text.len() <= super::super::incremental::MAX_INCR_TEXT_BYTES
+            && (keep == Keep::Owned || crate::paragraphs::keying::hints::lookup_edit_hint(text).is_some()))
+            .then(|| super::super::incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, plan.hint));
+        let finished = self.finish_cold_layout(
             layout_rc,
             recycled_cap,
             text,
@@ -559,6 +575,16 @@ impl TextSystem {
             shape_key,
             key,
             g,
-        ))
+        );
+        if let Some(span) = owned_span {
+            let cert = certified_ascii.filter(|_| {
+                finished.shaped.runs.len() == 1 && finished.shaped.faces.len() == 1 && !finished.shaped.base_level.is_rtl()
+            });
+            self.record_incremental_slot(
+                spec, scale, max_width, keep, stamp_id, base, byte_order,
+                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, span, cert,
+            );
+        }
+        Some(finished)
     }
 }

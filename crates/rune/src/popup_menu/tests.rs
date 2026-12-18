@@ -380,8 +380,8 @@ fn a_style_reaches_the_menu_json_with_only_what_it_sets() {
         .font_family("  \"Inter, sans-serif ").corner_radius(0.0).padding(-2.0).font_size(f32::NAN).line_height(0.0);
     let inner = PopupMenu::new().item(PopupItem::new("share", "Share")).style(PopupMenuStyle::new().text(Color::BLACK));
     let v = plain.submenu("More", inner).style(style).to_json();
-    assert_eq!(v["style"], serde_json::json!({
-        "bg": "#000000ff", "hover": "#ffffff80", "fontFamily": "\"Inter, sans-serif", "radius": 0.0, "padding": 0.0,
+    assert_eq!(v["style"], rune_json::json!({
+        "bg": "#000000ff", "hover": "#ffffff80", "fontFamily": "\"Inter, sans-serif", "padding": 0.0, "radius": 0.0,
     }));
     // A submenu draws with the top menu's style, so its own isn't sent.
     assert!(v["items"][1]["menu"].get("style").is_none());

@@ -16,8 +16,9 @@ use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 pub use self::builder::{Combobox, ErasedCombobox};
 pub use self::chips::{
     ComboboxChipKeyOutcome, ComboboxChipRemove, ComboboxChipState, ComboboxLabels,
-    combobox_dir_probe, handle_combobox_chip_key, handle_combobox_search_preview_key,
-    handle_combobox_trigger_chip_key,
+    combobox_dir_probe, handle_combobox_chip_key, handle_combobox_chip_key_with,
+    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key,
+    handle_combobox_trigger_chip_key_with,
 };
 use crate::list_nav::{NavAction, NavPolicy};
 
@@ -161,14 +162,17 @@ impl ComboboxState {
     /// Resolves the active option's index into `options` from `filtered` indices: the explicit
     /// [`Self::active`] highlight when present and enabled, else the first enabled filtered row.
     pub fn active_index(&self, options: &[ComboboxOption], filtered: &[usize]) -> Option<usize> {
-        if let Some(index) = filtered
-            .iter()
-            .copied()
-            .find(|&i| !options[i].disabled && Some(options[i].id.as_str()) == self.active())
-        {
+        if let Some(index) = filtered.iter().copied().find(|&i| {
+            options
+                .get(i)
+                .is_some_and(|opt| !opt.disabled && Some(opt.id.as_str()) == self.active())
+        }) {
             return Some(index);
         }
-        filtered.iter().copied().find(|&i| !options[i].disabled)
+        filtered
+            .iter()
+            .copied()
+            .find(|&i| options.get(i).is_some_and(|opt| !opt.disabled))
     }
 }
 
@@ -523,8 +527,10 @@ pub fn on_combobox_option_hover(
     choices: &[usize],
     visible_index: usize,
 ) {
-    if let Some(&orig) = choices.get(visible_index) {
-        state.step(ComboboxEvent::Highlight { id: options[orig].id.clone(), reveal: false });
+    if let Some(opt) = choices.get(visible_index).and_then(|&orig| options.get(orig))
+        && !opt.disabled
+    {
+        state.step(ComboboxEvent::Highlight { id: opt.id.clone(), reveal: false });
     }
 }
 

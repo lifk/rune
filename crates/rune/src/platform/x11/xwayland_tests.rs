@@ -214,10 +214,12 @@ fn xwayland_logical_size_and_monitor_window_rect_match_gnome_125_and_defaults() 
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod x11_input_tests {
-    use x11rb::protocol::Event;
-    use x11rb::protocol::xproto::{ButtonPressEvent, KeyButMask, LeaveNotifyEvent, MotionNotifyEvent};
+    use rune_x11::{
+        Event,
+        xproto::{ButtonPressEvent, KeyButMask, LeaveNotifyEvent, MotionNotifyEvent},
+    };
 
     use super::super::native::pointer_input;
     use crate::platform::layer_shell::Input;

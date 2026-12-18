@@ -202,7 +202,7 @@ fn a_refused_blur_atlas_pipeline_falls_back_to_own_target_blur_and_still_blurs()
 
     assert!(renderer.breakers.health(Feature::LayerBlur).working(), "own-target LayerBlur stays working");
     assert!(!renderer.breakers.blur_atlas.working(), "blur_atlas breaker marks broken");
-    assert!(!renderer.layers.blur_atlas.has_active(), "refused blur_atlas never activates");
+    assert!(!renderer.layers_fx().blur_atlas.has_active(), "refused blur_atlas never activates");
     assert!(renderer.blur_passes() > 0, "own-target fallback still runs Gaussian blur passes");
     assert!(
         diag_events

@@ -380,7 +380,7 @@ mod gpu_tests {
         let px_mono = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &mono, size);
         assert_eq!(px_mono, cold_reference(&gpu, &mono, size));
         assert!(!render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &[], size).is_empty());
-        assert_eq!(renderer.layers.spare.len(), 1, "512x512 monolithic target parked in spare");
+        assert_eq!(renderer.layers_fx().spare.len(), 1, "512x512 monolithic target parked in spare");
         let allocs_before_tile = renderer.layer_stats().allocations;
 
         // 2. Tiled `El::cache` (500x5000 -> 512x512 tile bucket) takes the spare target!
@@ -422,7 +422,7 @@ mod gpu_tests {
 
         // 5. Clear tiled cache tags (parks tile targets back into `spare`), then reopen monolithic layer.
         renderer.clear_layer_cache_tags();
-        assert!(!renderer.layers.spare.is_empty(), "cleared tile targets must park in spare");
+        assert!(!renderer.layers_fx().spare.is_empty(), "cleared tile targets must park in spare");
         let allocs_before_mono = renderer.layer_stats().allocations;
         let w_mono2 = renderer.layers.descriptor_writes();
         let px_mono2 = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &mono, size);

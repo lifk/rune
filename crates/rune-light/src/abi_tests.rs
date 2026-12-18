@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
+
 use crate::glass::{Glass, GlassLight, GlassU};
 use crate::resolve::{FRAME_FLAG_ALPHA_PREMUL, FRAME_FLAG_ENCODE_SRGB, FRAME_FLAG_RESOLVE_LINEAR, SHOULDER_KNEE};
 use crate::{Cascade, FLAG_EMISSIVE, FLAG_GI_HINT, FLAG_OCCLUDER, FLAG_RAISED, FLAG_UNLIT, FrameU, Light, Prim};
 
 #[test]
 fn wgsl_uniform_storage_and_flags_match_rust() {
-    use rune_gpu::wgsl::{ValidatedModule, WgslStage, parse_and_validate, struct_layout};
+    use rune_wgsl::{ValidatedModule, WgslStage, parse_and_validate, struct_layout};
 
     let parse = |label: &str, source: &str| -> (ValidatedModule, ()) {
         let module = parse_and_validate(source).unwrap_or_else(|e| panic!("{label}: {e}"));

@@ -2,9 +2,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::guard::ScopedHandle;
-use super::header::{
-    MAX_ASSOCIATIONS, MAX_BOX_DEPTH, MAX_BOXES, MAX_PROPERTIES, parse_at_depth_for_test,
-    parse_with_limits,
+use crate::header::bmff::{
+    MAX_ASSOCIATIONS, MAX_BOX_DEPTH, MAX_BOXES, MAX_PROPERTIES,
+    heif_parse_at_depth_for_test as parse_at_depth_for_test,
+    heif_parse_with_limits as parse_with_limits,
 };
 use super::{
     HeifError, MAX_COMPATIBLE_BRANDS, checked_handle_dims, checked_plane_len,
@@ -51,7 +52,7 @@ fn ftyp_sniffing_recognizes_heif_brands_and_excludes_avif_and_mp4() {
         let bytes = ftyp_box(major, &[*b"mif1", *major]);
         assert!(is_heif(&bytes), "expected major brand {:?} to match HEIF", major);
         assert!(
-            !crate::avif::is_avif(&bytes),
+            !crate::header::bmff::is_avif(&bytes),
             "HEIF brand {:?} must not collide with AVIF sniffer",
             major
         );
@@ -60,7 +61,7 @@ fn ftyp_sniffing_recognizes_heif_brands_and_excludes_avif_and_mp4() {
     // Compatible brand match when major brand is generic ISO-BMFF.
     let compat_heic = ftyp_box(b"iso8", &[*b"mif1", *b"heic"]);
     assert!(is_heif(&compat_heic));
-    assert!(!crate::avif::is_avif(&compat_heic));
+    assert!(!crate::header::bmff::is_avif(&compat_heic));
 
     // Wide 64-bit ftyp box (size == 1) and EOF-sized ftyp box (size == 0).
     let wide = wide_ftyp_box(b"heic", &[*b"mif1"]);
@@ -82,7 +83,7 @@ fn ftyp_sniffing_recognizes_heif_brands_and_excludes_avif_and_mp4() {
         ftyp_box(b"heic", &[*b"avif"]),
     ] {
         assert!(!is_heif(&avif_bytes), "AVIF container must be excluded from HEIF");
-        assert!(crate::avif::is_avif(&avif_bytes));
+        assert!(crate::header::bmff::is_avif(&avif_bytes));
     }
 
     // Non-HEIF ISO-BMFF and other raster formats MUST be excluded.
@@ -476,14 +477,14 @@ fn manifest_declares_opt_in_heif_feature_outside_default() {
     assert!(!image_default.iter().any(|f| f == "heif"), "heif must be opt-in");
     assert_eq!(
         parse(&image_manifest, "heif").expect("rune-image heif feature"),
-        vec!["dep:libc"]
+        vec!["runtime", "dep:libc"]
     );
 
     let rune_default = parse(&rune_manifest, "default").expect("rune default features");
     assert!(!rune_default.iter().any(|f| f == "heif"), "heif must be opt-in in rune");
     assert_eq!(
         parse(&rune_manifest, "heif").expect("rune heif feature"),
-        vec!["rune-image/heif"]
+        vec!["rune-image?/heif"]
     );
 }
 
@@ -900,6 +901,7 @@ fn pre_dlopen_budget_and_header_validation_reject_before_loading_libheif() {
 #[cfg(all(feature = "heif", any(unix, windows)))]
 #[test]
 fn heif_available_and_release_lifecycle() {
+    let _lifecycle_guard = super::abi::test_lifecycle_lock();
     let first = heif_available();
     if let Ok(guard) = super::abi::load() {
         // Non-blocking release must return false while a decode/probe holds a read lock.

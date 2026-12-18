@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use serde_json::Value;
+use rune_json::Value;
 
 #[cfg(feature = "cpu-boot")]
 use super::headless_cpu_init_count;
@@ -121,8 +121,8 @@ fn headless_gate_replays_timed_commits_inside_the_drain() {
     #[cfg(feature = "frame-profile")]
     {
         let log = std::fs::read_to_string(dir.join("profile")).unwrap();
-        let row: Value = serde_json::from_str(log.lines().nth(3).unwrap()).unwrap();
-        assert_eq!(row["why"], serde_json::json!(crate::runtime::CommitWhy::names(rec.frame_meta[3].commit_why)));
+        let row: Value = rune_json::parse_owned(log.lines().nth(3).unwrap()).unwrap();
+        assert_eq!(row["why"], rune_json::json!(crate::runtime::CommitWhy::names(rec.frame_meta[3].commit_why)));
     }
     let report = std::fs::read_to_string(dir.join("gate")).unwrap();
     assert!(report.contains("wake-after-drain"), "{report}");
@@ -187,10 +187,10 @@ fn tree_only_headless_run_skips_gpu_initialization_and_drives_script() {
         "tree-only headless run must not initialize GPU/renderer"
     );
 
-    let end_tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let end_tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert!(tree_keys(&end_tree).contains(&"sheet".to_owned()), "scripted tap opened sheet");
     let first_tree_path = crate::tooling::tree_at_path(&tree, 0);
-    let first_tree: Value = serde_json::from_str(&std::fs::read_to_string(&first_tree_path).unwrap()).unwrap();
+    let first_tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&first_tree_path).unwrap()).unwrap();
     assert!(!tree_keys(&first_tree).contains(&"sheet".to_owned()), "sheet was closed at t=0");
 
     let encoded = encoded.borrow();
@@ -273,7 +273,7 @@ fn headless_script_runs_idle_text_preparation_and_warms_subsequent_open() {
             .unwrap();
 
         assert_eq!(headless_gpu_init_count(), gpu_before, "{name}: tree-only run skips GPU");
-        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+        let parsed: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
         assert!(tree_keys(&parsed).contains(&"sheet".to_owned()), "{name}: sheet must mount");
 
         let events = stages.borrow();
@@ -426,7 +426,7 @@ fn tree_only_run_lazily_initializes_gpu_when_capture_frame_is_requested() {
 
     assert_eq!(headless_gpu_init_count(), gpu_before + 1, "GPU should initialize lazily once");
     assert!(captured.load(Ordering::Acquire));
-    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let parsed: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert!(tree_keys(&parsed).contains(&"captured-ok".to_owned()));
 
     std::fs::remove_dir_all(&dir).ok();
@@ -683,7 +683,7 @@ fn headless_cpu_only_renders_snap_and_answers_capture_frame_without_gpu() {
     assert_eq!(headless_gpu_init_count(), gpu_before, "CpuFirst::Only must not initialize GPU");
     assert_eq!(headless_cpu_init_count(), cpu_before + 1, "CpuFirst::Only must initialize HeadlessCpu once");
 
-    let img = ::image::open(&snap).expect("snap PNG must be written").into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).expect("snap PNG must be written");
     assert_eq!(img.dimensions(), (32, 24));
     let px = img.get_pixel(16, 12).0;
     let expected = [
@@ -745,7 +745,7 @@ fn headless_cpu_degrades_layer_blur_with_one_time_diagnostic_and_renders_snap() 
         .expect("degradable LayerBlur must paint degraded on HeadlessCpu");
 
     assert_eq!(headless_gpu_init_count(), gpu_before, "degradable LayerBlur must stay on HeadlessCpu");
-    let img = ::image::open(&snap).expect("degraded snap PNG must exist").into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).expect("degraded snap PNG must exist");
     assert_eq!(img.get_pixel(16, 12).0, [255, 255, 255, 255]);
     let blur_diags: Vec<_> = diags
         .lock()
@@ -811,7 +811,7 @@ fn headless_script_snap_skips_intermediate_rasterization_and_until_idle_renders_
         1,
         "only snap_frame should rasterize during a 31-frame --script --snap run"
     );
-    let fixed_px = ::image::open(&snap_fixed).unwrap().into_rgba8().get_pixel(16, 12).0;
+    let fixed_px = crate::tooling::test_png::open(&snap_fixed).unwrap().get_pixel(16, 12).0;
     assert_eq!(fixed_px, [0, 255, 0, 255], "snap_frame must reflect post-script tapped state");
 
     // 2. --until-idle early stop before snap_frame: renders last_rendered once inside finish_snapshot!
@@ -836,7 +836,7 @@ fn headless_script_snap_skips_intermediate_rasterization_and_until_idle_renders_
         1,
         "--until-idle early stop must render last_rendered exactly once in finish_snapshot"
     );
-    let idle_px = ::image::open(&snap_idle).unwrap().into_rgba8().get_pixel(16, 12).0;
+    let idle_px = crate::tooling::test_png::open(&snap_idle).unwrap().get_pixel(16, 12).0;
     assert_eq!(idle_px, [0, 255, 0, 255], "--until-idle snap must capture final post-script pixels");
 
     std::fs::remove_dir_all(&dir).ok();

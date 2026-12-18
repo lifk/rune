@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::args::{Args, LivePrefs, PreferPrefs};
 use super::{parse_script, script_input, tree_json};
@@ -379,7 +379,7 @@ fn headless_try_run_applies_cli_flags_and_mid_run_script_events() {
         ]))
         .try_run()
         .unwrap();
-    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&cli_tree).unwrap()).unwrap();
+    let parsed: Value = rune_json::parse_owned(&std::fs::read_to_string(&cli_tree).unwrap()).unwrap();
     assert_eq!(parsed["reduced_motion"], true);
     assert_eq!(
         parsed["prefer"],
@@ -416,7 +416,7 @@ fn headless_try_run_applies_cli_flags_and_mid_run_script_events() {
 
     let read_tree = |idx: usize| -> Value {
         let path = super::tree_at_path(&base_tree, idx);
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        rune_json::parse_owned(&std::fs::read_to_string(path).unwrap()).unwrap()
     };
     let t0 = read_tree(0);
     assert!(t0.get("prefer").is_none());

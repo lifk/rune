@@ -573,12 +573,6 @@ impl<S: 'static> LayerHost<S> {
         self.frame_capture.receive_core(self.rt.core_mut())
     }
 
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
-    pub(crate) fn cancel_frame_captures(&mut self, error: crate::CaptureError) {
-        let (rt, mut app) = self.rt.split_mut();
-        rt.cancel_frame_captures(&mut app, error);
-    }
-
     pub fn runtime(&self) -> &Runtime<S> {
         &self.rt
     }
@@ -658,8 +652,6 @@ impl<S: 'static> LayerHost<S> {
     /// Steps animations to display-link target `at` (`CADisplayLink.targetTimestamp`) and presents.
     pub fn frame_at(&mut self, at: Instant) -> EmbedFrame { self.frame_inner(Some(at)).into() }
 
-    #[cfg(target_os = "ios")]
-    pub(crate) fn frame_summary_at(&mut self, at: Instant) -> FrameSummary { self.frame_inner(Some(at)) }
 }
 
 impl<S: 'static> EmbedSurface for LayerHost<S> {
@@ -788,13 +780,17 @@ use options::select_embed_alpha_mode;
 mod apple;
 #[cfg(target_vendor = "apple")]
 pub use apple::prewarm;
+#[cfg(target_os = "ios")]
+mod erased;
+#[cfg(target_os = "ios")]
+pub(crate) use erased::ErasedLayerHost;
 
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
 pub(crate) use android::create_android_surface;
 
-#[cfg(desktop_embed)]
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))))]
 mod desktop;
 
 #[cfg(all(test, target_os = "macos"))]

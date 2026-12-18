@@ -9,12 +9,11 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use zeroize::Zeroize;
-#[cfg(feature = "json")]
-use zeroize::Zeroizing;
 
 use rune_core::color::Color;
-use rune_text::Link;
+#[cfg(feature = "json")]
+use rune_core::zeroize::Zeroizing;
+use rune_text_types::Link;
 
 mod amend;
 mod blocks;
@@ -163,6 +162,10 @@ pub struct TextEdit {
     text_replacements: Option<Arc<[TextReplacement]>>,
     /// Optional locale/user typographic quote pair used by Smart Quotes.
     quote_style: Option<Arc<QuoteStyle>>,
+    /// Active pointer-drag anchor and additive caret baseline paired with the runtime's current
+    /// gesture so `amend_text` remaps them alongside carets. Excluded from `PartialEq`, `Hash`,
+    /// `Debug`, and detached view snapshots; preserved across `Clone`.
+    drag_anchor: amend::DragAnchorSlot,
 }
 
 impl std::fmt::Debug for TextEdit {
@@ -247,54 +250,9 @@ impl Drop for TextEdit {
     }
 }
 
-/// Overwrites every byte `s` holds, its spare capacity too, with zeros the compiler can't leave
-/// out (volatile writes and a fence, as `zeroize`), then empties it. Eight bytes a write, not
-/// one: a 1.7 MB draft's copy goes in a tenth of a millisecond, where a byte at a time was most
-/// of one on every frame a long draft's field was built.
-#[allow(unsafe_code)]
-pub(crate) fn wipe(s: &mut String) {
-    if s.capacity() == 0 {
-        return;
-    }
-    // SAFETY: only zeros are written, inside the allocation (`capacity` bytes from its start),
-    // each at an address aligned for what's written there; the length is reset to 0 after.
-    unsafe {
-        let v = s.as_mut_vec();
-        let (p, cap) = (v.as_mut_ptr(), v.capacity());
-        let head = p.align_offset(8).min(cap);
-        let mut i = 0;
-        while i < head { std::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        while i + 8 <= cap { std::ptr::write_volatile(p.add(i).cast::<u64>(), 0); i += 8; }
-        while i < cap { std::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        v.set_len(0);
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Document text kept aside (an undo step's, a snapshot's): wiped when it goes, as the field's
-/// own text is.
+pub(crate) use rune_core::wipe;
 #[doc(hidden)]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Wiped(pub String);
-
-impl std::ops::Deref for Wiped {
-    type Target = String;
-    fn deref(&self) -> &String {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Wiped {
-    fn deref_mut(&mut self) -> &mut String {
-        &mut self.0
-    }
-}
-
-impl Drop for Wiped {
-    fn drop(&mut self) {
-        wipe(&mut self.0);
-    }
-}
+pub use rune_core::Wiped;
 
 /// What an edit asks of the host.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -331,7 +289,7 @@ impl TextEdit {
     #[doc(hidden)]
     pub fn view_snapshot(&self) -> TextEdit {
         let text = if self.secure
-            || self.last_edit().is_none()
+            || !self.content_rev.reserve_slack()
             || self.text.len() < LARGE_SNAPSHOT_SLACK_MIN_LEN
         {
             self.text.clone()
@@ -375,6 +333,7 @@ impl TextEdit {
             substitutions: self.substitutions,
             text_replacements: self.text_replacements.clone(),
             quote_style: self.quote_style.clone(),
+            drag_anchor: amend::DragAnchorSlot::default(),
         }
     }
 
@@ -425,6 +384,7 @@ impl TextEdit {
             substitutions,
             text_replacements,
             quote_style,
+            drag_anchor: _,
         } = self;
         let should_shrink =
             dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4);
@@ -480,6 +440,7 @@ impl TextEdit {
         dst.substitutions = *substitutions;
         dst.text_replacements = text_replacements.clone();
         dst.quote_style = quote_style.clone();
+        dst.drag_anchor.clear();
     }
 
     /// Clears every field of a non-secure detached snapshot for pooled reuse while retaining only
@@ -526,6 +487,7 @@ impl TextEdit {
             substitutions,
             text_replacements,
             quote_style,
+            drag_anchor,
         } = self;
         text.clear();
         *anchor = 0;
@@ -559,6 +521,7 @@ impl TextEdit {
         *substitutions = TextSubstitutions::default();
         *text_replacements = None;
         *quote_style = None;
+        drag_anchor.clear();
         true
     }
 

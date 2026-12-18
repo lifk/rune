@@ -56,7 +56,7 @@ pub(crate) fn waterfall_culprit_mask(
     }
 
     let mut order: [(usize, f64); 7] = core::array::from_fn(|i| (i, slots[i]));
-    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut remaining = total;
     let mut cutoff = 0.0f64;
@@ -138,7 +138,7 @@ impl WaterfallData {
             };
             (i, ms)
         });
-        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         pairs
             .into_iter()
             .filter(|&(i, _)| self.culprit_mask[i])
@@ -179,12 +179,12 @@ impl WaterfallData {
 #[inline]
 pub(crate) fn stage_name_to_waterfall_idx(stage: Option<&str>) -> Option<usize> {
     match stage? {
-        "host" | "runtime" | "redraw" | "input" | "motion" | "a11y" => Some(0),
+        "host" | "runtime" | "redraw" | "input" | "motion" | "a11y" | "poll" => Some(0),
         "view" | "commit" => Some(1),
         "layout" | "apply" => Some(2),
         "text" | "glyph_atlas" | "text_warm" | "system_font_fallback" => Some(3),
-        "paint" => Some(4),
-        "encode" | "submit" | "upload" | "encodeSubmit" => Some(5),
+        "paint" | "occlude" | "layers" => Some(4),
+        "encode" | "submit" | "upload" | "damage" | "encodeSubmit" => Some(5),
         _ => None,
     }
 }

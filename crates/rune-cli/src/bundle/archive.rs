@@ -243,7 +243,7 @@ fn prepare_sorted_entries(
         }
         normalized.push((name, entry.data.as_slice(), entry.executable));
     }
-    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    rune_core::sort::small_sort_unstable_by(&mut normalized, |a, b| a.0 < b.0);
     Ok(normalized)
 }
 
@@ -263,7 +263,7 @@ pub fn write_bundle_zip(entries: &[ArchiveEntry]) -> Result<Vec<u8>, CliError> {
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| CliError::new("ZIP entry name exceeds 65535 bytes"))?;
         let checksum = crc32(data);
-        let deflated = miniz_oxide::deflate::compress_to_vec(data, 9);
+        let deflated = rune_deflate::compress_raw(data, 9);
         let compressed_size = u32::try_from(deflated.len())
             .map_err(|_| error_fmt(format_args!("ZIP entry `{name}` exceeds 4 GiB limit")))?;
         let mode = if executable {
@@ -476,39 +476,25 @@ fn pad_tar_block(tar: &mut Vec<u8>, payload_len: usize) {
 
 /// Wraps raw bytes in a deterministic RFC 1952 gzip container (`mtime = 0`, `OS = 3`, deflate level 9).
 pub fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
-    let deflated = miniz_oxide::deflate::compress_to_vec(raw, 9);
-    let mut out = Vec::with_capacity(10 + deflated.len() + 8);
-    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03]);
-    out.extend_from_slice(&deflated);
-    out.extend_from_slice(&crc32(raw).to_le_bytes());
-    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    out
+    rune_deflate::compress_gzip(raw, 9)
 }
 
 /// Decompresses and validates an RFC 1952 gzip payload (CRC-32 + ISIZE).
+///
+/// Supports optional RFC 1952 header fields (`FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`) and
+/// concatenated multi-member gzip streams.
 pub fn gunzip_bytes(gz: &[u8]) -> Result<Vec<u8>, CliError> {
-    if gz.len() < 18 || gz[0] != 0x1f || gz[1] != 0x8b || gz[2] != 0x08 {
+    if gz.len() < 10 {
         return Err(CliError::new("invalid gzip header"));
     }
-    let body = &gz[10..gz.len() - 8];
-    let raw = miniz_oxide::inflate::decompress_to_vec(body)
-        .map_err(|err| error_fmt(format_args!("failed to inflate gzip stream: {err:?}")))?;
-    let expected_crc = u32::from_le_bytes([
-        gz[gz.len() - 8],
-        gz[gz.len() - 7],
-        gz[gz.len() - 6],
-        gz[gz.len() - 5],
-    ]);
-    let expected_size = u32::from_le_bytes([
-        gz[gz.len() - 4],
-        gz[gz.len() - 3],
-        gz[gz.len() - 2],
-        gz[gz.len() - 1],
-    ]);
-    if crc32(&raw) != expected_crc || (raw.len() as u32) != expected_size {
-        return Err(CliError::new("gzip CRC-32 or ISIZE verification failed"));
-    }
-    Ok(raw)
+    rune_deflate::decompress_gzip(gz).map_err(|err| match err {
+        rune_deflate::DeflateError::InvalidHeader => CliError::new("invalid gzip header"),
+        rune_deflate::DeflateError::ChecksumMismatch
+        | rune_deflate::DeflateError::LengthMismatch => {
+            CliError::new("gzip CRC-32 or ISIZE verification failed")
+        }
+        other => error_fmt(format_args!("failed to inflate gzip stream: {other}")),
+    })
 }
 
 /// Builds a deterministic pure-Rust Debian `.deb` archive (`!<arch>\n` containing
@@ -571,6 +557,36 @@ pub fn collect_dir_entries(
     Ok(entries)
 }
 
+/// Returns symlink-free metadata for `path`, rejecting symlinks, Windows reparse points, and
+/// special entries that are neither regular files nor directories.
+pub(crate) fn non_symlink_metadata(path: &Path) -> Result<fs::Metadata, CliError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(error_fmt(format_args!(
+            "refusing symlink at {}",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return Err(error_fmt(format_args!(
+                "refusing reparse point at {}",
+                path.display()
+            )));
+        }
+    }
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(error_fmt(format_args!(
+            "refusing unsupported special file at {} (expected regular file or directory)",
+            path.display()
+        )));
+    }
+    Ok(meta)
+}
+
 fn collect_dir_recursive(
     root: &Path,
     dir: &Path,
@@ -593,18 +609,13 @@ fn collect_dir_recursive(
         })?;
         children.push(entry.path());
     }
-    children.sort();
+    rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
 
     for path in children {
-        let meta = fs::metadata(&path).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to stat {}: {err}",
-                path.display()
-            ))
-        })?;
+        let meta = non_symlink_metadata(&path)?;
         if meta.is_dir() {
             collect_dir_recursive(root, &path, archive_prefix, exec_rel_paths, out)?;
-        } else if meta.is_file() {
+        } else {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -642,12 +653,7 @@ fn is_unix_executable(_meta: &fs::Metadata) -> bool {
 
 /// Copies a file or directory recursively from `src` into `dst`.
 pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<(), CliError> {
-    let meta = fs::metadata(src).map_err(|err| {
-        error_fmt(format_args!(
-            "resource not found {}: {err}",
-            src.display()
-        ))
-    })?;
+    let meta = non_symlink_metadata(src)?;
     if meta.is_dir() {
         fs::create_dir_all(dst).map_err(|err| {
             error_fmt(format_args!(
@@ -667,7 +673,7 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<(), CliError> {
             })?;
             children.push(entry.path());
         }
-        children.sort();
+        rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
         for child in children {
             if let Some(name) = child.file_name() {
                 copy_path_recursive(&child, &dst.join(name))?;

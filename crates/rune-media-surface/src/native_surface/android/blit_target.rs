@@ -1,0 +1,267 @@
+//! Precompiled Vulkan 1.0 fullscreen-triangle SPIR-V shaders and pooled `rune_gpu::Texture` blit
+//! targets (`TextureUses::RESOURCE` / `SHADER_READ_ONLY_OPTIMAL`) for `ycbcr_blit`.
+
+#![allow(unsafe_code)]
+
+use super::abi::select_memory_type;
+use super::vulkan::vk_target_format;
+use crate::native_surface::pipeline;
+use rune_gpu::vk;
+
+// Validated with `glslc --target-env=vulkan1.0 -O` and `spirv-val --target-env vulkan1.0`.
+// Source:
+// ```glsl
+// #version 450
+// out gl_PerVertex { vec4 gl_Position; };
+// layout(location = 0) out vec2 v_uv;
+// void main() {
+//     vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+//     v_uv = uv;
+//     gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+// }
+// ```
+pub(super) const BLIT_VS_SPV: &[u32] = &[
+    0x07230203, 0x00010000, 0x000d000b, 0x0000002c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0008000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000c, 0x00000018, 0x0000001d,
+    0x00040047, 0x0000000c, 0x0000000b, 0x0000002a, 0x00040047, 0x00000018, 0x0000001e, 0x00000000,
+    0x00030047, 0x0000001b, 0x00000002, 0x00050048, 0x0000001b, 0x00000000, 0x0000000b, 0x00000000,
+    0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020,
+    0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040015, 0x0000000a, 0x00000020, 0x00000001,
+    0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c, 0x00000001,
+    0x0004002b, 0x0000000a, 0x0000000e, 0x00000001, 0x0004002b, 0x0000000a, 0x00000010, 0x00000002,
+    0x00040020, 0x00000017, 0x00000003, 0x00000007, 0x0004003b, 0x00000017, 0x00000018, 0x00000003,
+    0x00040017, 0x0000001a, 0x00000006, 0x00000004, 0x0003001e, 0x0000001b, 0x0000001a, 0x00040020,
+    0x0000001c, 0x00000003, 0x0000001b, 0x0004003b, 0x0000001c, 0x0000001d, 0x00000003, 0x0004002b,
+    0x0000000a, 0x0000001e, 0x00000000, 0x0004002b, 0x00000006, 0x00000020, 0x40000000, 0x0004002b,
+    0x00000006, 0x00000022, 0x3f800000, 0x0004002b, 0x00000006, 0x00000025, 0x00000000, 0x00040020,
+    0x00000029, 0x00000003, 0x0000001a, 0x0005002c, 0x00000007, 0x0000002b, 0x00000022, 0x00000022,
+    0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d,
+    0x0000000a, 0x0000000d, 0x0000000c, 0x000500c4, 0x0000000a, 0x0000000f, 0x0000000d, 0x0000000e,
+    0x000500c7, 0x0000000a, 0x00000011, 0x0000000f, 0x00000010, 0x0004006f, 0x00000006, 0x00000012,
+    0x00000011, 0x000500c7, 0x0000000a, 0x00000014, 0x0000000d, 0x00000010, 0x0004006f, 0x00000006,
+    0x00000015, 0x00000014, 0x00050050, 0x00000007, 0x00000016, 0x00000012, 0x00000015, 0x0003003e,
+    0x00000018, 0x00000016, 0x0005008e, 0x00000007, 0x00000021, 0x00000016, 0x00000020, 0x00050083,
+    0x00000007, 0x00000024, 0x00000021, 0x0000002b, 0x00050051, 0x00000006, 0x00000026, 0x00000024,
+    0x00000000, 0x00050051, 0x00000006, 0x00000027, 0x00000024, 0x00000001, 0x00070050, 0x0000001a,
+    0x00000028, 0x00000026, 0x00000027, 0x00000025, 0x00000022, 0x00050041, 0x00000029, 0x0000002a,
+    0x0000001d, 0x0000001e, 0x0003003e, 0x0000002a, 0x00000028, 0x000100fd, 0x00010038,
+];
+
+// Source:
+// ```glsl
+// #version 450
+// layout(set = 0, binding = 0) uniform sampler2D u_tex;
+// layout(location = 0) in vec2 v_uv;
+// layout(location = 0) out vec4 o_color;
+// void main() { o_color = texture(u_tex, v_uv); }
+// ```
+pub(super) const BLIT_FS_ALPHA_SPV: &[u32] = &[
+    0x07230203, 0x00010000, 0x000d000b, 0x00000014, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0007000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00000011, 0x00030010,
+    0x00000004, 0x00000007, 0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00040047, 0x0000000d,
+    0x00000021, 0x00000000, 0x00040047, 0x0000000d, 0x00000022, 0x00000000, 0x00040047, 0x00000011,
+    0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
+    0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008,
+    0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x00090019, 0x0000000a,
+    0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b,
+    0x0000000b, 0x0000000a, 0x00040020, 0x0000000c, 0x00000000, 0x0000000b, 0x0004003b, 0x0000000c,
+    0x0000000d, 0x00000000, 0x00040017, 0x0000000f, 0x00000006, 0x00000002, 0x00040020, 0x00000010,
+    0x00000001, 0x0000000f, 0x0004003b, 0x00000010, 0x00000011, 0x00000001, 0x00050036, 0x00000002,
+    0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x0000000b, 0x0000000e,
+    0x0000000d, 0x0004003d, 0x0000000f, 0x00000012, 0x00000011, 0x00050057, 0x00000007, 0x00000013,
+    0x0000000e, 0x00000012, 0x0003003e, 0x00000009, 0x00000013, 0x000100fd, 0x00010038,
+];
+
+// Source:
+// ```glsl
+// #version 450
+// layout(set = 0, binding = 0) uniform sampler2D u_tex;
+// layout(location = 0) in vec2 v_uv;
+// layout(location = 0) out vec4 o_color;
+// void main() { o_color = vec4(texture(u_tex, v_uv).rgb, 1.0); }
+// ```
+pub(super) const BLIT_FS_OPAQUE_SPV: &[u32] = &[
+    0x07230203, 0x00010000, 0x000d000b, 0x0000001b, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0007000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00000011, 0x00030010,
+    0x00000004, 0x00000007, 0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00040047, 0x0000000d,
+    0x00000021, 0x00000000, 0x00040047, 0x0000000d, 0x00000022, 0x00000000, 0x00040047, 0x00000011,
+    0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
+    0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008,
+    0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x00090019, 0x0000000a,
+    0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b,
+    0x0000000b, 0x0000000a, 0x00040020, 0x0000000c, 0x00000000, 0x0000000b, 0x0004003b, 0x0000000c,
+    0x0000000d, 0x00000000, 0x00040017, 0x0000000f, 0x00000006, 0x00000002, 0x00040020, 0x00000010,
+    0x00000001, 0x0000000f, 0x0004003b, 0x00000010, 0x00000011, 0x00000001, 0x0004002b, 0x00000006,
+    0x00000016, 0x3f800000, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+    0x00000005, 0x0004003d, 0x0000000b, 0x0000000e, 0x0000000d, 0x0004003d, 0x0000000f, 0x00000012,
+    0x00000011, 0x00050057, 0x00000007, 0x00000013, 0x0000000e, 0x00000012, 0x00050051, 0x00000006,
+    0x00000017, 0x00000013, 0x00000000, 0x00050051, 0x00000006, 0x00000018, 0x00000013, 0x00000001,
+    0x00050051, 0x00000006, 0x00000019, 0x00000013, 0x00000002, 0x00070050, 0x00000007, 0x0000001a,
+    0x00000017, 0x00000018, 0x00000019, 0x00000016, 0x0003003e, 0x00000009, 0x0000001a, 0x000100fd,
+    0x00010038,
+];
+
+/// Pooled RGB render target for raw Vulkan YCbCr blits, exposed to `wgpu` strictly as
+/// `TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) so `wgpu`'s tracker never emits an
+/// `UNDEFINED` discard transition over blitted pixels.
+pub(super) struct BlitTarget {
+    pub(super) texture: rune_gpu::Texture,
+    pub(super) framebuffer: vk::Framebuffer,
+}
+
+/// Allocates one pooled `BlitTarget` (`VkImage` + `VkDeviceMemory` + `VkImageView` +
+/// `VkFramebuffer`) wrapped as a `TEXTURE_BINDING`-only `rune_gpu::Texture`.
+pub(super) fn create_blit_target(
+    device: &rune_gpu::Device,
+    render_pass: vk::RenderPass,
+    size: [u32; 2],
+    format: rune_gpu::TextureFormat,
+) -> Result<BlitTarget, String> {
+    let vk_fmt = vk_target_format(format)?;
+    let (Some(instance), Some(physical), Some(raw)) = (
+        device.try_raw_vk_instance(),
+        device.try_raw_physical_device(),
+        device.try_raw_vk_device(),
+    ) else {
+        return Err("AHardwareBuffer blit needs Rune's Vulkan backend".to_string());
+    };
+
+    let img_info = vk::ImageCreateInfo {
+        image_type: vk::ImageType::TYPE_2D,
+        format: vk_fmt,
+        extent: vk::Extent3D { width: size[0], height: size[1], depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: vk::SampleCountFlags::TYPE_1,
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        sharing_mode: vk::SharingMode::EXCLUSIVE,
+        initial_layout: vk::ImageLayout::UNDEFINED,
+        ..Default::default()
+    };
+    // SAFETY: valid non-external 2D `VkImageCreateInfo` on `raw`.
+    let image = unsafe { raw.create_image(&img_info) }
+        .map_err(|e| format!("create AHB blit target image: {e}"))?;
+
+    // SAFETY: `image` is a non-external Vulkan image, so querying its requirements is valid.
+    let req = unsafe { raw.get_image_memory_requirements(image) };
+    // SAFETY: read-only memory properties query on live physical device.
+    let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
+    let flags: Vec<u32> = mem_props
+        .memory_types_as_slice()
+        .iter()
+        .map(|t| t.property_flags.as_raw())
+        .collect();
+    let Some(mem_idx) = select_memory_type(
+        req.memory_type_bits,
+        &flags,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw(),
+    ) else {
+        // SAFETY: destroys the unbound `image` on error.
+        unsafe { raw.destroy_image(image) };
+        return Err("no compatible Vulkan memory type for AHB blit target".into());
+    };
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo { image, ..Default::default() };
+    let mut alloc_info = vk::MemoryAllocateInfo {
+        allocation_size: req.size,
+        memory_type_index: mem_idx,
+        ..Default::default()
+    };
+    // SAFETY: `dedicated` stays pinned on the stack across `allocate_memory`.
+    let memory = match unsafe {
+        vk::push_next(&mut alloc_info, &mut dedicated);
+        raw.allocate_memory(&alloc_info)
+    } {
+        Ok(mem) => mem,
+        Err(e) => {
+            // SAFETY: destroys the unbound `image` on error.
+            unsafe { raw.destroy_image(image) };
+            return Err(format!("allocate AHB blit target memory: {e}"));
+        }
+    };
+    // SAFETY: `memory` satisfies `req` for `image`.
+    if let Err(e) = unsafe { raw.bind_image_memory(image, memory, 0) } {
+        // SAFETY: frees unreferenced `memory` and destroys `image` on bind failure.
+        unsafe {
+            raw.free_memory(memory);
+            raw.destroy_image(image);
+        }
+        return Err(format!("bind AHB blit target memory: {e}"));
+    }
+    let view_info = vk::ImageViewCreateInfo {
+        image,
+        view_type: vk::ImageViewType::TYPE_2D,
+        format: vk_fmt,
+        subresource_range: vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        ..Default::default()
+    };
+    // SAFETY: `image` is bound and matches `vk_fmt`.
+    let view = match unsafe { raw.create_image_view(&view_info) } {
+        Ok(v) => v,
+        Err(e) => {
+            // SAFETY: destroys unsubmitted `image` and frees `memory` on error.
+            unsafe {
+                raw.destroy_image(image);
+                raw.free_memory(memory);
+            }
+            return Err(format!("create AHB blit target view: {e}"));
+        }
+    };
+    let attachments = [view];
+    let fb_info = vk::FramebufferCreateInfo {
+        render_pass,
+        attachment_count: attachments.len() as u32,
+        p_attachments: attachments.as_ptr(),
+        width: size[0],
+        height: size[1],
+        layers: 1,
+        ..Default::default()
+    };
+    // SAFETY: `render_pass` and `view` share `vk_fmt`, 1x MSAA, and single layer.
+    let framebuffer = match unsafe { raw.create_framebuffer(&fb_info) } {
+        Ok(fb) => fb,
+        Err(e) => {
+            // SAFETY: destroys unsubmitted `view`, `image`, and frees `memory` on error.
+            unsafe {
+                raw.destroy_image_view(view);
+                raw.destroy_image(image);
+                raw.free_memory(memory);
+            }
+            return Err(format!("create AHB blit framebuffer: {e}"));
+        }
+    };
+
+    let desc = pipeline::descriptor(size[0], size[1], format);
+    let drop_device = raw.clone();
+    let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        // SAFETY: invoked when the texture retires after all GPU work referencing `image`
+        // completes while `drop_device` (`VkDevice`) is still alive.
+        unsafe {
+            drop_device.destroy_framebuffer(framebuffer);
+            drop_device.destroy_image_view(view);
+            drop_device.destroy_image(image);
+            drop_device.free_memory(memory);
+        }
+    });
+    // SAFETY: `image` and `memory` belong to `device`, match `desc`, and enter/leave in
+    // `SHADER_READ_ONLY_OPTIMAL`.
+    let texture = unsafe {
+        device.texture_from_vk_image_with_components(
+            image,
+            &desc,
+            Some(drop_cb),
+            vk::ComponentMapping::default(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
+    };
+    Ok(BlitTarget { texture, framebuffer })
+}

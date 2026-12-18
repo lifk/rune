@@ -1,12 +1,14 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::*;
 use winit::window::Theme;
 
 #[test]
 fn default_is_system_and_maps_to_none() {
     assert_eq!(ColorScheme::default(), ColorScheme::System);
-    assert_eq!(ColorScheme::System.winit_theme(), None);
-    assert_eq!(ColorScheme::Light.winit_theme(), Some(Theme::Light));
-    assert_eq!(ColorScheme::Dark.winit_theme(), Some(Theme::Dark));
+    assert_eq!(crate::window::color_scheme::winit_theme(ColorScheme::System), None);
+    assert_eq!(crate::window::color_scheme::winit_theme(ColorScheme::Light), Some(Theme::Light));
+    assert_eq!(crate::window::color_scheme::winit_theme(ColorScheme::Dark), Some(Theme::Dark));
 }
 
 #[test]
@@ -52,7 +54,7 @@ fn platform_resolution_lets_macos_inherit_nsapp_and_resolves_linux_explicitly() 
         assert_eq!(window_theme_for_platform(ColorScheme::Dark, app, ThemePlatform::MacOs), Some(Theme::Dark));
 
         // On Windows, a System window inherits the app-wide scheme and passes None for System.
-        assert_eq!(window_theme_for_platform(ColorScheme::System, app, ThemePlatform::Windows), app.winit_theme());
+        assert_eq!(window_theme_for_platform(ColorScheme::System, app, ThemePlatform::Windows), crate::window::color_scheme::winit_theme(app));
         assert_eq!(window_theme_for_platform(ColorScheme::Light, app, ThemePlatform::Windows), Some(Theme::Light));
         assert_eq!(window_theme_for_platform(ColorScheme::Dark, app, ThemePlatform::Windows), Some(Theme::Dark));
 
@@ -393,7 +395,7 @@ fn runtime_surface_dark_and_help_look_honor_color_scheme_without_opaque_root_fil
 #[test]
 fn start_web_runtime_seeds_app_color_scheme_for_transparent_and_unfilled_roots() {
     let app = crate::App::new(crate::AppSpec::new("WebScheme", (200.0, 120.0), || (), |_, _| crate::el()))
-        .window_options(crate::WindowOptions { transparent: true, ..crate::WindowOptions::default() })
+        .window_options({ let mut __o: crate::WindowOptions = crate::WindowOptions::default(); __o.transparent = true; __o })
         .color_scheme(ColorScheme::Light);
     let (mut rt, ..) = crate::platform::web_math::start_web_runtime(
         app,
@@ -655,7 +657,7 @@ fn windows_restart_with_explicit_color_scheme_preserves_os_system_dark_and_follo
             ColorScheme::System,
             ThemePlatform::Windows,
         );
-        assert_eq!(winit_reported, launch_scheme.winit_theme());
+        assert_eq!(winit_reported, crate::window::color_scheme::winit_theme(launch_scheme));
         let init_dark = resolve_window_dark(
             None,
             cache.get_or_init(|| unreachable!()),

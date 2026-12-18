@@ -7,17 +7,22 @@ use super::code;
 use super::geometry::{dist, lerp};
 use super::hover::{Hover, Trace};
 use super::ink;
-use super::model::{Label, Op, Scene, room};
+use super::model::{Label, Op, Scene, room, sanitize_font};
 use super::parts::{Mark, Names, pieces};
 use crate::DiagramStyle;
+
+/// Smallest fit scale allowed when shrinking a diagram, keeping `1.0 / scale` finite.
+const MIN_FIT_SCALE: f32 = 1.0e-3;
 
 /// How much a canvas `width` points wide is drawn at to fit its card in `paint.max_width`, down
 /// to `paint.min_scale`.
 fn fit(width: f32, paint: &DiagramStyle) -> f32 {
-    if width <= room(paint) {
+    let avail = room(paint);
+    if !width.is_finite() || width <= 0.0 || avail.is_nan() || width <= avail {
         1.0
     } else {
-        (room(paint) / width).max(paint.min_scale.clamp(0.0, 1.0))
+        let floor = if paint.min_scale.is_finite() { paint.min_scale.clamp(0.0, 1.0) } else { 0.75 };
+        (avail.max(0.0) / width).max(floor).clamp(MIN_FIT_SCALE, 1.0)
     }
 }
 
@@ -49,6 +54,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
     if s.is_empty() {
         return Measured::default();
     }
+    let font = sanitize_font(font);
     let (text, code) = code::split(s);
     let spans = code.spans(font, None);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -85,6 +91,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
 /// [`measure`], wrapped to the narrowest width that takes as few lines, so the lines come out
 /// even and none is a lone word.
 pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
+    let font = sanitize_font(font);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         if s.is_empty() {
@@ -323,7 +330,7 @@ impl Canvas {
                 code: m.code.clone(),
                 at,
                 size: m.size,
-                font,
+                font: sanitize_font(font),
                 color,
                 wrap: m.wrap,
                 align,
@@ -398,6 +405,7 @@ impl Canvas {
     }
 
     pub(crate) fn finish(mut self, scale: f32, paint: &DiagramStyle) -> Option<Scene> {
+        let scale = if scale.is_finite() { scale.max(MIN_FIT_SCALE) } else { 1.0 };
         if self.ops.is_empty() && self.labels.is_empty() {
             return None;
         }

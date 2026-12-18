@@ -225,6 +225,9 @@ macro_rules! common_field_setters {
             /// Enable or disable Smart Dashes (`--` -> `–`, `---` -> `—`) on this field
             /// ([`El::smart_dashes`](rune::El::smart_dashes)).
             [vis] smart_dashes(on: bool);
+            /// Enable or disable automatic double-space period substitution (`"  "` -> `". "`) on
+            /// this field ([`El::smart_period`](rune::El::smart_period)).
+            [vis] smart_period(on: bool);
             /// Enable or disable system Text Replacement on this field
             /// ([`El::text_replacement`](rune::El::text_replacement)).
             [vis] text_replacement(on: bool);
@@ -369,6 +372,12 @@ macro_rules! rich_forwarders {
             [vis] input_mode(mode: rune::InputMode);
             /// Browser and OS autofill hint ([`El::autofill`](rune::El::autofill), HTML `autocomplete`).
             [vis] autofill(hint: rune::Autofill);
+            /// Override virtual keyboard auto-capitalization
+            /// ([`El::autocapitalize`](rune::El::autocapitalize), HTML `autocapitalize`).
+            [vis] autocapitalize(mode: rune::Autocapitalize);
+            /// Override virtual keyboard autocorrection, suggestions, and smart punctuation
+            /// ([`El::autocorrect`](rune::El::autocorrect), HTML `autocorrect`).
+            [vis] autocorrect(on: bool);
             /// The most characters this field takes ([`El::max_len`](rune::El::max_len), Unicode
             /// scalar values): typing past it does nothing, and a paste or IME commit is cut to fit
             /// at a grapheme's edge.

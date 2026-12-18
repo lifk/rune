@@ -9,11 +9,10 @@ use std::rc::Rc;
 use std::sync::{Arc, RwLockReadGuard, RwLockWriteGuard};
 use std::sync::atomic::AtomicU64;
 
-use objc2::MainThreadMarker;
-use objc2::rc::{Retained, Weak};
-use objc2_app_kit::{
+use rune_objc::app_kit::{
     NSAccessibilityPostNotification, NSAccessibilityUIElementDestroyedNotification, NSView,
 };
+use rune_objc::{Retained, Weak};
 use rune_core::fx::FxHashMap;
 
 use crate::{A11yTree, ActionHandler, ActionRequest, NodeId, SharedA11yTree};
@@ -43,7 +42,6 @@ pub(crate) struct Context {
     pub(crate) tree: SharedA11yTree,
     pub(crate) action_handler: Rc<dyn ActionHandlerNoMut>,
     platform_nodes: RefCell<FxHashMap<NodeId, Retained<PlatformNode>>>,
-    pub(crate) mtm: MainThreadMarker,
     /// Per-adapter monotonic timestamp (milliseconds since `AX_QUERY_EPOCH`, biased by `+1` so
     /// `0` means unobserved) updated by external `NSView`, `PlatformNode`, and `CustomActionTarget`
     /// selectors.
@@ -57,7 +55,6 @@ impl Debug for Context {
             .field("tree", &self.tree)
             .field("action_handler", &"ActionHandler")
             .field("platform_nodes", &self.platform_nodes)
-            .field("mtm", &self.mtm)
             .field("last_ax_query_ms", &self.last_ax_query_ms)
             .finish()
     }
@@ -69,13 +66,11 @@ impl Context {
         view: Weak<NSView>,
         tree: A11yTree,
         action_handler: Rc<dyn ActionHandlerNoMut>,
-        mtm: MainThreadMarker,
     ) -> Rc<Self> {
         Self::with_ax_query_tracker(
             view,
             tree,
             action_handler,
-            mtm,
             Arc::new(AtomicU64::new(0)),
         )
     }
@@ -84,14 +79,12 @@ impl Context {
         view: Weak<NSView>,
         tree: A11yTree,
         action_handler: Rc<dyn ActionHandlerNoMut>,
-        mtm: MainThreadMarker,
         last_ax_query_ms: Arc<AtomicU64>,
     ) -> Rc<Self> {
         Self::with_shared_tree(
             view,
             SharedA11yTree::new(tree),
             action_handler,
-            mtm,
             last_ax_query_ms,
         )
     }
@@ -100,7 +93,6 @@ impl Context {
         view: Weak<NSView>,
         tree: SharedA11yTree,
         action_handler: Rc<dyn ActionHandlerNoMut>,
-        mtm: MainThreadMarker,
         last_ax_query_ms: Arc<AtomicU64>,
     ) -> Rc<Self> {
         Rc::new(Self {
@@ -108,7 +100,6 @@ impl Context {
             tree,
             action_handler,
             platform_nodes: RefCell::new(FxHashMap::default()),
-            mtm,
             last_ax_query_ms,
         })
     }
@@ -142,18 +133,52 @@ impl Context {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DESTROY_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_destroy_hook<R>(hook: impl FnMut() + 'static, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Box<dyn FnMut()>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DESTROY_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = DESTROY_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+fn invoke_destroy_hook() {
+    let hook = DESTROY_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook();
+        DESTROY_HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         let platform_nodes = self.platform_nodes.borrow();
         for platform_node in platform_nodes.values() {
-            // SAFETY: `Context` is main-thread-owned (`MainThreadMarker`) and `platform_node` is a
-            // live `NSAccessibilityElement` subclass.
+            // SAFETY: `Context` is main-thread-owned and `platform_node` is a live
+            // `NSAccessibilityElement` subclass; the notification static is immutable.
             unsafe {
                 NSAccessibilityPostNotification(
-                    platform_node,
+                    platform_node.as_objc_ptr(),
                     NSAccessibilityUIElementDestroyedNotification,
                 );
             }
+            #[cfg(test)]
+            invoke_destroy_hook();
         }
     }
 }

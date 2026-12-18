@@ -113,7 +113,7 @@ export const principles: Entry[] = [
     ),
     spec: [{ label: "Render", values: [<code>--snap out.png --at 0.25</code>], mono: true }],
     code: [
-      at("crates/rune/src/tooling.rs", "--snap, --scene, --script, --trace"),
+      at("crates/rune-devtools/src/tooling.rs", "--snap, --scene, --script, --trace"),
     ],
   },
   {
@@ -134,8 +134,8 @@ export const principles: Entry[] = [
     body: (
       <p>
         The renderer has <code>crates/rune-ref</code>, springs are checked against ODE integration, and{" "}
-        <code>rune-taffy</code> compares against upstream <code>TaffyTree</code> (run locally and on scheduled macOS
-        CI). A full per-change differential reference suite across all four subsystems remains Target.
+        <code>rune-layout</code> carries unit and regression suites covering Flexbox, Grid, Block, out-of-flow, and
+        deep-stack layout. A full per-change differential reference suite across all four subsystems remains Target.
       </p>
     ),
     spec: [{ label: "Reference", values: ["CPU renderer, no GPU tricks"] }],
@@ -157,7 +157,7 @@ export const principles: Entry[] = [
     ),
     code: [
       at("crates/rune-motion/src/trace.rs", "motion traces"),
-      at("crates/rune/src/tooling.rs", "--tree, --trace"),
+      at("crates/rune-devtools/src/tooling.rs", "--tree, --trace"),
     ],
   },
   {
@@ -183,7 +183,7 @@ export const principles: Entry[] = [
         mono: true,
       },
     ],
-    code: [at("crates/rune/src/hot.rs", "live Rust hot-patching"), at("research/08-spike-hot-patch.md", "989 ms median")],
+    code: [at("crates/rune-devtools/src/hot.rs", "live Rust hot-patching"), at("research/08-spike-hot-patch.md", "989 ms median")],
   },
   {
     slug: "budgets",
@@ -212,7 +212,7 @@ export const principles: Entry[] = [
         storage for huge files and iOS <code>UITextInput</code> remain Target.
       </p>
     ),
-    spec: [{ label: "Uses", values: ["wgpu, Taffy, Parley, AccessKit"] }],
+    spec: [{ label: "Uses", values: ["wgpu, rune-layout, Parley, AccessKit"] }],
     code: [at("crates/rune/Cargo.toml", "dependencies")],
   },
 ]
@@ -246,18 +246,18 @@ export const layers: Entry[] = [
     title: "Layout",
     body: (
       <p>
-        Taffy's solver runs over <code>rune_taffy::LayoutStore</code> beside Rune's node tree (one unified tree is
+        <code>rune-layout</code>'s iterative solver runs over <code>rune_layout::LayoutStore</code> beside Rune's node tree (one unified tree is
         Target). Layout runs once, at the target state; moving between layouts is driven by Rune's spring tracks (on the
         main thread today; dedicated render thread is Target). Long lists build only the visible rows plus overscan and
         keep the rest as estimated heights.
       </p>
     ),
     spec: [
-      { label: "Uses", values: ["Taffy"] },
-      { label: "Not", values: ["own engine, SwiftUI-style proposals"] },
+      { label: "Uses", values: ["rune-layout"] },
+      { label: "Not", values: ["external layout crate, SwiftUI-style proposals"] },
     ],
     code: [
-      at("crates/rune/src/runtime.rs", "Taffy via LayoutStore"),
+      at("crates/rune/src/runtime.rs", "rune-layout via LayoutStore"),
       at("crates/rune/src/el/virtual_list.rs", "visible rows only"),
     ],
   },
@@ -334,9 +334,9 @@ export const layers: Entry[] = [
       { label: "Not", values: ["Skia, compute Vello, hand-written Vulkan/D3D12"] },
     ],
     code: [
-      at("crates/rune/src/render.rs"),
+      at("crates/rune-host/src/render.rs"),
       at("crates/rune/src/shaders/shader.wgsl", "one uber-quad pipeline"),
-      at("crates/rune-core/src/shape.rs", "strokes and fills"),
+      at("crates/rune-shape/src/lib.rs", "strokes and fills"),
     ],
   },
   {
@@ -354,10 +354,10 @@ export const layers: Entry[] = [
       { label: "Not", values: ["SDL3, another UI framework"] },
     ],
     code: [
-      at("crates/rune/src/window/mod.rs", "window host"),
-      at("crates/rune/src/platform/macos.rs"),
-      at("crates/rune/src/platform/win32.rs", "overlays"),
-      at("crates/rune/src/platform/layer_shell.rs", "Wayland overlays"),
+      at("crates/rune-host/src/window/mod.rs", "window host"),
+      at("crates/rune-host/src/platform/macos.rs"),
+      at("crates/rune-host/src/platform/win32.rs", "overlays"),
+      at("crates/rune-host/src/platform/layer_shell.rs", "Wayland overlays"),
       at("crates/rune/src/a11y/mod.rs", "UI Automation, NSAccessibility and AT-SPI adapters"),
     ],
   },
@@ -386,7 +386,7 @@ export const layers: Entry[] = [
       </p>
     ),
     code: [
-      at("crates/rune/src/tooling.rs", "scenes and flags"),
+      at("crates/rune-devtools/src/tooling.rs", "scenes and flags"),
       at("crates/rune-motion/src/trace.rs", "motion traces"),
     ],
   },
@@ -402,7 +402,7 @@ export const layers: Entry[] = [
         timed steps running on the logical clock, the same every time.
       </p>
     ),
-    code: [at("crates/rune/src/playground.rs", "stories, triggers and replay")],
+    code: [at("crates/rune-devtools/src/playground.rs", "stories, triggers and replay")],
   },
 ]
 
@@ -441,8 +441,8 @@ export const decisions: Decision[] = [
   },
   {
     area: "Layout",
-    chose: "Taffy via rune_taffy::LayoutStore",
-    rejected: "An own engine, SwiftUI-style proposals",
+    chose: "rune-layout (rune_layout::LayoutStore)",
+    rejected: "External layout solver dependency, SwiftUI-style proposals",
     why: "Agents already know flexbox; LayoutStore sits beside Rune's node tree today (one unified tree is Target).",
   },
   {

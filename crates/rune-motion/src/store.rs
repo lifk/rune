@@ -16,7 +16,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::carry::Carry;
 use crate::curve::{Anim, Blend, Curve, Decay};
 use crate::layer::{Kind, Layer};
-use crate::props::{NodeId, Prop, PropClass, PropId};
+use crate::props::{NodeId, Prop, PropClass, PropId, prop};
 use crate::spring::Spring;
 use crate::value::{Animatable, MAX_LANES, lanes};
 
@@ -31,6 +31,22 @@ mod typed;
 use self::tracks::Mode;
 
 const NONE: u32 = u32::MAX;
+const TOUCH_LOG_CAP: usize = 256;
+const _: () = assert!(TOUCH_LOG_CAP.is_power_of_two());
+
+#[inline]
+fn is_default_spatial_touch(prop_id: PropId, class: PropClass) -> bool {
+    matches!(
+        class,
+        PropClass::Spatial
+            | PropClass::Scale
+            | PropClass::Gesture
+            | PropClass::Presence
+            | PropClass::Shape
+    ) && prop_id != prop::RADIUS.id
+        && prop_id != prop::MASK.id
+        && prop_id != prop::PRESENCE_OPACITY.id
+}
 
 /// A generational handle to one track.
 ///
@@ -56,10 +72,6 @@ const fn next_generation(generation: NonZeroU32) -> NonZeroU32 {
 impl TrackId {
     pub(crate) fn index_usize(self) -> usize {
         self.index as usize
-    }
-
-    pub(crate) fn set_index(&mut self, index: u32) {
-        self.index = index;
     }
 
     #[cfg(test)]
@@ -223,6 +235,10 @@ pub struct AnimationStore {
     /// clears it wherever a track's timing or pose changes.
     t_held: Vec<bool>,
     track_free: Vec<u32>,
+    /// Minimum generation assigned to newly pushed or relocated track slots; bumped past all seen
+    /// generations whenever compaction discards dead slots. Wraps `u32::MAX -> 1` to keep
+    /// `NonZeroU32` valid (avoiding `0` rather than guaranteeing infinite ABA prevention).
+    min_generation: NonZeroU32,
 
     /// Index 0 stands for the store's own clock and is never read.
     clocks: Vec<SubClock>,
@@ -234,6 +250,12 @@ pub struct AnimationStore {
     /// where these are read, and freeing a track never scans them.
     touched: Vec<TrackId>,
     set_touched: Vec<TrackId>,
+    /// Monotonic count of deactivated/settled and ticked-`set` touches appended to `touch_log`.
+    touch_seq: u64,
+    /// Lazily allocated bounded ring (power-of-two `TOUCH_LOG_CAP`) preserving `(NodeId, PropId)`
+    /// across ticks after `touched` is cleared, without unbounded growth when no reader attaches.
+    touch_log: Vec<(NodeId, PropId)>,
+    touch_filter: Option<fn(PropId) -> bool>,
     /// Tracks started or retargeted since the last tick, and between the two before (`started`).
     starts: Vec<TrackId>,
     ticked_starts: Vec<TrackId>,
@@ -280,12 +302,16 @@ impl AnimationStore {
             t_clock: Vec::new(),
             t_held: Vec::new(),
             track_free: Vec::new(),
+            min_generation: NonZeroU32::MIN,
             clocks: Vec::new(),
             clock_free: Vec::new(),
             node_clock: FxMap::default(),
             active: Vec::new(),
             touched: Vec::new(),
             set_touched: Vec::new(),
+            touch_seq: 0,
+            touch_log: Vec::new(),
+            touch_filter: None,
             starts: Vec::new(),
             ticked_starts: Vec::new(),
             extra: Vec::new(),
@@ -347,9 +373,18 @@ impl AnimationStore {
     }
 
     /// Sets the frame's target presentation time. Apply this frame's commits after this, then `tick`.
+    ///
+    /// Non-finite timestamps (`NaN`, `±inf`) are ignored so they cannot poison the store or active
+    /// sub-clocks.
     pub fn set_time(&mut self, t: f64) {
+        if !t.is_finite() {
+            return;
+        }
         let dt = t - self.now;
         self.now = t;
+        if self.node_clock.is_empty() {
+            return;
+        }
         for c in self.clocks.iter_mut().skip(1).filter(|c| c.nodes > 0 && c.scale != 0.0) {
             c.time += dt * c.scale as f64;
         }
@@ -362,7 +397,11 @@ impl AnimationStore {
     }
 
     /// Device pixels per point; sets settle thresholds below the 1/64 px snap quantum.
+    /// Non-finite and non-positive scales are ignored; positive scales below `1.0` clamp to `1.0`.
     pub fn set_pixel_scale(&mut self, scale: f32) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
         self.pixel_scale = scale.max(1.0);
     }
 
@@ -382,14 +421,54 @@ impl AnimationStore {
     // ------------------------------------------------------------------------------------------
     // The frame
 
+    /// Overrides the predicate deciding which deactivated/settled and ticked-`set` tracks enter the
+    /// bounded touch ring ([`Self::touch_seq`] / [`Self::touches_since`]). By default only
+    /// bounds-affecting property classes are recorded (excluding `Opacity`, `Blur`, `Color`,
+    /// `Rotation`, `Other`, `RADIUS`, `MASK`, and `PRESENCE_OPACITY`).
+    #[inline]
+    pub fn set_touch_log_filter(&mut self, filter: fn(PropId) -> bool) {
+        self.touch_filter = Some(filter);
+    }
+
+    #[inline]
+    fn record_touch(&mut self, node: NodeId, prop_id: PropId, class: PropClass) {
+        let keep = match self.touch_filter {
+            Some(f) => f(prop_id),
+            None => is_default_spatial_touch(prop_id, class),
+        };
+        if !keep {
+            return;
+        }
+        let idx = (self.touch_seq as usize) & (TOUCH_LOG_CAP - 1);
+        if self.touch_log.len() < TOUCH_LOG_CAP {
+            // Reserve the full ring once on the first recorded touch so steady-frame ticks avoid
+            // incremental `Vec` doubling reallocations before reaching `TOUCH_LOG_CAP`.
+            if self.touch_log.is_empty() {
+                self.touch_log.reserve_exact(TOUCH_LOG_CAP);
+            }
+            self.touch_log.push((node, prop_id));
+        } else {
+            self.touch_log[idx] = (node, prop_id);
+        }
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+    }
+
     /// Samples every active track at `now()`, applies due delayed animations, settles finished
     /// tracks. Allocation-free once buffers have grown to the working-set size.
     pub fn tick(&mut self) {
         self.events.begin();
         self.touched.clear();
-        let meta = &self.t_meta;
-        let live = |id: &&TrackId| meta.get(id.index as usize).is_some_and(|m| m.is_alive() && m.generation == id.generation);
-        self.touched.extend(self.set_touched.iter().filter(live));
+        for i in 0..self.set_touched.len() {
+            let id = self.set_touched[i];
+            if let Some(m) = self.t_meta.get(id.index as usize)
+                && m.is_alive()
+                && m.generation == id.generation
+            {
+                let (node, prop_id, class) = (m.node, m.prop, m.class);
+                self.touched.push(id);
+                self.record_touch(node, prop_id, class);
+            }
+        }
         self.set_touched.clear();
         std::mem::swap(&mut self.starts, &mut self.ticked_starts);
         self.starts.clear();
@@ -409,7 +488,7 @@ impl AnimationStore {
             if self.t_next_due[t] <= now {
                 self.apply_due(t, now);
             }
-            self.t_held[t] = mode.holds();
+            self.t_held[t] = self.mode(t).holds();
             let l0 = self.t_lane0[t] as usize;
             let n = self.t_n[t] as usize;
             let range = l0..l0 + n;
