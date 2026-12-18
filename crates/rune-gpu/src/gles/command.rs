@@ -1669,16 +1669,17 @@ fn execute_draw(
         let Some(view) = views[slot].as_ref() else {
             continue;
         };
-        // Without texture views GLES can bind a same-format mip subrange directly: point
-        // TEXTURE_BASE_LEVEL at the selected level and let the shader's explicit LOD 0 fetch
-        // it. Only a format reinterpretation needs a copied alias texture.
-        if view.format == view.texture.format() {
+        // Without texture views GLES binds a full same-format view directly. Partial mip
+        // views copy a single-level alias: pointing GLES base/max levels at the source mutates
+        // a texture that is also a render attachment for its other mip levels (backdrop blur
+        // ping-pongs mips in one texture), which is undefined feedback on GLES.
+        let full = view.format == view.texture.format()
+            && view.base_mip_level == 0
+            && view.mip_level_count >= view.texture.mip_level_count();
+        if full {
             let last_level = view.texture.mip_level_count().saturating_sub(1);
-            let base = view.base_mip_level.min(last_level);
-            let count = view.mip_level_count.max(1);
-            let max = base.saturating_add(count.saturating_sub(1)).min(last_level);
             resolved[slot] = gl_native_texture(&view.texture.inner);
-            level_windows[slot] = Some((base, max));
+            level_windows[slot] = Some((0, last_level));
         } else {
             let key = TextureAliasKey {
                 format: view.format,

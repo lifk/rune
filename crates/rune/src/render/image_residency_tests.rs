@@ -444,8 +444,9 @@ fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows
     assert_eq!(ImageCache::gpu_stats().resident_bytes, 0);
 }
 
-/// Verifies batched off-thread upload encoder coalescing on non-Shared backends (and zero blits on
-/// Apple Silicon Shared Metal) when warming multiple images concurrently.
+/// Verifies batched off-thread upload encoder coalescing on staged non-Shared backends (and zero
+/// blits/encoders on Apple Silicon Shared Metal and direct-write GLES) when warming multiple
+/// images concurrently.
 #[test]
 fn batched_offthread_uploads_coalesce_command_encoders() {
     let guard = GpuBudgetGuard::lock();
@@ -481,6 +482,12 @@ fn batched_offthread_uploads_coalesce_command_encoders() {
             rune_gpu::metal_device_blit_encoders_created(&gpu.device),
             blits_before,
             "Shared Metal path must open 0 blit encoders"
+        );
+    } else if rune_gpu::uses_direct_texture_writes(&gpu.device) {
+        let enc_used = rune_render_core::upload_encoders_submitted() - enc_before;
+        assert_eq!(
+            enc_used, 0,
+            "direct-write backends must upload in place without staging CommandEncoders"
         );
     } else {
         let enc_used = rune_render_core::upload_encoders_submitted() - enc_before;
