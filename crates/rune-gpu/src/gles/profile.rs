@@ -4,7 +4,22 @@
 //! atomics. Present resets and prints one line per presented frame, so the host's existing log
 //! captures backend cost without per-draw logging.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+fn emit(line: &str) {
+    if let Some(path) = std::env::var_os("RUNE_GLES_PROFILE_FILE") {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+            return;
+        }
+    }
+    eprintln!("{line}");
+}
 
 pub(crate) struct GlesProfile {
     enabled: bool,
@@ -86,7 +101,7 @@ impl GlesProfile {
         let exec_ns = self.exec_ns.swap(0, Ordering::Relaxed);
         let present_ns = self.present_cpu_ns.swap(0, Ordering::Relaxed);
         let swap_ns = self.swap_ns.swap(0, Ordering::Relaxed);
-        eprintln!(
+        emit(&format!(
             "rune: gles profile {}x{} draws={} passes={} programs={} groups={} states={} fbos={} textures={} copies={} upload={} exec_ms={:.2} present_ms={:.2} swap_ms={:.2} shader_ms={:.2} compiles={} swap_interval={}",
             size.0,
             size.1,
@@ -105,7 +120,7 @@ impl GlesProfile {
             compile_ns as f64 / 1_000_000.0,
             compiles,
             swap_interval,
-        );
+        ));
     }
 }
 
@@ -117,7 +132,7 @@ pub(crate) fn log_context(gl: &glow::Context, srgb_blend: bool) {
     let version = unsafe { gl.get_parameter_string(glow::VERSION) };
     let extensions = unsafe { gl.get_parameter_string(glow::EXTENSIONS) };
     let has = |name: &str| extensions.split_whitespace().any(|e| e == name);
-    eprintln!(
+    emit(&format!(
         "rune: gles context vendor={:?} renderer={:?} version={:?} srgb_blend={} ext_timer_query={} ext_texture_view={} ext_clear_texture={} ext_srgb_write_control={}",
         vendor,
         renderer,
@@ -127,5 +142,5 @@ pub(crate) fn log_context(gl: &glow::Context, srgb_blend: bool) {
         has("GL_EXT_texture_view") || has("GL_OES_texture_view"),
         has("GL_EXT_clear_texture"),
         has("GL_EXT_sRGB_write_control"),
-    );
+    ));
 }
