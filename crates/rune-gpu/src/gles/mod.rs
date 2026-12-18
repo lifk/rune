@@ -1183,6 +1183,9 @@ impl Queue {
             let end = (at + CHUNK).min(data.len());
             buffer.inner.write_bytes(offset + at as u64, &data[at..end]);
             at = end;
+            if at < data.len() {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -1294,6 +1297,9 @@ impl Queue {
                 layout.rows_per_image,
             );
             y += rows;
+            if y < height {
+                std::thread::yield_now();
+            }
         }
         if full && bit != 0 {
             inner.mark_levels_initialized(bit);
