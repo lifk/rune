@@ -9,6 +9,7 @@
 #![allow(unsafe_code)]
 #![allow(dead_code)]
 
+mod capture;
 pub mod command;
 pub mod egl;
 pub mod profile;
@@ -124,8 +125,15 @@ impl Drop for GlesDeviceShared {
 
 impl GlesDeviceShared {
     pub(crate) fn lock_gl(&self) -> Result<GlLock<'_>, String> {
+        self.lock_gl_with_surface(None)
+    }
+
+    pub(crate) fn lock_gl_with_surface(
+        &self,
+        surface: Option<khronos_egl::Surface>,
+    ) -> Result<GlLock<'_>, String> {
         let guard = self.gl_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.context.make_current(None)?;
+        self.context.make_current(surface)?;
         CURRENT_GL_OWNER.with(|owner| owner.set(self as *const Self as usize));
         Ok(GlLock {
             shared: self,
@@ -1788,7 +1796,10 @@ impl SurfaceTexture {
         let _ = &self.hub;
         let profile = &self.device.profile;
         let present_start = profile.enabled().then(std::time::Instant::now);
-        let Ok(gl_lock) = self.device.lock_gl() else {
+        let Ok(gl_lock) = self
+            .device
+            .lock_gl_with_surface(Some(self.frame.egl_surface))
+        else {
             return;
         };
         let lock_acquired = profile.enabled().then(std::time::Instant::now);
@@ -1797,9 +1808,6 @@ impl SurfaceTexture {
                 &profile.lock_wait_ns,
                 lock.saturating_duration_since(start).as_nanos() as u64,
             );
-        }
-        if gl_lock.set_surface(Some(self.frame.egl_surface)).is_err() {
-            return;
         }
         let blit_start = profile.enabled().then(std::time::Instant::now);
         let display = &self.device.context.display;
@@ -1820,6 +1828,12 @@ impl SurfaceTexture {
             if display.has_srgb {
                 gl.disable(glow::FRAMEBUFFER_SRGB);
             }
+            // Tell tile-based GPUs (Mali-G51) that we are overwriting the entire default
+            // framebuffer so they skip loading the previous frame's tiles from DRAM.
+            gl.invalidate_framebuffer(
+                glow::DRAW_FRAMEBUFFER,
+                &[glow::COLOR, glow::DEPTH, glow::STENCIL],
+            );
             // The swapchain texture stores WebGPU row 0 at GL row 0 (fragment output Y was
             // flipped by Naga). Blit with reversed Y so the window renders upright.
             gl.blit_framebuffer(
@@ -1834,6 +1848,10 @@ impl SurfaceTexture {
                 glow::COLOR_BUFFER_BIT,
                 glow::NEAREST,
             );
+            // Opt-in 640x360 frame capture (no-op when RUNE_GLES_CAPTURE_PORT is unset).
+            capture::maybe_capture_frame(gl, self.frame.fbo, w, h);
+            // Discard transient swapchain FBO tiles after present so Mali skips writing them back.
+            gl.invalidate_framebuffer(glow::READ_FRAMEBUFFER, &[glow::COLOR_ATTACHMENT0]);
             if display.has_srgb {
                 gl.enable(glow::FRAMEBUFFER_SRGB);
             }
@@ -1858,7 +1876,8 @@ impl SurfaceTexture {
                 profile.add(&profile.present_cpu_ns, total_ns.saturating_sub(swap_ns));
             }
         }
-        let _ = gl_lock.set_surface(None);
+        // `gl_lock` drops right here and calls `unmake_current()` once (no redundant pbuffer bind).
+        drop(gl_lock);
         profile.end_frame(self.frame.size, self.frame.swap_interval);
     }
 }
